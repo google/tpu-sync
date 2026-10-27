@@ -1320,9 +1320,11 @@ absl::Status KVCacheStore::SaveLocal(
     ::tpu_sync::proto::BackendTransferSpec spec;
     spec.set_name(secondary_backend_name);
 
-    // OFFLOAD: the HBM side is the source and the host-DRAM staging side is
-    // the destination. The staging blocks are deliberately retained on
-    // success -- they become the tier-0 host-resident copy below.
+    // OFFLOAD: one worker RPC writes both the retained tier-0 Host DRAM copy
+    // (`host_block_ids`) and the secondary storage backend. Indirect Storage
+    // stages `HBM -> Host DRAM -> Storage`; Direct Storage
+    // (`SupportsDirectStorage()`) dispatches `HBM -> Host DRAM` and direct
+    // `HBM -> Storage` in parallel inside the worker.
     const std::vector<int64_t> host_ids(host_block_ids.begin(),
                                         host_block_ids.end());
     tsl::Future<> future = raiden_controller_->TransferBackendBuffers(
@@ -1598,29 +1600,37 @@ void KVCacheStore::LoadFromSecondaryBackend(
   // backend name carried in its slice.
   const std::shared_ptr<KVCacheStoreBackend>& secondary_backend = backends_[1];
   const RecallClock::time_point start_ts = RecallClock::now();
+  const bool direct_storage = secondary_backend->SupportsDirectStorage();
 
-  // Host staging blocks for the recall. May evict UNPINNED entries if short,
-  // never pinned ones. Failure is logged and reported through the tracker.
-  absl::StatusOr<std::vector<int>> allocated =
-      AllocateBlockIds(block_hashes.size());
-  if (!allocated.ok()) {
-    LOG(WARNING) << "No host staging blocks for storage recall: "
-                 << allocated.status();
-    absl::MutexLock lock(mutex_);
-    MarkRecallFailed(load_tracker_, dp_rank_str_,
-                     telemetry::metric_labels::kTierSharedStorage,
-                     telemetry::metric_labels::kOutcomeStagingExhausted,
-                     block_hashes, start_ts);
-    return;
+  // Indirect Load (`!direct_storage`) allocates Host DRAM staging blocks for
+  // the recall (`Storage -> Host DRAM slot -> TPU HBM`), evicting unpinned
+  // entries if short (never pinned ones). Direct Load (`direct_storage`) skips
+  // Host DRAM allocation and leaves `staging_host_block_ids` empty so the
+  // worker reads directly from storage into TPU HBM.
+  std::vector<int> staging_host_block_ids;
+  if (!direct_storage) {
+    absl::StatusOr<std::vector<int>> allocated =
+        AllocateBlockIds(block_hashes.size());
+    if (!allocated.ok()) {
+      LOG(WARNING) << "No host staging blocks for storage recall: "
+                   << allocated.status();
+      absl::MutexLock lock(mutex_);
+      MarkRecallFailed(load_tracker_, dp_rank_str_,
+                       telemetry::metric_labels::kTierSharedStorage,
+                       telemetry::metric_labels::kOutcomeStagingExhausted,
+                       block_hashes, start_ts);
+      return;
+    }
+    staging_host_block_ids = *std::move(allocated);
   }
-  const std::vector<int>& staging_host_block_ids = *allocated;
 
   ::tpu_sync::proto::BackendTransferSpec spec;
   spec.set_name(secondary_backend->name());
 
-  // RECALL: the host-DRAM staging side is the SOURCE and the HBM side is the
-  // destination -- the reverse of OFFLOAD. Both lists are block slot indices
-  // of the same type, so the labels below are what keeps them straight.
+  // `RECALL` lands blocks in `hbm_ids` on TPU HBM, reversing `OFFLOAD`. When
+  // `host_ids` is non-empty, the worker reads into Host DRAM first and copies
+  // H2D; when `host_ids` is empty (`direct_storage`), the worker reads directly
+  // into `hbm_ids`.
   const std::vector<int64_t> host_ids(staging_host_block_ids.begin(),
                                       staging_host_block_ids.end());
   const std::vector<int64_t> hbm_ids(device_block_ids.begin(),
@@ -1634,6 +1644,7 @@ void KVCacheStore::LoadFromSecondaryBackend(
   // touch of it goes through the lifetime fence below.
   future.OnReady([lifetime = lifetime_, host_ram_backend = backend(),
                   secondary_backend, raiden_id = raiden_id_, start_ts,
+                  direct_storage,
                   block_hashes = std::vector<std::string>(block_hashes.begin(),
                                                           block_hashes.end()),
                   staging_host_block_ids =
@@ -1653,7 +1664,9 @@ void KVCacheStore::LoadFromSecondaryBackend(
       // the same as a total one.
       absl::MutexLock lock(lifetime->mu);
       if (KVCacheStore* self = lifetime->store; self != nullptr) {
-        self->DeallocateBlockIds(staging_host_block_ids);
+        if (!staging_host_block_ids.empty()) {
+          self->DeallocateBlockIds(staging_host_block_ids);
+        }
         MarkRecallFailed(self->load_tracker_, self->dp_rank_str_,
                          telemetry::metric_labels::kTierSharedStorage,
                          absl::IsNotFound(status)
@@ -1663,30 +1676,33 @@ void KVCacheStore::LoadFromSecondaryBackend(
       }
       return;
     }
-    // Publish recalled blocks into the primary host-RAM backend
-    // (`backends_[0]`) as unpinned HOST_AND_HBM entries owned by this
-    // store.
-    std::vector<std::string> update_hashes;
-    std::vector<RaidenBlockId> update_slices;
-    update_hashes.reserve(block_hashes.size());
-    update_slices.reserve(block_hashes.size());
-    for (size_t i = 0; i < block_hashes.size(); ++i) {
-      update_hashes.push_back(block_hashes[i]);
-      update_slices.emplace_back(raiden_id, staging_host_block_ids[i],
-                                 device_block_ids[i],
-                                 BlockStatus::HOST_AND_HBM);
-    }
-
-    // Admit recalled blocks one by one without pinning (`kAdmitStrict`);
-    // fails per block if the hash is already present or unpinned space is
-    // full.
+    // For Indirect Storage (`!direct_storage`), publish the recalled blocks
+    // into Tier 0 (`backends_[0]`) as unpinned `HOST_AND_HBM` entries. For
+    // Direct Storage (`direct_storage`), no local Host DRAM copy was created,
+    // so leave Tier 0 untouched (matching peer-load semantics).
     std::vector<int> to_return;
-    for (size_t i = 0; i < update_hashes.size(); ++i) {
-      if (!host_ram_backend->Insert({update_hashes[i]}, {update_slices[i]},
-                                    InsertOption::kAdmitStrict)) {
-        // Return staging blocks that were not admitted into the host-RAM
-        // cache.
-        to_return.push_back(staging_host_block_ids[i]);
+    if (!direct_storage) {
+      std::vector<std::string> update_hashes;
+      std::vector<RaidenBlockId> update_slices;
+      update_hashes.reserve(block_hashes.size());
+      update_slices.reserve(block_hashes.size());
+      for (size_t i = 0; i < block_hashes.size(); ++i) {
+        update_hashes.push_back(block_hashes[i]);
+        update_slices.emplace_back(raiden_id, staging_host_block_ids[i],
+                                   device_block_ids[i],
+                                   BlockStatus::HOST_AND_HBM);
+      }
+
+      // Admit recalled blocks one by one without pinning (`kAdmitStrict`);
+      // fails per block if the hash is already present or unpinned space is
+      // full.
+      for (size_t i = 0; i < update_hashes.size(); ++i) {
+        if (!host_ram_backend->Insert({update_hashes[i]}, {update_slices[i]},
+                                      InsertOption::kAdmitStrict)) {
+          // Return staging blocks that were not admitted into the host-RAM
+          // cache.
+          to_return.push_back(staging_host_block_ids[i]);
+        }
       }
     }
 

@@ -64,6 +64,7 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::_;
 using ::testing::Contains;
+using ::testing::ElementsAre;
 using ::testing::Ge;
 using ::testing::IsEmpty;
 using ::tpu_sync::rpc::MEMORY_TYPE_DRAM;
@@ -147,10 +148,12 @@ class TestManager : public KVCacheManagerWithTransfer {
     }
     absl::MutexLock lock(mu_);
     std::shared_ptr<TransferSession> send_session = *std::move(session);
-    sessions_[plan.uuid()] = SessionEntry{send_session, plan.req_id(),
-                                          SessionRole::kPoolReshardSend};
+    const uint64_t root_uuid = ResolvePoolReshardRootUuidLocked(plan);
+    sessions_[plan.uuid()] = SessionEntry{
+        send_session, plan.req_id(), SessionRole::kPoolReshardSend, root_uuid};
     NoteSubPlanRegisteredLocked(plan.req_id(), send_session,
-                                plan.sub_plan_index(), plan.sub_plan_count());
+                                plan.sub_plan_index(), plan.sub_plan_count(),
+                                root_uuid);
     return absl::OkStatus();
   }
   using KVCacheManagerWithTransfer::PoolReshardRegisterRecv;
@@ -1461,6 +1464,1301 @@ TEST(ActivePlanTest, RegisteredPlanRetainsPeregrineEndpointForExplicitH2hPush) {
             0);
   ABSL_EXPECT_OK(sender.UnregisterActivePlan(8004));
   ABSL_EXPECT_OK(receiver.UnregisterActivePlan(8004));
+}
+
+class ControllableDmaTestBase : public kv_cache::KVCacheManagerBase {
+ public:
+  ControllableDmaTestBase(size_t slice_byte_size, int host_blocks,
+                          size_t physical_size,
+                          std::optional<int> local_port = std::nullopt)
+      : KVCacheManagerBase(/*num_layers=*/1, /*num_shards=*/1, slice_byte_size,
+                           local_port, std::make_optional(host_blocks)) {
+    buffer_holds_.resize(1);
+    buffer_holds_[0].holds.resize(1);
+    buffer_holds_[0].physical_size = physical_size;
+    major_dim_size_ = 1;
+    layers_[0].shards[0].device_size = physical_size;
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> H2dPoolBlocks(
+      size_t pool_idx, absl::Span<const int64_t> block_ids,
+      std::optional<size_t> shard_idx, std::optional<uint64_t> uuid,
+      std::optional<size_t> host_layer_idx) override {
+    (void)pool_idx;
+    (void)block_ids;
+    (void)shard_idx;
+    (void)uuid;
+    (void)host_layer_idx;
+    auto [promise, future] = xla::MakePromise<>();
+    absl::MutexLock lock(dma_mu_);
+    h2d_promises_.emplace_back(std::move(promise));
+    return raiden::PjRtCopyFuture(std::move(future), raiden::BufferHolders{});
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> D2hPoolBlocks(
+      size_t pool_idx, absl::Span<const int64_t> block_ids,
+      std::optional<size_t> shard_idx, std::optional<uint64_t> uuid,
+      std::optional<size_t> host_layer_idx) override {
+    (void)pool_idx;
+    (void)block_ids;
+    (void)shard_idx;
+    (void)uuid;
+    (void)host_layer_idx;
+    auto [promise, future] = xla::MakePromise<>();
+    absl::MutexLock lock(dma_mu_);
+    d2h_promises_.emplace_back(std::move(promise));
+    return raiden::PjRtCopyFuture(std::move(future), raiden::BufferHolders{});
+  }
+
+  bool WaitForH2dCount(size_t count, absl::Duration timeout) {
+    absl::MutexLock lock(dma_mu_);
+    auto cond = [&]() ABSL_SHARED_LOCKS_REQUIRED(dma_mu_) {
+      return h2d_promises_.size() >= count;
+    };
+    return dma_mu_.AwaitWithTimeout(absl::Condition(&cond), timeout);
+  }
+
+  bool WaitForD2hCount(size_t count, absl::Duration timeout) {
+    absl::MutexLock lock(dma_mu_);
+    auto cond = [&]() ABSL_SHARED_LOCKS_REQUIRED(dma_mu_) {
+      return d2h_promises_.size() >= count;
+    };
+    return dma_mu_.AwaitWithTimeout(absl::Condition(&cond), timeout);
+  }
+
+  void FinishH2d(size_t index, absl::Status status = absl::OkStatus()) {
+    xla::Promise<> promise;
+    {
+      absl::MutexLock lock(dma_mu_);
+      ASSERT_TRUE(h2d_promises_.at(index).has_value());
+      promise = std::move(*h2d_promises_.at(index));
+      h2d_promises_.at(index).reset();
+    }
+    if (status.ok()) {
+      promise.Set();
+    } else {
+      promise.Set(status);
+    }
+  }
+
+  void FinishD2h(size_t index, absl::Status status = absl::OkStatus()) {
+    xla::Promise<> promise;
+    {
+      absl::MutexLock lock(dma_mu_);
+      ASSERT_TRUE(d2h_promises_.at(index).has_value());
+      promise = std::move(*d2h_promises_.at(index));
+      d2h_promises_.at(index).reset();
+    }
+    if (status.ok()) {
+      promise.Set();
+    } else {
+      promise.Set(status);
+    }
+  }
+
+  void FinishAllPendingDma(
+      absl::Status status = absl::CancelledError("test teardown")) {
+    std::vector<xla::Promise<>> pending;
+    {
+      absl::MutexLock lock(dma_mu_);
+      for (auto& slot : h2d_promises_) {
+        if (slot.has_value()) {
+          pending.push_back(std::move(*slot));
+          slot.reset();
+        }
+      }
+      for (auto& slot : d2h_promises_) {
+        if (slot.has_value()) {
+          pending.push_back(std::move(*slot));
+          slot.reset();
+        }
+      }
+    }
+    for (auto& promise : pending) {
+      if (status.ok()) {
+        promise.Set();
+      } else {
+        promise.Set(status);
+      }
+    }
+  }
+
+ private:
+  absl::Mutex dma_mu_;
+  std::vector<std::optional<xla::Promise<>>> h2d_promises_
+      ABSL_GUARDED_BY(dma_mu_);
+  std::vector<std::optional<xla::Promise<>>> d2h_promises_
+      ABSL_GUARDED_BY(dma_mu_);
+};
+
+class ControllableDmaTestManager : public KVCacheManagerWithTransfer {
+ public:
+  ControllableDmaTestManager(size_t slice_byte_size, int host_blocks,
+                             size_t physical_size,
+                             std::optional<int> local_port = std::nullopt)
+      : ControllableDmaTestManager(std::make_unique<ControllableDmaTestBase>(
+            slice_byte_size, host_blocks, physical_size, local_port)) {}
+
+  ControllableDmaTestBase* dma_base() { return dma_base_; }
+
+  bool WaitUntilSendSettled(uint64_t uuid, absl::Duration timeout) const {
+    const absl::Time deadline = absl::Now() + timeout;
+    while (!IsSendSettled(uuid) && absl::Now() < deadline) {
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+    return IsSendSettled(uuid);
+  }
+
+ private:
+  explicit ControllableDmaTestManager(
+      std::unique_ptr<ControllableDmaTestBase> base)
+      : KVCacheManagerWithTransfer(
+            std::unique_ptr<kv_cache::KVCacheManagerBase>(base.get()),
+            /*node_id=*/0, /*local_control_port=*/-1, /*max_blocks=*/0,
+            /*num_slots=*/0, /*timeout_s=*/30.0),
+        dma_base_(base.release()) {}
+
+  ControllableDmaTestBase* dma_base_;
+};
+
+TEST(PoolReshardCancelDrainTest,
+     CancelReceiveWaitsForInFlightPoolH2dBeforeSettling) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+  ASSERT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+
+  const StartTransferRequest plan = ValidPlan(/*uuid=*/8101);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(plan, std::vector<int64_t>{0}));
+  TF_ASSERT_OK_AND_ASSIGN(auto recv_session, manager.base()->GetSession(8101));
+  EXPECT_FALSE(manager.IsReceiveSettled(8101));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  // Lease the receive host staging slot (as incoming transport writes do via
+  // GetBlockChunks) and launch the pool H2D DMA; the PJRT copy future stays
+  // unresolved.
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{0},
+                                    /*total_bytes=*/64, /*uuid=*/8101,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/8101));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+
+  // Cancelling while H2D is in flight must return settled=false and keep both
+  // the staging lease and active session pinned until the DMA callback fires.
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(8101),
+              IsOkAndHolds(false));
+  EXPECT_FALSE(manager.IsReceiveSettled(8101));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+  EXPECT_FALSE(recv_session->TryBeginOp());
+
+  // Once the PJRT H2D DMA finishes, the receive settles, releases its staging
+  // lease, retires the session on the next check, and surfaces failed_recving.
+  manager.dma_base()->FinishH2d(0, absl::OkStatus());
+  EXPECT_TRUE(manager.IsReceiveSettled(8101));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+
+  CompleteReadResult polled = manager.CompleteReadWithDetails();
+  EXPECT_THAT(polled.failed, Contains("pool_reshard_req_8101"));
+  EXPECT_THAT(polled.received, IsEmpty());
+  ASSERT_TRUE(polled.details.contains("pool_reshard_req_8101"));
+  EXPECT_EQ(polled.details.at("pool_reshard_req_8101").code.value_or(""),
+            "CANCELLED");
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(8101), IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(8101),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelIdleReceiveSettlesImmediatelyAndRecordsFailure) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  const StartTransferRequest plan = ValidPlan(/*uuid=*/8102);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(plan, std::vector<int64_t>{0}));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(8102), IsOkAndHolds(true));
+  EXPECT_TRUE(manager.IsReceiveSettled(8102));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+  EXPECT_THAT(manager.base()->GetSession(8102),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  CompleteReadResult polled = manager.CompleteReadWithDetails();
+  EXPECT_THAT(polled.failed, Contains("pool_reshard_req_8102"));
+  EXPECT_THAT(polled.received, IsEmpty());
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelReceiveTombstoneRejectsLatePoolReshardRegisterRecvWithFifoCap) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  // Unknown UUID cancellation succeeds with settled=true and records a
+  // tombstone that blocks a late receiver arm from touching freed HBM blocks.
+  EXPECT_TRUE(manager.IsReceiveSettled(8201));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(8201), IsOkAndHolds(true));
+  EXPECT_THAT(
+      manager.PoolReshardRegisterRecv(ValidPlan(8201), std::vector<int64_t>{0}),
+      StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+  EXPECT_THAT(manager.base()->GetSession(8201),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  // Filling the 4096-entry FIFO ring evicts the oldest tombstone (8201) while
+  // keeping newer tombstones active.
+  for (uint64_t u = 10000; u < 10000 + 4096; ++u) {
+    EXPECT_THAT(manager.CancelReceiveAndCheckSettled(u), IsOkAndHolds(true));
+  }
+  EXPECT_THAT(manager.PoolReshardRegisterRecv(ValidPlan(10000 + 4095),
+                                              std::vector<int64_t>{0}),
+              StatusIs(absl::StatusCode::kCancelled));
+  ABSL_ASSERT_OK(manager.PoolReshardRegisterRecv(ValidPlan(8201),
+                                                 std::vector<int64_t>{0}));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(8201), IsOkAndHolds(true));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelSendWaitsForInFlightPoolD2hWithoutDeadlock) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks, /*local_port=*/0);
+  ASSERT_NE(manager.base()->InitTransportServer(), nullptr);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  StartTransferRequest plan = ValidPlan(/*uuid=*/8301);
+  plan.set_is_sender(true);
+  ABSL_ASSERT_OK(manager.PoolReshardPush(plan, std::vector<int64_t>{0}));
+  ASSERT_TRUE(manager.dma_base()->WaitForD2hCount(1, absl::Seconds(2)));
+  EXPECT_FALSE(manager.IsSendSettled(8301));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  // D2H DMA is in flight: CancelSendAndCheckSettled returns false and keeps
+  // source blocks and staging lease pinned until D2H completes.
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(8301), IsOkAndHolds(false));
+  EXPECT_FALSE(manager.IsSendSettled(8301));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  // Completing D2H invokes EndOp without deadlocking and settles the cancelled
+  // send once the pipeline thread finishes, without issuing TCP pushes.
+  manager.dma_base()->FinishD2h(0, absl::OkStatus());
+  EXPECT_TRUE(manager.WaitUntilSendSettled(8301, absl::Seconds(2)));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(8301), IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(8301),
+              StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(999999), IsOkAndHolds(true));
+  EXPECT_TRUE(manager.IsSendSettled(999999));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     ConcurrentCancelSendAndD2hCompletionNeverDeadlocks) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks, /*local_port=*/0);
+  ASSERT_NE(manager.base()->InitTransportServer(), nullptr);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  for (size_t i = 0; i < 32; ++i) {
+    const uint64_t uuid = 8400 + i;
+    StartTransferRequest plan = ValidPlan(static_cast<int64_t>(uuid));
+    plan.set_is_sender(true);
+    ABSL_ASSERT_OK(manager.PoolReshardPush(plan, std::vector<int64_t>{0}));
+    ASSERT_TRUE(manager.dma_base()->WaitForD2hCount(i + 1, absl::Seconds(2)));
+
+    std::thread canceller([&]() {
+      ABSL_EXPECT_OK(manager.CancelSendAndCheckSettled(uuid).status());
+    });
+    std::thread finisher([&]() {
+      manager.dma_base()->FinishD2h(
+          i, absl::InternalError("simulated concurrent d2h completion"));
+    });
+    canceller.join();
+    finisher.join();
+
+    EXPECT_TRUE(manager.WaitUntilSendSettled(uuid, absl::Seconds(2)));
+    EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+    EXPECT_THAT(manager.CancelSendAndCheckSettled(uuid), IsOkAndHolds(true));
+  }
+}
+
+StartTransferRequest WindowedSubPlanBase(int64_t sub_uuid, int64_t root_uuid,
+                                         const std::string& req_id,
+                                         int32_t block_id,
+                                         bool is_sender = false) {
+  StartTransferRequest plan = ValidPlan(sub_uuid);
+  plan.set_req_id(req_id);
+  plan.set_is_sender(is_sender);
+  if (root_uuid > 0) {
+    plan.set_root_uuid(root_uuid);
+  }
+  plan.mutable_pool_groups(0)->set_dst_device_block_ids(0, block_id);
+  auto* entry = (*plan.mutable_shard_push_schedules())[0].mutable_entries(0);
+  entry->set_src_block_id(block_id);
+  entry->set_dst_block_id(block_id);
+  return plan;
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelReceiveCoversLaterSubPlanH2dDrainBlocksLateArmAndAllowsRetry) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks);
+  absl::Cleanup finish_dmas = [&]() {
+    manager.dma_base()->FinishAllPendingDma();
+  };
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  constexpr int64_t kRootUuid = 8500;
+  constexpr int64_t kSub1Uuid = 8501;
+  constexpr int64_t kSub2Uuid = 8502;
+  const std::string kReqId = "windowed_recv_req";
+
+  // Sub-plan 0 completes H2D and retires cleanly via CompleteReadWithDetails.
+  StartTransferRequest sub0_plan =
+      WindowedSubPlanBase(kRootUuid, kRootUuid, kReqId, /*block_id=*/0);
+  sub0_plan.set_sub_plan_index(0);
+  sub0_plan.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub0_plan, std::vector<int64_t>{0}));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{0},
+                                    /*total_bytes=*/16, /*uuid=*/kRootUuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kRootUuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+  manager.dma_base()->FinishH2d(0, absl::OkStatus());
+  {
+    CompleteReadResult polled = manager.CompleteReadWithDetails();
+    EXPECT_THAT(polled.received, IsEmpty());
+    EXPECT_THAT(polled.failed, IsEmpty());
+  }
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+
+  // Sub-plan 1 runs under a derived UUID and launches H2D (unresolved promise).
+  StartTransferRequest sub1_plan =
+      WindowedSubPlanBase(kSub1Uuid, kRootUuid, kReqId, /*block_id=*/1);
+  sub1_plan.set_sub_plan_index(1);
+  sub1_plan.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub1_plan, std::vector<int64_t>{1}));
+  TF_ASSERT_OK_AND_ASSIGN(auto sub1_session,
+                       manager.base()->GetSession(kSub1Uuid));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{1},
+                                    /*total_bytes=*/16, /*uuid=*/kSub1Uuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kSub1Uuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(2, absl::Seconds(2)));
+
+  // Caller only knows kRootUuid: both IsReceiveSettled and
+  // CancelReceiveAndCheckSettled must detect and drain sub-plan 1.
+  EXPECT_FALSE(manager.IsReceiveSettled(kRootUuid));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  EXPECT_FALSE(manager.IsReceiveSettled(kRootUuid));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+  EXPECT_FALSE(sub1_session->TryBeginOp());
+
+  // Late sub-plan 2 arm for the cancelled chain must be refused immediately.
+  StartTransferRequest sub2_plan =
+      WindowedSubPlanBase(kSub2Uuid, kRootUuid, kReqId, /*block_id=*/2);
+  sub2_plan.set_sub_plan_index(2);
+  sub2_plan.set_sub_plan_count(3);
+  EXPECT_THAT(
+      manager.PoolReshardRegisterRecv(sub2_plan, std::vector<int64_t>{2}),
+      StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(manager.base()->GetSession(kSub2Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  // Once sub-plan 1's H2D finishes, the chain settles and surfaces CANCELLED.
+  manager.dma_base()->FinishH2d(1, absl::OkStatus());
+  EXPECT_TRUE(manager.IsReceiveSettled(kRootUuid));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(kSub1Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  CompleteReadResult polled = manager.CompleteReadWithDetails();
+  EXPECT_THAT(polled.failed, Contains(kReqId));
+  EXPECT_THAT(polled.received, IsEmpty());
+  ASSERT_TRUE(polled.details.contains(kReqId));
+  EXPECT_EQ(polled.details.at(kReqId).code.value_or(""), "CANCELLED");
+
+  // Retrying the same req_id with a fresh root UUID succeeds cleanly while a
+  // stale sub-plan from the cancelled root UUID is still refused.
+  constexpr int64_t kRetryRootUuid = 8600;
+  constexpr int64_t kRetrySub1Uuid = 8601;
+  StartTransferRequest retry_sub0 = WindowedSubPlanBase(
+      kRetryRootUuid, kRetryRootUuid, kReqId, /*block_id=*/0);
+  retry_sub0.set_sub_plan_index(0);
+  retry_sub0.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(retry_sub0, std::vector<int64_t>{0}));
+
+  StartTransferRequest stale_sub2 = WindowedSubPlanBase(
+      /*sub_uuid=*/8503, kRootUuid, kReqId, /*block_id=*/2);
+  stale_sub2.set_sub_plan_index(2);
+  stale_sub2.set_sub_plan_count(3);
+  EXPECT_THAT(
+      manager.PoolReshardRegisterRecv(stale_sub2, std::vector<int64_t>{2}),
+      StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{0},
+                                    /*total_bytes=*/16, /*uuid=*/kRetryRootUuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(manager.base()->OnLayerReceived(/*layer_idx=*/0,
+                                                 /*uuid=*/kRetryRootUuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(3, absl::Seconds(2)));
+  manager.dma_base()->FinishH2d(2, absl::OkStatus());
+  EXPECT_THAT(manager.CompleteReadWithDetails().received, IsEmpty());
+
+  StartTransferRequest retry_sub1 = WindowedSubPlanBase(
+      kRetrySub1Uuid, kRetryRootUuid, kReqId, /*block_id=*/1);
+  retry_sub1.set_sub_plan_index(1);
+  retry_sub1.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(retry_sub1, std::vector<int64_t>{1}));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{1},
+                                    /*total_bytes=*/16, /*uuid=*/kRetrySub1Uuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(manager.base()->OnLayerReceived(/*layer_idx=*/0,
+                                                 /*uuid=*/kRetrySub1Uuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(4, absl::Seconds(2)));
+  manager.dma_base()->FinishH2d(3, absl::OkStatus());
+  CompleteReadResult retry_polled = manager.CompleteReadWithDetails();
+  EXPECT_THAT(retry_polled.received, Contains(kReqId));
+  EXPECT_THAT(retry_polled.failed, IsEmpty());
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelReceiveWithoutRootUuidFieldFallsBackToAnchoredSubPlanChain) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/2,
+      /*physical_size=*/kStride * kNumBlocks);
+  absl::Cleanup finish_dmas = [&]() {
+    manager.dma_base()->FinishAllPendingDma();
+  };
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/2));
+
+  constexpr int64_t kRootUuid = 8550;
+  constexpr int64_t kSub1Uuid = 8551;
+  constexpr int64_t kSub2Uuid = 8552;
+  const std::string kReqId = "legacy_windowed_recv_req";
+
+  // root_uuid == 0 simulates a legacy controller: sub-plan 0 anchors the chain.
+  StartTransferRequest sub0_plan =
+      WindowedSubPlanBase(kRootUuid, /*root_uuid=*/0, kReqId, /*block_id=*/0);
+  sub0_plan.set_sub_plan_index(0);
+  sub0_plan.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub0_plan, std::vector<int64_t>{0}));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{0},
+                                    /*total_bytes=*/16, /*uuid=*/kRootUuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kRootUuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+  manager.dma_base()->FinishH2d(0, absl::OkStatus());
+  EXPECT_THAT(manager.CompleteReadWithDetails().received, IsEmpty());
+
+  StartTransferRequest sub1_plan =
+      WindowedSubPlanBase(kSub1Uuid, /*root_uuid=*/0, kReqId, /*block_id=*/1);
+  sub1_plan.set_sub_plan_index(1);
+  sub1_plan.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub1_plan, std::vector<int64_t>{1}));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{1},
+                                    /*total_bytes=*/16, /*uuid=*/kSub1Uuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kSub1Uuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(2, absl::Seconds(2)));
+
+  EXPECT_FALSE(manager.IsReceiveSettled(kRootUuid));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  StartTransferRequest sub2_plan =
+      WindowedSubPlanBase(kSub2Uuid, /*root_uuid=*/0, kReqId, /*block_id=*/2);
+  sub2_plan.set_sub_plan_index(2);
+  sub2_plan.set_sub_plan_count(3);
+  EXPECT_THAT(
+      manager.PoolReshardRegisterRecv(sub2_plan, std::vector<int64_t>{2}),
+      StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(manager.base()->GetSession(kSub2Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  manager.dma_base()->FinishH2d(1, absl::OkStatus());
+  EXPECT_TRUE(manager.IsReceiveSettled(kRootUuid));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 2);
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(kSub1Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelSendCoversLaterSubPlanD2hDrainBlocksLateDispatchAndAllowsRetry) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks, /*local_port=*/0);
+  absl::Cleanup finish_dmas = [&]() {
+    manager.dma_base()->FinishAllPendingDma();
+  };
+  ASSERT_NE(manager.base()->InitTransportServer(), nullptr);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  constexpr int64_t kRootUuid = 8700;
+  constexpr int64_t kSub1Uuid = 8701;
+  constexpr int64_t kSub2Uuid = 8702;
+  const std::string kReqId = "windowed_send_req";
+
+  // Sparse sender case: this rank only participates starting at sub-plan 1
+  // (never received sub-plan 0), and its D2H DMA stays in flight.
+  StartTransferRequest sub1_plan = WindowedSubPlanBase(
+      kSub1Uuid, kRootUuid, kReqId, /*block_id=*/1, /*is_sender=*/true);
+  sub1_plan.set_sub_plan_index(1);
+  sub1_plan.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(manager.PoolReshardPush(sub1_plan, std::vector<int64_t>{1}));
+  ASSERT_TRUE(manager.dma_base()->WaitForD2hCount(1, absl::Seconds(2)));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  // Caller only knows kRootUuid: both IsSendSettled and
+  // CancelSendAndCheckSettled must detect and drain sub-plan 1.
+  EXPECT_FALSE(manager.IsSendSettled(kRootUuid));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  EXPECT_FALSE(manager.IsSendSettled(kRootUuid));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  // Late sub-plan 2 dispatch for the cancelled chain must be refused without
+  // issuing another D2H.
+  StartTransferRequest sub2_plan = WindowedSubPlanBase(
+      kSub2Uuid, kRootUuid, kReqId, /*block_id=*/2, /*is_sender=*/true);
+  sub2_plan.set_sub_plan_index(2);
+  sub2_plan.set_sub_plan_count(3);
+  EXPECT_THAT(manager.PoolReshardPush(sub2_plan, std::vector<int64_t>{2}),
+              StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(manager.base()->GetSession(kSub2Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  // Completing sub-plan 1's D2H settles the chain and releases staging.
+  manager.dma_base()->FinishD2h(0, absl::OkStatus());
+  EXPECT_TRUE(manager.WaitUntilSendSettled(kRootUuid, absl::Seconds(2)));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kRootUuid), IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(kSub1Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  // Retrying the same req_id under a fresh root UUID succeeds cleanly.
+  constexpr int64_t kRetryRootUuid = 8800;
+  constexpr int64_t kRetrySub1Uuid = 8801;
+  StartTransferRequest retry_sub1 = WindowedSubPlanBase(
+      kRetrySub1Uuid, kRetryRootUuid, kReqId, /*block_id=*/1,
+      /*is_sender=*/true);
+  retry_sub1.set_sub_plan_index(1);
+  retry_sub1.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(manager.PoolReshardPush(retry_sub1, std::vector<int64_t>{1}));
+  ASSERT_TRUE(manager.dma_base()->WaitForD2hCount(2, absl::Seconds(2)));
+  EXPECT_FALSE(manager.IsSendSettled(kRetryRootUuid));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kRetryRootUuid),
+              IsOkAndHolds(false));
+  manager.dma_base()->FinishD2h(1, absl::OkStatus());
+  EXPECT_TRUE(manager.WaitUntilSendSettled(kRetryRootUuid, absl::Seconds(2)));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kRetryRootUuid),
+              IsOkAndHolds(true));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelSendWithoutRootUuidFieldFallsBackToAnchoredSubPlanChain) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager receiver(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/2,
+      /*physical_size=*/kStride * kNumBlocks, /*local_port=*/0);
+  absl::Cleanup finish_recv_dmas = [&]() {
+    receiver.dma_base()->FinishAllPendingDma();
+  };
+  ASSERT_NE(receiver.base()->InitTransportServer(), nullptr);
+  const std::string receiver_ep =
+      absl::StrCat(receiver.base()->local_ip(), ":",
+                   receiver.base()->local_port().value_or(0));
+
+  ControllableDmaTestManager sender(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/2,
+      /*physical_size=*/kStride * kNumBlocks, /*local_port=*/0);
+  absl::Cleanup finish_send_dmas = [&]() {
+    sender.dma_base()->FinishAllPendingDma();
+  };
+  ASSERT_NE(sender.base()->InitTransportServer(), nullptr);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(receiver.base()->RegisterPools({pool}, /*staging_leases=*/2));
+  ABSL_ASSERT_OK(sender.base()->RegisterPools({pool}, /*staging_leases=*/2));
+
+  constexpr int64_t kRootUuid = 8650;
+  constexpr int64_t kSub1Uuid = 8651;
+  constexpr int64_t kSub2Uuid = 8652;
+  const std::string kReqId = "legacy_windowed_send_req";
+
+  // root_uuid == 0 simulates a legacy controller: sub-plan 0 anchors the chain.
+  StartTransferRequest sub0_recv =
+      WindowedSubPlanBase(kRootUuid, /*root_uuid=*/0, kReqId, /*block_id=*/0);
+  sub0_recv.set_sub_plan_index(0);
+  sub0_recv.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(
+      receiver.PoolReshardRegisterRecv(sub0_recv, std::vector<int64_t>{0}));
+
+  StartTransferRequest sub0_send = WindowedSubPlanBase(
+      kRootUuid, /*root_uuid=*/0, kReqId, /*block_id=*/0, /*is_sender=*/true);
+  sub0_send.set_sub_plan_index(0);
+  sub0_send.set_sub_plan_count(3);
+  (*sub0_send.mutable_shard_push_schedules())[0]
+      .mutable_entries(0)
+      ->set_dst_peer(receiver_ep);
+  ABSL_ASSERT_OK(sender.PoolReshardPush(sub0_send, std::vector<int64_t>{0}));
+  ASSERT_TRUE(sender.dma_base()->WaitForD2hCount(1, absl::Seconds(2)));
+  sender.dma_base()->FinishD2h(0, absl::OkStatus());
+  ASSERT_TRUE(receiver.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+  receiver.dma_base()->FinishH2d(0, absl::OkStatus());
+  ASSERT_TRUE(sender.WaitUntilSendSettled(kRootUuid, absl::Seconds(2)));
+  EXPECT_THAT(sender.CompleteReadWithDetails().sent, IsEmpty());
+  EXPECT_EQ(sender.base()->PoolStagingSummary()[0].free_slots, 2);
+
+  // Sub-plan 1 runs under a derived UUID with root_uuid == 0 and in-flight D2H.
+  StartTransferRequest sub1_send = WindowedSubPlanBase(
+      kSub1Uuid, /*root_uuid=*/0, kReqId, /*block_id=*/1, /*is_sender=*/true);
+  sub1_send.set_sub_plan_index(1);
+  sub1_send.set_sub_plan_count(3);
+  ABSL_ASSERT_OK(sender.PoolReshardPush(sub1_send, std::vector<int64_t>{1}));
+  ASSERT_TRUE(sender.dma_base()->WaitForD2hCount(2, absl::Seconds(2)));
+  EXPECT_EQ(sender.base()->PoolStagingSummary()[0].free_slots, 1);
+
+  EXPECT_FALSE(sender.IsSendSettled(kRootUuid));
+  EXPECT_THAT(sender.CancelSendAndCheckSettled(kRootUuid), IsOkAndHolds(false));
+  EXPECT_FALSE(sender.IsSendSettled(kRootUuid));
+
+  StartTransferRequest sub2_send = WindowedSubPlanBase(
+      kSub2Uuid, /*root_uuid=*/0, kReqId, /*block_id=*/2, /*is_sender=*/true);
+  sub2_send.set_sub_plan_index(2);
+  sub2_send.set_sub_plan_count(3);
+  EXPECT_THAT(sender.PoolReshardPush(sub2_send, std::vector<int64_t>{2}),
+              StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(sender.base()->GetSession(kSub2Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  sender.dma_base()->FinishD2h(1, absl::OkStatus());
+  EXPECT_TRUE(sender.WaitUntilSendSettled(kRootUuid, absl::Seconds(2)));
+  EXPECT_EQ(sender.base()->PoolStagingSummary()[0].free_slots, 2);
+  EXPECT_THAT(sender.CancelSendAndCheckSettled(kRootUuid), IsOkAndHolds(true));
+  EXPECT_THAT(sender.base()->GetSession(kSub1Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelSendWhileLaterSubPlanPendingSetupBlocksStart) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks, /*local_port=*/0);
+  ASSERT_NE(manager.base()->InitTransportServer(), nullptr);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  ABSL_ASSERT_OK(GetFaultInjector().Install({FaultInjectionRule{
+      .hook = std::string(hooks::kKvCacheManagerPoolReshardSendSetup),
+      .action = FaultInjectionType::kDelay,
+      .probability = 1.0,
+      .min_delay_ms = 400,
+      .max_delay_ms = 400}}));
+  absl::Cleanup reset_faults = []() { GetFaultInjector().Reset(); };
+
+  constexpr int64_t kRootUuid = 8750;
+  constexpr int64_t kSub1Uuid = 8751;
+  StartTransferRequest sub1_send =
+      WindowedSubPlanBase(kSub1Uuid, kRootUuid, "pending_windowed_send_req",
+                          /*block_id=*/1, /*is_sender=*/true);
+  sub1_send.set_sub_plan_index(1);
+  sub1_send.set_sub_plan_count(2);
+  absl::Status start_status;
+  std::thread starter([&]() {
+    start_status = manager.PoolReshardPush(sub1_send, std::vector<int64_t>{1});
+  });
+  while (GetFaultInjector().GetHitCount(
+             hooks::kKvCacheManagerPoolReshardSendSetup) == 0) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+
+  EXPECT_FALSE(manager.IsSendSettled(kRootUuid));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  starter.join();
+
+  EXPECT_THAT(start_status, StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_TRUE(manager.IsSendSettled(kRootUuid));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kRootUuid), IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(kSub1Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelReceiveWhileLaterSubPlanPendingPrepDrainsActiveSibling) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks);
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  constexpr int64_t kRootUuid = 8520;
+  constexpr int64_t kSub1Uuid = 8521;
+  const std::string kReqId = "pending_windowed_recv_req";
+
+  // Sub-plan 0 holds the only staging slot (idle, no push arrived yet).
+  StartTransferRequest sub0_recv =
+      WindowedSubPlanBase(kRootUuid, kRootUuid, kReqId, /*block_id=*/0);
+  sub0_recv.set_sub_plan_index(0);
+  sub0_recv.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub0_recv, std::vector<int64_t>{0}));
+  ASSERT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 0);
+
+  // Sub-plan 1 blocks in AcquirePoolStagingLease while pending preparation.
+  StartTransferRequest sub1_recv =
+      WindowedSubPlanBase(kSub1Uuid, kRootUuid, kReqId, /*block_id=*/1);
+  sub1_recv.set_sub_plan_index(1);
+  sub1_recv.set_sub_plan_count(2);
+  absl::Status sub1_status;
+  std::thread preparing([&]() {
+    sub1_status =
+        manager.PoolReshardRegisterRecv(sub1_recv, std::vector<int64_t>{1});
+  });
+  const absl::Time wait_deadline = absl::Now() + absl::Seconds(2);
+  while (manager.IsReceiveSettled(kSub1Uuid) && absl::Now() < wait_deadline) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  ASSERT_FALSE(manager.IsReceiveSettled(kSub1Uuid));
+  ASSERT_FALSE(manager.IsReceiveSettled(kRootUuid));
+
+  // Cancelling kRootUuid must return false while sub-plan 1 is pending, AND
+  // finish sub-plan 0 immediately so sub-plan 1 unblocks and cancels cleanly
+  // without waiting for the staging lease timeout.
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  preparing.join();
+
+  EXPECT_THAT(sub1_status, StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_TRUE(manager.IsReceiveSettled(kRootUuid));
+  EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 1);
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(true));
+  EXPECT_THAT(manager.base()->GetSession(kRootUuid),
+              StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_THAT(manager.base()->GetSession(kSub1Uuid),
+              StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelAndIsSettledZeroLeavesActiveTransferSessionsUntouched) {
+  TestManager manager;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({DensePool("fa")}));
+
+  constexpr uint64_t kRecvUuid = 8901;
+  constexpr uint64_t kSendUuid = 8902;
+  constexpr uint64_t kActiveRecvUuid = 8903;
+  constexpr uint64_t kActiveSendUuid = 8904;
+
+  ABSL_ASSERT_OK(manager.RegisterRecv(kRecvUuid, "legacy_recv",
+                                      /*expected_block_count=*/1));
+  EXPECT_EQ(
+      manager.NotifyForRead("legacy_send", kSendUuid,
+                            /*block_ids=*/{0},
+                            /*deadline=*/std::nullopt, BlockLocation::kHost),
+      static_cast<int64_t>(kSendUuid));
+  ABSL_ASSERT_OK(manager.RegisterActivePlan(
+      kActiveRecvUuid, BlockPlan(kActiveRecvUuid, {0}, {1}, MEMORY_TYPE_DRAM),
+      /*is_sender=*/false));
+  StartTransferRequest active_send_plan =
+      BlockPlan(kActiveSendUuid, {0}, {1}, MEMORY_TYPE_DRAM);
+  active_send_plan.set_is_sender(true);
+  ABSL_ASSERT_OK(manager.RegisterActivePlan(kActiveSendUuid, active_send_plan,
+                                            /*is_sender=*/true));
+
+  TF_ASSERT_OK_AND_ASSIGN(auto recv_session, manager.GetSession(kRecvUuid));
+  TF_ASSERT_OK_AND_ASSIGN(auto send_session, manager.GetSession(kSendUuid));
+  TF_ASSERT_OK_AND_ASSIGN(auto active_recv_session,
+                       manager.GetSession(kActiveRecvUuid));
+  TF_ASSERT_OK_AND_ASSIGN(auto active_send_session,
+                       manager.GetSession(kActiveSendUuid));
+
+  // Querying or cancelling uuid=0 must not match unrelated sessions registered
+  // under non-zero uuids (regression guard against root_uuid==0 default match).
+  EXPECT_TRUE(manager.IsReceiveSettled(/*uuid=*/0));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(/*uuid=*/0),
+              IsOkAndHolds(true));
+  EXPECT_TRUE(manager.IsSendSettled(/*uuid=*/0));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(/*uuid=*/0),
+              IsOkAndHolds(true));
+
+  EXPECT_FALSE(recv_session->Done());
+  EXPECT_FALSE(send_session->Done());
+  EXPECT_FALSE(active_recv_session->Done());
+  EXPECT_FALSE(active_send_session->Done());
+  EXPECT_FALSE(manager.IsReceiveSettled(kRecvUuid));
+  EXPECT_FALSE(manager.IsSendSettled(kSendUuid));
+  EXPECT_FALSE(manager.IsReceiveSettled(kActiveRecvUuid));
+  EXPECT_FALSE(manager.IsSendSettled(kActiveSendUuid));
+
+  // RegisterActivePlan sessions stamped with a root_uuid are drained by their
+  // root cancel consistently with the pre-registration root cancel check.
+  constexpr uint64_t kActiveChainRoot = 8909;
+  constexpr uint64_t kActiveChainSub = 8910;
+  StartTransferRequest chained_active_recv =
+      BlockPlan(kActiveChainSub, {0}, {1}, MEMORY_TYPE_DRAM);
+  chained_active_recv.set_root_uuid(kActiveChainRoot);
+  ABSL_ASSERT_OK(manager.RegisterActivePlan(
+      kActiveChainSub, chained_active_recv, /*is_sender=*/false));
+  EXPECT_FALSE(manager.IsReceiveSettled(kActiveChainRoot));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kActiveChainRoot),
+              IsOkAndHolds(true));
+  EXPECT_THAT(manager.GetSession(kActiveChainSub),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  // Clean up remaining active sessions.
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRecvUuid),
+              IsOkAndHolds(true));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kSendUuid), IsOkAndHolds(true));
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kActiveRecvUuid),
+              IsOkAndHolds(true));
+  EXPECT_THAT(manager.CancelSendAndCheckSettled(kActiveSendUuid),
+              IsOkAndHolds(true));
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelReceiveWithUnpolledDoneSub0AndActiveSub1DefersFailureUntilDrain) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/1,
+      /*physical_size=*/kStride * kNumBlocks);
+  absl::Cleanup finish_dmas = [&]() {
+    manager.dma_base()->FinishAllPendingDma();
+  };
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/1));
+
+  constexpr int64_t kRootUuid = 8920;
+  constexpr int64_t kSub1Uuid = 8921;
+  const std::string kReqId = "r1_unpolled_sub0_active_sub1_req";
+
+  // Sub-plan 0 completes H2D OK without an intervening
+  // CompleteReadWithDetails() poll, so it remains in sessions_ with Done() ==
+  // true and status OK.
+  StartTransferRequest sub0_plan =
+      WindowedSubPlanBase(kRootUuid, kRootUuid, kReqId, /*block_id=*/0);
+  sub0_plan.set_sub_plan_index(0);
+  sub0_plan.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub0_plan, std::vector<int64_t>{0}));
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransferSession> sub0_session,
+                       manager.base()->GetSession(kRootUuid));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{0},
+                                    /*total_bytes=*/16, /*uuid=*/kRootUuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kRootUuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+  manager.dma_base()->FinishH2d(0, absl::OkStatus());
+  ASSERT_TRUE(sub0_session->Done());
+  ABSL_ASSERT_OK(sub0_session->GetStatus());
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransferSession> still_registered_sub0,
+                       manager.base()->GetSession(kRootUuid));
+  EXPECT_EQ(still_registered_sub0, sub0_session);
+
+  // Sub-plan 1 registers and pauses inside PJRT H2D (!Done()).
+  StartTransferRequest sub1_plan =
+      WindowedSubPlanBase(kSub1Uuid, kRootUuid, kReqId, /*block_id=*/1);
+  sub1_plan.set_sub_plan_index(1);
+  sub1_plan.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub1_plan, std::vector<int64_t>{1}));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{1},
+                                    /*total_bytes=*/16, /*uuid=*/kSub1Uuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kSub1Uuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(2, absl::Seconds(2)));
+
+  // Cancelling kRootUuid must leave sub0's terminal OK status intact, report
+  // settled=false while sub1 H2D is still in flight, and emit no premature
+  // terminal via CompleteReadWithDetails().
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  EXPECT_FALSE(manager.IsReceiveSettled(kRootUuid));
+  ABSL_EXPECT_OK(sub0_session->GetStatus());
+  {
+    CompleteReadResult while_draining = manager.CompleteReadWithDetails();
+    EXPECT_THAT(while_draining.sent, IsEmpty());
+    EXPECT_THAT(while_draining.received, IsEmpty());
+    EXPECT_THAT(while_draining.failed, IsEmpty());
+  }
+
+  // Releasing sub-plan 1's H2D settles the chain and surfaces failed once.
+  manager.dma_base()->FinishH2d(1, absl::OkStatus());
+  EXPECT_TRUE(manager.IsReceiveSettled(kRootUuid));
+  {
+    CompleteReadResult settled = manager.CompleteReadWithDetails();
+    EXPECT_THAT(settled.sent, IsEmpty());
+    EXPECT_THAT(settled.received, IsEmpty());
+    EXPECT_THAT(settled.failed, ElementsAre(kReqId));
+    ASSERT_TRUE(settled.details.contains(kReqId));
+    EXPECT_EQ(settled.details.at(kReqId).code.value_or(""), "CANCELLED");
+  }
+  {
+    CompleteReadResult second_poll = manager.CompleteReadWithDetails();
+    EXPECT_THAT(second_poll.sent, IsEmpty());
+    EXPECT_THAT(second_poll.received, IsEmpty());
+    EXPECT_THAT(second_poll.failed, IsEmpty());
+  }
+}
+
+TEST(SubPlanChainTest,
+     SiblingFailureWhileOtherSubPlanH2dActiveDefersFailureUntilDmaSettles) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/2,
+      /*physical_size=*/kStride * kNumBlocks);
+  absl::Cleanup finish_dmas = [&]() {
+    manager.dma_base()->FinishAllPendingDma();
+  };
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/2));
+
+  constexpr int64_t kRootUuid = 8930;
+  constexpr int64_t kSub1Uuid = 8931;
+  const std::string kReqId = "sibling_failure_while_dma_active_req";
+
+  StartTransferRequest sub0_plan =
+      WindowedSubPlanBase(kRootUuid, kRootUuid, kReqId, /*block_id=*/0);
+  sub0_plan.set_sub_plan_index(0);
+  sub0_plan.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub0_plan, std::vector<int64_t>{0}));
+
+  StartTransferRequest sub1_plan =
+      WindowedSubPlanBase(kSub1Uuid, kRootUuid, kReqId, /*block_id=*/1);
+  sub1_plan.set_sub_plan_index(1);
+  sub1_plan.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub1_plan, std::vector<int64_t>{1}));
+
+  // Pause sub-plan 1 in PJRT H2D (promise index 0).
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{1},
+                                    /*total_bytes=*/16, /*uuid=*/kSub1Uuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kSub1Uuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+
+  // Fail sub-plan 0 via H2D InternalError (promise index 1) while sub-plan 1's
+  // H2D is still in flight.
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{0},
+                                    /*total_bytes=*/16, /*uuid=*/kRootUuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kRootUuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(2, absl::Seconds(2)));
+  manager.dma_base()->FinishH2d(1, absl::InternalError("sub0 h2d failure"));
+
+  // Failure emission must wait until sub-plan 1's H2D finishes so the caller
+  // does not free HBM blocks while sub-plan 1 is still writing to them.
+  {
+    CompleteReadResult while_active = manager.CompleteReadWithDetails();
+    EXPECT_THAT(while_active.sent, IsEmpty());
+    EXPECT_THAT(while_active.received, IsEmpty());
+    EXPECT_THAT(while_active.failed, IsEmpty());
+  }
+  EXPECT_FALSE(manager.IsReceiveSettled(kRootUuid));
+
+  // Sub-plan 1 finishes OK: the chain must still report failed once with
+  // sub-plan 0's failure reason and must not report received.
+  manager.dma_base()->FinishH2d(0, absl::OkStatus());
+  EXPECT_TRUE(manager.IsReceiveSettled(kRootUuid));
+  {
+    CompleteReadResult settled = manager.CompleteReadWithDetails();
+    EXPECT_THAT(settled.sent, IsEmpty());
+    EXPECT_THAT(settled.received, IsEmpty());
+    EXPECT_THAT(settled.failed, ElementsAre(kReqId));
+    ASSERT_TRUE(settled.details.contains(kReqId));
+    EXPECT_EQ(settled.details.at(kReqId).code.value_or(""), "INTERNAL");
+    EXPECT_THAT(settled.details.at(kReqId).reason.value_or(""),
+                ::testing::AllOf(::testing::HasSubstr("sub-plan 0 of 2"),
+                                 ::testing::HasSubstr("sub0 h2d failure")));
+  }
+  {
+    CompleteReadResult second_poll = manager.CompleteReadWithDetails();
+    EXPECT_THAT(second_poll.sent, IsEmpty());
+    EXPECT_THAT(second_poll.received, IsEmpty());
+    EXPECT_THAT(second_poll.failed, IsEmpty());
+  }
+}
+
+TEST(PoolReshardCancelDrainTest,
+     CancelWithIdleSub0AndActiveSub1DefersChainFailureUntilSub1Drains) {
+  constexpr int64_t kStride = 128;
+  constexpr int64_t kNumBlocks = 16;
+  ControllableDmaTestManager manager(
+      /*slice_byte_size=*/kStride, /*host_blocks=*/2,
+      /*physical_size=*/kStride * kNumBlocks);
+  absl::Cleanup finish_dmas = [&]() {
+    manager.dma_base()->FinishAllPendingDma();
+  };
+
+  kv_cache::PoolSpec pool = DensePool("fa", kStride, "bf16");
+  pool.num_blocks = kNumBlocks;
+  pool.staging_blocks_per_request = 1;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({pool}, /*staging_leases=*/2));
+
+  constexpr int64_t kRootUuid = 8940;
+  constexpr int64_t kSub1Uuid = 8941;
+  const std::string kReqId = "idle_sub0_active_sub1_cancel_req";
+
+  // Sub-plan 0 is registered and idle (in_flight_ == 0); sub-plan 1 is paused
+  // in PJRT H2D.
+  StartTransferRequest sub0_plan =
+      WindowedSubPlanBase(kRootUuid, kRootUuid, kReqId, /*block_id=*/0);
+  sub0_plan.set_sub_plan_index(0);
+  sub0_plan.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub0_plan, std::vector<int64_t>{0}));
+
+  StartTransferRequest sub1_plan =
+      WindowedSubPlanBase(kSub1Uuid, kRootUuid, kReqId, /*block_id=*/1);
+  sub1_plan.set_sub_plan_index(1);
+  sub1_plan.set_sub_plan_count(2);
+  ABSL_ASSERT_OK(
+      manager.PoolReshardRegisterRecv(sub1_plan, std::vector<int64_t>{1}));
+  ASSERT_FALSE(manager.base()
+                   ->GetBlockChunks(/*layer_idx=*/0, /*shard_idx=*/0,
+                                    std::vector<int64_t>{1},
+                                    /*total_bytes=*/16, /*uuid=*/kSub1Uuid,
+                                    /*sender_node_id=*/0)
+                   .empty());
+  ABSL_ASSERT_OK(
+      manager.base()->OnLayerReceived(/*layer_idx=*/0, /*uuid=*/kSub1Uuid));
+  ASSERT_TRUE(manager.dma_base()->WaitForH2dCount(1, absl::Seconds(2)));
+
+  // Cancelling settles sub-plan 0 immediately while sub-plan 1 is still
+  // draining; failed_recving must stay empty until sub-plan 1 finishes H2D.
+  EXPECT_THAT(manager.CancelReceiveAndCheckSettled(kRootUuid),
+              IsOkAndHolds(false));
+  EXPECT_FALSE(manager.IsReceiveSettled(kRootUuid));
+  {
+    CompleteReadResult while_draining = manager.CompleteReadWithDetails();
+    EXPECT_THAT(while_draining.sent, IsEmpty());
+    EXPECT_THAT(while_draining.received, IsEmpty());
+    EXPECT_THAT(while_draining.failed, IsEmpty());
+  }
+
+  manager.dma_base()->FinishH2d(0, absl::OkStatus());
+  EXPECT_TRUE(manager.IsReceiveSettled(kRootUuid));
+  {
+    CompleteReadResult settled = manager.CompleteReadWithDetails();
+    EXPECT_THAT(settled.sent, IsEmpty());
+    EXPECT_THAT(settled.received, IsEmpty());
+    EXPECT_THAT(settled.failed, ElementsAre(kReqId));
+    ASSERT_TRUE(settled.details.contains(kReqId));
+    EXPECT_EQ(settled.details.at(kReqId).code.value_or(""), "CANCELLED");
+    EXPECT_THAT(settled.details.at(kReqId).reason.value_or(""),
+                ::testing::HasSubstr("sub-plan 0 of 2"));
+  }
+}
+
+TEST(PoolReshardCancelDrainTest,
+     ReceiveSessionDoneStatusIsImmutableWhileDrainingStillRecordsError) {
+  TestManager manager;
+  ABSL_ASSERT_OK(manager.base()->RegisterPools({DensePool("fa")}));
+  manager.AttachPlaceholderDeviceHold();
+
+  // ReshardReceiveSession: once Done() with OK, Finish(CancelledError) is a
+  // no-op and preserves OK status.
+  constexpr uint64_t kReshardDoneUuid = 8950;
+  ABSL_ASSERT_OK(manager.PoolReshardRegisterRecv(ValidPlan(kReshardDoneUuid),
+                                                 std::vector<int64_t>{0}));
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransferSession> reshard_done_session,
+                       manager.GetSession(kReshardDoneUuid));
+  manager.FinishPoolReshardRecvPool(kReshardDoneUuid, /*pool_idx=*/0,
+                                    absl::OkStatus());
+  ASSERT_TRUE(reshard_done_session->Done());
+  ABSL_ASSERT_OK(reshard_done_session->GetStatus());
+  reshard_done_session->Finish(absl::CancelledError("late cancel after done"));
+  EXPECT_TRUE(reshard_done_session->Done());
+  ABSL_EXPECT_OK(reshard_done_session->GetStatus());
+
+  // ReshardReceiveSession: an error arriving while draining_ && !done_ is
+  // still recorded before EndOp() settles the session.
+  constexpr uint64_t kReshardDrainingUuid = 8951;
+  ABSL_ASSERT_OK(manager.PoolReshardRegisterRecv(
+      ValidPlan(kReshardDrainingUuid), std::vector<int64_t>{0}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransferSession> reshard_draining_session,
+      manager.GetSession(kReshardDrainingUuid));
+  ASSERT_TRUE(reshard_draining_session->TryBeginOp());
+  reshard_draining_session->Finish(absl::OkStatus());
+  ASSERT_TRUE(reshard_draining_session->IsDraining());
+  ASSERT_FALSE(reshard_draining_session->Done());
+  reshard_draining_session->Finish(absl::InternalError("h2d error in drain"));
+  reshard_draining_session->EndOp();
+  EXPECT_TRUE(reshard_draining_session->Done());
+  EXPECT_THAT(reshard_draining_session->GetStatus(),
+              StatusIs(absl::StatusCode::kInternal));
+
+  // TransferReceiveSession: once Done() with OK, Finish(CancelledError) leaves
+  // status OK and CompleteReadWithDetails reports it as received.
+  constexpr uint64_t kTransferDoneUuid = 8952;
+  ABSL_ASSERT_OK(manager.RegisterRecv(kTransferDoneUuid,
+                                      "transfer_recv_done_ok",
+                                      /*expected_block_count=*/1));
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransferSession> transfer_done_session,
+                       manager.GetSession(kTransferDoneUuid));
+  transfer_done_session->Finish(absl::OkStatus());
+  ASSERT_TRUE(transfer_done_session->Done());
+  ABSL_ASSERT_OK(transfer_done_session->GetStatus());
+  transfer_done_session->Finish(absl::CancelledError("late cancel after done"));
+  EXPECT_TRUE(transfer_done_session->Done());
+  ABSL_EXPECT_OK(transfer_done_session->GetStatus());
+
+  // TransferReceiveSession: an error arriving while draining_ && !done_ is
+  // still recorded.
+  constexpr uint64_t kTransferDrainingUuid = 8953;
+  ABSL_ASSERT_OK(manager.RegisterRecv(kTransferDrainingUuid,
+                                      "transfer_recv_draining_err",
+                                      /*expected_block_count=*/1));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<TransferSession> transfer_draining_session,
+      manager.GetSession(kTransferDrainingUuid));
+  ASSERT_TRUE(transfer_draining_session->TryBeginOp());
+  transfer_draining_session->Finish(absl::OkStatus());
+  ASSERT_TRUE(transfer_draining_session->IsDraining());
+  ASSERT_FALSE(transfer_draining_session->Done());
+  transfer_draining_session->Finish(absl::InternalError("h2d error in drain"));
+  transfer_draining_session->EndOp();
+  EXPECT_TRUE(transfer_draining_session->Done());
+  EXPECT_THAT(transfer_draining_session->GetStatus(),
+              StatusIs(absl::StatusCode::kInternal));
+
+  CompleteReadResult polled = manager.CompleteReadWithDetails();
+  EXPECT_THAT(polled.received,
+              ::testing::UnorderedElementsAre("pool_reshard_req_8950",
+                                              "transfer_recv_done_ok"));
+  EXPECT_THAT(polled.failed,
+              ::testing::UnorderedElementsAre("pool_reshard_req_8951",
+                                              "transfer_recv_draining_err"));
 }
 
 }  // namespace

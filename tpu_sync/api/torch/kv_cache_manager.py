@@ -114,12 +114,19 @@ def _native_block_location(location: BlockLocation, what: str) -> Any:
   return native_by_location[location]
 
 
+SUPPORTS_CANCEL_RECEIVE = True
+SUPPORTS_CANCEL_SEND = True
+
+
 class KVCacheManager:
   """Wrapper around compiled C++ KV Cache Manager.
 
   This class has been repurposed to expose the TransferEngine API interface
   for distributed disaggregated KV-cache movement on PyTorch TPUs.
   """
+
+  SUPPORTS_CANCEL_RECEIVE = True
+  SUPPORTS_CANCEL_SEND = True
 
   def __init__(
       self,
@@ -330,6 +337,22 @@ class KVCacheManager:
   def unregister_active_plan(self, uuid: int) -> None:
     """Removes a previously registered strided push plan."""
     self._impl.unregister_active_plan(uuid)
+
+  def cancel_receive(self, uuid: int) -> bool:
+    """Cancels a receive by UUID and returns True iff already settled."""
+    return bool(self._impl.cancel_receive(int(uuid)))
+
+  def is_receive_settled(self, uuid: int) -> bool:
+    """Returns True iff no receive DMA or incoming push is in flight."""
+    return bool(self._impl.is_receive_settled(int(uuid)))
+
+  def cancel_send(self, uuid: int) -> bool:
+    """Cancels a send by UUID and returns True iff already settled."""
+    return bool(self._impl.cancel_send(int(uuid)))
+
+  def is_send_settled(self, uuid: int) -> bool:
+    """Returns True iff no send DMA or outgoing push is in flight."""
+    return bool(self._impl.is_send_settled(int(uuid)))
 
   def plan_host_blocks(self, uuid: int, block_ids: Sequence[int]) -> List[int]:
     """Host blocks staging ``block_ids`` under a registered plan.

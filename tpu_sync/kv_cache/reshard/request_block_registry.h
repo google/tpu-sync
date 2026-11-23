@@ -15,16 +15,19 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_KV_CACHE_RESHARD_REQUEST_BLOCK_REGISTRY_H_
 #define THIRD_PARTY_TPU_RAIDEN_KV_CACHE_RESHARD_REQUEST_BLOCK_REGISTRY_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/btree_map.h"
+#include "absl/container/btree_set.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -44,6 +47,12 @@ namespace reshard {
 // time.monotonic() for TTL tests.
 class RequestBlockRegistry {
  public:
+  // Retained claims (see RetainedClaim) past which each new one logs a
+  // warning. A retained claim always has an owner, so it is never evicted:
+  // evicting it would read kUnknown and let CancelIfUnclaimed() free blocks a
+  // transfer may still be moving.
+  static constexpr size_t kMaxRetainedClaims = 4096;
+
   using Clock = std::function<double()>;
 
   // Ordered comparator so error strings and sweeps render deterministically
@@ -122,6 +131,10 @@ class RequestBlockRegistry {
  private:
   using LifecycleKey = std::pair<std::string, int64_t>;
   using BlockKey = std::pair<std::string, RaidenId>;
+  // Source units of a claim, ordered like every other registry sweep.
+  using UnitSet = absl::btree_set<RaidenId, RaidenIdLess>;
+  // Opaque claim-owner identities; their order is never observed.
+  using OwnerSet = absl::flat_hash_set<const void*>;
 
   struct BlockKeyLess {
     bool operator()(const BlockKey& a, const BlockKey& b) const {
@@ -131,10 +144,30 @@ class RequestBlockRegistry {
   };
 
   struct Completions {
-    std::set<RaidenId, RaidenIdLess> units;
+    UnitSet units;
     double expires_at = 0.0;
   };
 
+  // Lightweight claimed tombstone retained after `claimed_` passes `ttl_s_`
+  // while the transfer has not yet been retired by `Complete()`, `Release()`,
+  // `CancelClaim()`, or `AbandonClaim()`. Heavy `request_blocks_` span vectors
+  // are reclaimed at `ttl_s_`, while `Status()` continues reporting `kClaimed`
+  // and `CancelIfUnclaimed()` continues refusing cancellation until retired.
+  // `owners` is never empty: the last owner's `AbandonClaim()` erases the
+  // entry and its `CancelClaim()` retires it.
+  struct RetainedClaim {
+    UnitSet units;
+    OwnerSet owners;
+    UnitSet completed_units;
+  };
+
+  bool IsClaimedLocked(const LifecycleKey& key) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void RetainExpiredClaimLocked(const LifecycleKey& key, UnitSet units,
+                                OwnerSet owners, UnitSet completed_units)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void EraseRetainedClaimLocked(const LifecycleKey& key)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void PurgeExpiredRequestBlocksLocked(double now)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void PurgeExpiredLifecycleLocked(double now)
@@ -149,14 +182,14 @@ class RequestBlockRegistry {
   std::map<BlockKey, RequestBlockRegistration, BlockKeyLess> request_blocks_
       ABSL_GUARDED_BY(mu_);
   std::map<LifecycleKey, double> claimed_ ABSL_GUARDED_BY(mu_);
-  std::map<LifecycleKey, std::set<RaidenId, RaidenIdLess>> claimed_units_
-      ABSL_GUARDED_BY(mu_);
+  std::map<LifecycleKey, UnitSet> claimed_units_ ABSL_GUARDED_BY(mu_);
   // Every planning attempt holding the claim; a pipelined consumer plans
   // one request once per destination stage, all against the same source
   // unit set, and the claim outlives the last of them.
-  std::map<LifecycleKey, std::set<const void*>> claimed_owners_
-      ABSL_GUARDED_BY(mu_);
+  std::map<LifecycleKey, OwnerSet> claimed_owners_ ABSL_GUARDED_BY(mu_);
   std::map<LifecycleKey, Completions> completed_units_ ABSL_GUARDED_BY(mu_);
+  absl::btree_map<LifecycleKey, RetainedClaim> retained_claims_
+      ABSL_GUARDED_BY(mu_);
   std::map<LifecycleKey, double> cancelled_ ABSL_GUARDED_BY(mu_);
 };
 

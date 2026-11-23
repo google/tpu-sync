@@ -300,6 +300,36 @@ NB_MODULE(_tpu_raiden_host, m) {
           },
           nb::arg("uuid"))
       .def(
+          "cancel_receive",
+          [](HostKVCacheManager& self, uint64_t uuid) {
+            absl::StatusOr<bool> settled =
+                self.CancelReceiveAndCheckSettled(uuid);
+            ThrowIfError(settled.status(),
+                         "KVCacheManager cancel_receive failed");
+            return *settled;
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "is_receive_settled",
+          [](const HostKVCacheManager& self, uint64_t uuid) {
+            return self.IsReceiveSettled(uuid);
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "cancel_send",
+          [](HostKVCacheManager& self, uint64_t uuid) {
+            absl::StatusOr<bool> settled = self.CancelSendAndCheckSettled(uuid);
+            ThrowIfError(settled.status(), "KVCacheManager cancel_send failed");
+            return *settled;
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "is_send_settled",
+          [](const HostKVCacheManager& self, uint64_t uuid) {
+            return self.IsSendSettled(uuid);
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
           "push_registered_plan",
           [](HostKVCacheManager& self, uint64_t uuid, const std::string& peer,
              const std::vector<int>& src_block_ids,
@@ -338,6 +368,10 @@ NB_MODULE(_tpu_raiden_host, m) {
           },
           nb::arg("layer_idx"), nb::arg("block_id"), nb::arg("payload"));
   tpu_raiden::torch_bindings::BindPoolApi<HostRaidenFuture>(manager_cls);
+  manager_cls.attr("SUPPORTS_CANCEL_RECEIVE") = true;
+  manager_cls.attr("SUPPORTS_CANCEL_SEND") = true;
+  m.attr("SUPPORTS_CANCEL_RECEIVE") = true;
+  m.attr("SUPPORTS_CANCEL_SEND") = true;
 }
 
 }  // namespace tpu_raiden

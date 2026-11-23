@@ -281,10 +281,11 @@ class TransferReceiveSession
   // landed, closes the network phase (last packet, metrics) and finishes the
   // receive; there is no H2D step after it.
   absl::Status SettleHostLayer(size_t layer_idx);
-  // Transitions the session into draining/completed state. If |status| is
-  // non-OK and this is the first failure, records |status| and attributes the
-  // failure to |phase| (or infers the current phase via CurrentPhaseLocked()
-  // if |phase| is omitted).
+  // Transitions the session into draining/completed state. No-op once |done_|
+  // is true so a settled session's terminal status is immutable. If |status|
+  // is non-OK and this is the first failure before settlement, records
+  // |status| and attributes the failure to |phase| (or infers the current
+  // phase via CurrentPhaseLocked() if |phase| is omitted).
   void FinishLocked(const absl::Status& status = absl::OkStatus(),
                     std::optional<absl::string_view> phase = std::nullopt)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);

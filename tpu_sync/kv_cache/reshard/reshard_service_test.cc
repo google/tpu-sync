@@ -62,8 +62,10 @@ namespace kv_cache {
 namespace reshard {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::AllOf;
+using ::testing::Each;
 using ::testing::HasSubstr;
 
 RaidenId Unit(int rank) {
@@ -1250,6 +1252,7 @@ TEST_F(ReshardStackTest, WindowedRequestChainsOneSubTransferPerWindow) {
     EXPECT_FALSE(arm.is_sender());
     EXPECT_EQ(arm.sub_plan_index(), j);
     EXPECT_EQ(arm.sub_plan_count(), 4);
+    EXPECT_EQ(arm.root_uuid(), 60);
     EXPECT_EQ(arm.uuid(), SubPlanUuid(60, j));
     EXPECT_TRUE(uuids.insert(arm.uuid()).second);
     EXPECT_EQ(arm.req_id(), "req-win");
@@ -1269,6 +1272,7 @@ TEST_F(ReshardStackTest, WindowedRequestChainsOneSubTransferPerWindow) {
     EXPECT_EQ(dispatch.uuid(), arm.uuid());
     EXPECT_EQ(dispatch.sub_plan_index(), j);
     EXPECT_EQ(dispatch.sub_plan_count(), 4);
+    EXPECT_EQ(dispatch.root_uuid(), 60);
     const auto& schedule = dispatch.shard_push_schedules().at(0);
     ASSERT_EQ(schedule.entries_size(), 1);
     EXPECT_EQ(schedule.entries(0).src_block_id(), src_blocks[j]);
@@ -3374,6 +3378,180 @@ TEST(ReshardControlPipeTest, ClientSeesAReleasedTransfer) {
 
     service.StopServer();
   }
+}
+
+TEST_F(ReshardStackTest, LookupAndClaimRefreshesSplitTtlAcrossPipelinedStages) {
+  RegisterPipelinedUnits(/*num_stages=*/2);
+  RegisterPipelinedSpans("req-split-ttl", 901, /*num_stages=*/2);
+
+  // Stage 0 claims at t = t0 + 400s (TTL = 600s), refreshing `request_blocks_`
+  // expiration to t0 + 1000s.
+  now_ += 400.0;
+  ASSERT_TRUE(
+      CoordinateStage("req-split-ttl", 901, /*num_stages=*/2, /*stage=*/0)
+          .success());
+
+  // At t = t0 + 700s (past original t0 + 600s registration expiry, within
+  // t_claim + 600s), stage 1 must still find and claim `request_blocks_`.
+  now_ += 300.0;
+  tpu_sync::rpc::ControllerResponse stage1 =
+      CoordinateStage("req-split-ttl", 901, /*num_stages=*/2, /*stage=*/1);
+  ASSERT_TRUE(stage1.success()) << stage1.message();
+}
+
+TEST_F(ReshardStackTest,
+       UnretiredClaimRetainsClaimedStatusAcrossTtlUntilCompletedOrReleased) {
+  using ProtoStatus = tpu_sync::rpc::GetRequestBlockStatusResponse;
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+
+  // 1) Claimed generation ("req-claimed-ttl", 902), 2) unclaimed registration
+  // ("req-unclaimed-ttl", 903), and 3) cancelled tombstone ("req-canc-ttl",
+  // 904).
+  RegisterSpans(0, "req-claimed-ttl", 902, 1024, 3, 0, 0, 1024);
+  RegisterSpans(1, "req-claimed-ttl", 902, 1024, 5, 1, 0, 512);
+  ASSERT_TRUE(Coordinate("req-claimed-ttl", 902, 2, {7, 9}).success());
+
+  RegisterSpans(0, "req-unclaimed-ttl", 903, 1024, 4, 0, 0, 1024);
+  RegisterSpans(0, "req-canc-ttl", 904, 1024, 6, 0, 0, 1024);
+  EXPECT_EQ(CancelIfUnclaimed("req-canc-ttl", 904).response_data(), "true");
+
+  // Rank 0 completes before TTL expiry while rank 1 is still sending.
+  auto complete = [&](const std::string& req_id, int64_t uuid, int rank) {
+    tpu_sync::rpc::ControllerRequest req;
+    req.set_command(
+        tpu_sync::rpc::ControllerRequest::COMMAND_COMPLETE_REQUEST_BLOCKS);
+    auto* complete_req = req.mutable_complete_request_blocks_request();
+    complete_req->set_req_id(req_id);
+    complete_req->set_uuid(uuid);
+    *complete_req->mutable_unit() = RaidenIdToProto(Unit(rank));
+    return HandleController(req.SerializeAsString());
+  };
+  ASSERT_TRUE(complete("req-claimed-ttl", 902, 0).success());
+
+  // Advance well past the 600s TTL (e.g. long D2H/TCP transfer with short TTL).
+  now_ += 3600.0;
+
+  // Unclaimed registrations and cancel tombstones still purge to UNKNOWN, while
+  // the unretired claim MUST stay STATUS_CLAIMED and refuse CancelIfUnclaimed.
+  EXPECT_EQ(RequestBlockStatuses("req-unclaimed-ttl", 903),
+            std::vector<int>{ProtoStatus::STATUS_UNKNOWN});
+  EXPECT_EQ(RequestBlockStatuses("req-canc-ttl", 904),
+            std::vector<int>{ProtoStatus::STATUS_UNKNOWN});
+  EXPECT_EQ(RequestBlockStatuses("req-claimed-ttl", 902),
+            std::vector<int>{ProtoStatus::STATUS_CLAIMED});
+  EXPECT_EQ(CancelIfUnclaimed("req-claimed-ttl", 902).response_data(), "false");
+
+  // When rank 1 finishes and votes Complete after TTL expiry, the retained
+  // claim retires cleanly (preserving rank 0's earlier vote) to STATUS_UNKNOWN.
+  ASSERT_TRUE(complete("req-claimed-ttl", 902, 1).success());
+  EXPECT_EQ(RequestBlockStatuses("req-claimed-ttl", 902),
+            std::vector<int>{ProtoStatus::STATUS_UNKNOWN});
+
+  // Explicit Release also retires an expired-TTL retained claim.
+  RegisterSpans(0, "req-release-ttl", 905, 1024, 3, 0, 0, 1024);
+  ASSERT_TRUE(Coordinate("req-release-ttl", 905, 1, {7}).success());
+  now_ += 601.0;
+  EXPECT_EQ(RequestBlockStatuses("req-release-ttl", 905),
+            std::vector<int>{ProtoStatus::STATUS_CLAIMED});
+  {
+    tpu_sync::rpc::ControllerRequest rel_req;
+    rel_req.set_command(
+        tpu_sync::rpc::ControllerRequest::COMMAND_RELEASE_REQUEST_BLOCKS);
+    rel_req.mutable_release_request_blocks_request()->set_req_id(
+        "req-release-ttl");
+    rel_req.mutable_release_request_blocks_request()->set_uuid(905);
+    rel_req.mutable_release_request_blocks_request()->set_force(true);
+    ASSERT_TRUE(HandleController(rel_req.SerializeAsString()).success());
+  }
+  EXPECT_EQ(RequestBlockStatuses("req-release-ttl", 905),
+            std::vector<int>{ProtoStatus::STATUS_UNKNOWN});
+}
+
+TEST_F(ReshardStackTest, OwnedRetainedClaimsAreNeverEvictedPastTheSoftCap) {
+  using ProtoStatus = tpu_sync::rpc::GetRequestBlockStatusResponse;
+  RegisterAllUnits(/*num_src=*/1, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RequestBlockRegistry* registry = service_->registry();
+  const int claim_owner = 7;
+  auto req_id_of = [](size_t i) { return absl::StrCat("req-owned-", i); };
+  auto uuid_of = [](size_t i) { return static_cast<int64_t>(10000 + i); };
+
+  // More owned claims than kMaxRetainedClaims outlive the 600s TTL without
+  // being retired, as when every sender is still moving bytes.
+  const size_t num_claims = RequestBlockRegistry::kMaxRetainedClaims + 2;
+  std::vector<RequestBlockRegistry::RequestBlockKey> keys;
+  keys.reserve(num_claims);
+  for (size_t i = 0; i < num_claims; ++i) {
+    ABSL_ASSERT_OK(
+        registry->Register(req_id_of(i), uuid_of(i), Unit(0), {3}, {}));
+    ABSL_ASSERT_OK(registry->LookupAndClaim(req_id_of(i), uuid_of(i), {Unit(0)},
+                                            &claim_owner));
+    keys.emplace_back(req_id_of(i), uuid_of(i));
+    now_ += 601.0;
+  }
+
+  // None of them is evicted: each still reads claimed and refuses
+  // CancelIfUnclaimed, the oldest included.
+  EXPECT_THAT(registry->Status(keys),
+              Each(RequestBlockRegistry::RequestBlockStatus::kClaimed));
+  for (size_t i : {size_t{0}, size_t{1}, num_claims - 1}) {
+    EXPECT_EQ(RequestBlockStatuses(req_id_of(i), uuid_of(i)),
+              std::vector<int>{ProtoStatus::STATUS_CLAIMED})
+        << req_id_of(i);
+    EXPECT_EQ(CancelIfUnclaimed(req_id_of(i), uuid_of(i)).response_data(),
+              "false")
+        << req_id_of(i);
+  }
+
+  // Retirement still removes them: the last owner abandoning the oldest claim,
+  // or an explicit Release of the next one.
+  EXPECT_TRUE(registry->AbandonClaim(req_id_of(0), uuid_of(0), &claim_owner));
+  EXPECT_EQ(registry->Status({keys[0]}),
+            std::vector<RequestBlockRegistry::RequestBlockStatus>{
+                RequestBlockRegistry::RequestBlockStatus::kUnknown});
+  EXPECT_EQ(CancelIfUnclaimed(req_id_of(0), uuid_of(0)).response_data(),
+            "true");
+  ASSERT_TRUE(
+      ReleaseRequestBlocks(req_id_of(1), uuid_of(1), /*force=*/true).success());
+  EXPECT_EQ(registry->Status({keys[1]}),
+            std::vector<RequestBlockRegistry::RequestBlockStatus>{
+                RequestBlockRegistry::RequestBlockStatus::kUnknown});
+}
+
+TEST_F(ReshardStackTest, SharedRetainedClaimRetiresOnlyWithItsLastOwner) {
+  using BlockStatus = RequestBlockRegistry::RequestBlockStatus;
+  RegisterAllUnits(/*num_src=*/1, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RequestBlockRegistry* registry = service_->registry();
+  const int stage0_owner = 7;
+  const int stage1_owner = 8;
+  const std::string req_id = "req-shared-retained";
+  const int64_t uuid = 906;
+
+  // Two pipelined planning attempts share the claim, then its TTL lapses.
+  ABSL_ASSERT_OK(registry->Register(req_id, uuid, Unit(0), {3}, {}));
+  ABSL_ASSERT_OK(
+      registry->LookupAndClaim(req_id, uuid, {Unit(0)}, &stage0_owner));
+  ABSL_ASSERT_OK(
+      registry->LookupAndClaim(req_id, uuid, {Unit(0)}, &stage1_owner));
+  now_ += 601.0;
+  EXPECT_EQ(registry->Status({{req_id, uuid}}),
+            std::vector<BlockStatus>{BlockStatus::kClaimed});
+  EXPECT_TRUE(registry->ClaimIsShared(req_id, uuid, &stage0_owner));
+
+  // One owner's CancelClaim leaves the retained claim with the other.
+  EXPECT_FALSE(registry->CancelClaim(req_id, uuid, &stage0_owner));
+  EXPECT_EQ(registry->Status({{req_id, uuid}}),
+            std::vector<BlockStatus>{BlockStatus::kClaimed});
+  EXPECT_FALSE(registry->ClaimIsShared(req_id, uuid, &stage1_owner));
+  EXPECT_THAT(registry->CancelIfUnclaimed(req_id, uuid), IsOkAndHolds(false));
+
+  // An owner that already left cannot cancel again; the last owner can.
+  EXPECT_FALSE(registry->CancelClaim(req_id, uuid, &stage0_owner));
+  EXPECT_TRUE(registry->CancelClaim(req_id, uuid, &stage1_owner));
+  EXPECT_EQ(registry->Status({{req_id, uuid}}),
+            std::vector<BlockStatus>{BlockStatus::kCancelled});
 }
 
 }  // namespace

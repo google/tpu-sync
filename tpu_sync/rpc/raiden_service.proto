@@ -261,6 +261,10 @@ message StartTransferRequest {
   // exchange. A sender that requires PSP-TCP fails the push unless this
   // request has an entry for every peer it pushes to.
   map<string, string> peer_control_endpoints = 29;
+  // Pool reshard: request-level root uuid shared by every sub-plan of a
+  // windowed sub-transfer chain (sub_plan_count > 1). Zero for a single-plan
+  // request (where uuid itself is the root uuid).
+  int64 root_uuid = 30;
 }
 
 // How a weight-sync transfer treats the device (tiled) layout of the host

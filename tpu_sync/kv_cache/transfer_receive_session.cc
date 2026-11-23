@@ -389,6 +389,7 @@ void TransferReceiveSession::ReleaseStaging() {
 
 void TransferReceiveSession::FinishLocked(
     const absl::Status& status, std::optional<absl::string_view> phase) {
+  if (done_) return;
   if (!status.ok() && status_.ok()) {
     status_ = status;
     failed_phase_ = phase.has_value() ? *phase : CurrentPhaseLocked();
@@ -397,7 +398,7 @@ void TransferReceiveSession::FinishLocked(
   draining_ = true;
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
-  if (in_flight_ == 0 && !done_) {
+  if (in_flight_ == 0) {
     ReleaseStagingLocked();
     done_ = true;
     completed_at_ = std::chrono::steady_clock::now();

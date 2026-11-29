@@ -24,13 +24,16 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "grpcpp/impl/service_type.h"
 #include "peregrine/src/api/v1/rate_limiter.h"
@@ -119,9 +122,12 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
                           size_t dst_shard_idx, size_t dst_offset_bytes,
                           size_t size_bytes);
 
+  // Pushes `tasks` as op-7 batches, bounded by `send_session` when set (see
+  // transport::lib::RawBufferTransport::PushBuffers()).
   absl::Status PushWeightsChunks(
       const std::vector<transport::BufferPushTask>& tasks, int parallelism,
-      uint64_t uuid);
+      uint64_t uuid,
+      const TransferSession* absl_nullable send_session = nullptr);
 
   virtual absl::Status RegisterExpectedChunks(uint64_t uuid,
                                               uint32_t expected_chunks);
@@ -137,6 +143,10 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   void SetTestOnlyRateLimiters(
       std::shared_ptr<peregrine::v1::TestOnlyRateLimiter> egress,
       std::shared_ptr<peregrine::v1::TestOnlyRateLimiter> ingress);
+
+  // See transport::BlockTransport::SetAcceptedReadStallTimeout(). Requires a
+  // running transport (see the `server_` accessor contract below).
+  absl::Status SetAcceptedReadStallTimeout(absl::Duration timeout);
 
   // Stops and joins the underlying raw transport server if active. Moves
   // `server_` out under `server_init_mu_` and destroys it unlocked so receive
@@ -284,9 +294,11 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
     return base_remote_id + chunk_k;
   }
 
+  // Plain managers have no sessions; NotFound keeps their raw pushes on the
+  // legacy path.
   absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
       uint64_t uuid) const override {
-    return absl::UnimplementedError("Transfer sessions are not available");
+    return absl::NotFoundError(absl::StrCat("No session for uuid=", uuid));
   }
 
   absl::Status OnLayerDataReceived(size_t layer_idx,

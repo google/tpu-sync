@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
@@ -39,6 +40,7 @@
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "grpcpp/impl/service_type.h"
 #include "peregrine/src/api/v1/rate_limiter.h"
@@ -53,6 +55,7 @@
 #include "tpu_sync/transport/block_transport_delegate.h"
 #include "tpu_sync/transport/buffer_push_task.h"
 #include "tpu_sync/transport/peer_endpoint.h"
+#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -184,6 +187,11 @@ void RaidenManagerBase::SetTestOnlyRateLimiters(
     std::shared_ptr<peregrine::v1::TestOnlyRateLimiter> egress,
     std::shared_ptr<peregrine::v1::TestOnlyRateLimiter> ingress) {
   server_->SetTestOnlyRateLimiters(std::move(egress), std::move(ingress));
+}
+
+absl::Status RaidenManagerBase::SetAcceptedReadStallTimeout(
+    absl::Duration timeout) {
+  return server_->SetAcceptedReadStallTimeout(timeout);
 }
 
 tpu_raiden::transport::BlockTransport* RaidenManagerBase::InitTransportServer(
@@ -474,11 +482,11 @@ absl::Status RaidenManagerBase::PullBuffer(
 
 absl::Status RaidenManagerBase::PushWeightsChunks(
     const std::vector<transport::BufferPushTask>& tasks, int parallelism,
-    uint64_t uuid) {
+    uint64_t uuid, const TransferSession* absl_nullable send_session) {
   RAIDEN_TRACE_FN("RaidenBase::PushWeightsChunks", [&]() {
     return absl::StrCat("tasks=", tasks.size(), " uuid=", uuid);
   });
-  return server_->PushBuffers(tasks, parallelism, uuid);
+  return server_->PushBuffers(tasks, parallelism, uuid, send_session);
 }
 
 absl::Status RaidenManagerBase::RegisterExpectedChunks(

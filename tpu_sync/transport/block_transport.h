@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -31,6 +32,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/v1/rate_limiter.h"
 #include "peregrine/src/internal/control/service.grpc.pb.h"
@@ -46,6 +48,7 @@
 #include "tpu_sync/transport/lib/psp/peregrine_control_service.h"
 #include "tpu_sync/transport/lib/raw_buffer_transport.h"
 #include "tpu_sync/transport/peer_endpoint.h"
+#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 namespace transport {
@@ -199,9 +202,11 @@ class BlockTransport final {
                           size_t dst_shard_idx, size_t dst_offset_bytes,
                           size_t size_bytes);
 
-  // Pushes a vector of buffers to multiple peers.
-  absl::Status PushBuffers(const std::vector<BufferPushTask>& tasks,
-                           int parallelism, uint64_t uuid);
+  // Pushes a vector of buffers to multiple peers, bounded by `send_session`
+  // when set (see lib::RawBufferTransport::PushBuffers()).
+  absl::Status PushBuffers(
+      const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid,
+      const TransferSession* absl_nullable send_session = nullptr);
 
   // Registers the expected number of chunks for the given `uuid`.
   // If the completed number of chunks is equal to the expected, it triggers
@@ -225,6 +230,13 @@ class BlockTransport final {
       std::shared_ptr<peregrine::v1::TestOnlyRateLimiter> ingress) {
     raw_transport_.SetTestOnlyRateLimiters(std::move(egress),
                                            std::move(ingress));
+  }
+
+  // See lib::RawBufferTransport::SetAcceptedReadStallTimeout(). The timeout
+  // also fails block-op requests whose blocking reads on those connections
+  // receive nothing for that long.
+  absl::Status SetAcceptedReadStallTimeout(absl::Duration timeout) {
+    return raw_transport_.SetAcceptedReadStallTimeout(timeout);
   }
 
  private:

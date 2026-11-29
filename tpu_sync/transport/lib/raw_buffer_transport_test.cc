@@ -18,11 +18,14 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>  // NOLINT
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +38,7 @@
 #include <random>
 #include <string>
 #include <thread>  // NOLINT
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -45,6 +49,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/flags/flag.h"
+#include "absl/flags/reflection.h"
 #include "absl/log/check.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/random/random.h"
@@ -66,6 +71,7 @@
 #include "peregrine/src/api/v1/conn_util.h"
 #include "peregrine/src/api/v1/psp/psp.h"
 #include "peregrine/src/api/v1/socket_util.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/fault_injection/fault_injector.h"
 #include "tpu_sync/fault_injection/hooks.h"
 #include "tpu_sync/telemetry/metrics_api.h"
@@ -76,6 +82,7 @@
 #include "tpu_sync/transport/lib/psp/peregrine_control_service.h"
 #include "tpu_sync/transport/lib/psp/psp_syscall_mock.h"  // NOLINT
 #include "tpu_sync/transport/lib/raw_buffer_transport_delegate.h"
+#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden::transport::lib {
 namespace {
@@ -132,13 +139,19 @@ void RandomNonZero(absl::Span<uint8_t> data) {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::_;
+using ::testing::AllOf;
 using ::testing::Each;
 using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
 using ::testing::Eq;
+using ::testing::FieldsAre;
+using ::testing::Ge;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Ne;
 using ::testing::Not;
 using ::testing::Pointwise;
+using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
 using ::testing::UnorderedElementsAreArray;
 
@@ -153,6 +166,14 @@ constexpr absl::Duration kNotificationTimeout = absl::Seconds(30);
 
 // Settling time used by negative assertions ("no further notification fires").
 constexpr absl::Duration kQuiesceDelay = absl::Milliseconds(200);
+
+// Read-stall timeout that tests give receivers
+// (RawBufferTransport::SetAcceptedReadStallTimeout()).
+constexpr absl::Duration kReadStallTimeout = absl::Milliseconds(200);
+
+// How long a hand-rolled sender waits for an ACK: far longer than
+// kReadStallTimeout, so a receiver that closes the connection does it first.
+constexpr absl::Duration kAckTimeout = absl::Seconds(30);
 
 std::string GetIpPort(const RawBufferTransport& transport) {
   return "localhost:" + std::to_string(transport.local_port());
@@ -1767,6 +1788,78 @@ TEST_P(RawBufferTransportTest, HighConcurrencyColdConnectNoBacklogStall) {
   EXPECT_LT(max_latency, absl::Milliseconds(500));
 }
 
+// Holds every op-7 sender between its request and its payload for `delay`
+// (the send-jitter fault), until GetFaultInjector().Reset().
+absl::Status InstallSendJitter(absl::Duration delay) {
+  FaultInjectionRule rule;
+  rule.hook = std::string(hooks::kRawBufferTransportSendJitter);
+  rule.action = FaultInjectionType::kDelay;
+  rule.probability = 1.0;
+  rule.min_delay_ms = static_cast<uint32_t>(absl::ToInt64Milliseconds(delay));
+  rule.max_delay_ms = rule.min_delay_ms;
+  return GetFaultInjector().Install({rule});
+}
+
+TEST_P(RawBufferTransportTest, PushHeldPastReadStallTimeoutCompletesByDefault) {
+  GetFaultInjector().Reset();
+  const absl::Cleanup reset_faults = [] { GetFaultInjector().Reset(); };
+  ABSL_ASSERT_OK(InstallSendJitter(2 * kReadStallTimeout));
+  constexpr size_t kSize = 1024;
+  RawMockDelegate src(kSize);
+  RawMockDelegate dst(kSize);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, &dst_transport, &dst);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  constexpr uint64_t kUuid = 12345;
+  ABSL_ASSERT_OK(dst_transport.RegisterExpectedChunks(kUuid, 1));
+  const std::vector<BufferPushTask> tasks = {{
+      .peer = GetIpPort(dst_transport),
+      .data_ptr = src.data(),
+      .size_bytes = kSize,
+  }};
+
+  ABSL_EXPECT_OK(src_transport.PushBuffers(tasks, /*parallelism=*/1, kUuid));
+
+  EXPECT_TRUE(dst.WaitForDataReceived(kNotificationTimeout));
+  EXPECT_THAT(dst.DataSpan(), Pointwise(Eq(), src.DataSpan()));
+}
+
+TEST_P(RawBufferTransportTest, ReadStallTimeoutFailsPushHeldPastIt) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  HasSubstr("ProcessPeerRequest failed: DEADLINE_EXCEEDED: "
+                            "read failed after ")));
+  log.StartCapturingLogs();
+  GetFaultInjector().Reset();
+  const absl::Cleanup reset_faults = [] { GetFaultInjector().Reset(); };
+  ABSL_ASSERT_OK(InstallSendJitter(5 * kReadStallTimeout));
+  constexpr size_t kSize = 1024;
+  RawMockDelegate src(kSize);
+  RawMockDelegate dst(kSize);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+  BindControlChannels(&src_transport, &src, &dst_transport, &dst);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  constexpr uint64_t kUuid = 12345;
+  ABSL_ASSERT_OK(dst_transport.RegisterExpectedChunks(kUuid, 1));
+  const std::vector<BufferPushTask> tasks = {{
+      .peer = GetIpPort(dst_transport),
+      .data_ptr = src.data(),
+      .size_bytes = kSize,
+  }};
+
+  EXPECT_THAT(src_transport.PushBuffers(tasks, /*parallelism=*/1, kUuid),
+              StatusIs(absl::StatusCode::kInternal));
+
+  EXPECT_FALSE(dst.WaitForDataReceived(kQuiesceDelay));
+  EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     PspAndPlainTcp, RawBufferTransportTest, ::testing::Bool(),
     [](const ::testing::TestParamInfo<bool>& info) {
@@ -2187,10 +2280,10 @@ std::vector<char> SerializeOp7V2Request(uint64_t uuid,
 
 absl::StatusOr<uint8_t> SendRawOp7V2AndReadAck(
     absl::string_view dst_addr, absl::Span<const ChunkMetadata> items,
-    absl::Span<const uint8_t> payload = {}) {
+    absl::Span<const uint8_t> payload = {}, uint64_t uuid = 0) {
   ABSL_ASSIGN_OR_RETURN(const int fd, ConnectToPeer(dst_addr));
   const absl::Cleanup close_fd = [fd] { close(fd); };
-  const std::vector<char> req = SerializeOp7V2Request(/*uuid=*/0, items);
+  const std::vector<char> req = SerializeOp7V2Request(uuid, items);
   ABSL_RETURN_IF_ERROR(WriteExact(fd, req.data(), req.size()));
   if (!payload.empty()) {
     ABSL_RETURN_IF_ERROR(WriteExact(fd, payload.data(), payload.size()));
@@ -2647,6 +2740,1898 @@ TEST(RawBufferTransportBatchedPushBoundsTest,
         << "gap clobbered at segment " << c << " byte 3";
   }
 }
+
+// One TransferSession::OnDataReceived() call: unit, minor dimension indices
+// and shard ids.
+using DataReport = std::tuple<size_t, std::vector<int>, std::vector<int>>;
+
+// Receive session for versioned pushes, modeled on StubTransferSession in
+// weight_sync/lib/grpc_transport_test.cc. Admits pushes while accepting and
+// keeps the first error passed to Finish(). Its deadline() is fixed at
+// construction; all other state is behind `mu_`.
+class FakePushSession final : public TransferSession {
+ public:
+  // What the transport did to this session.
+  struct Record {
+    int begin_calls = 0;  // TryBeginOp() calls, admitted or not.
+    int end_calls = 0;
+    int finish_calls = 0;        // Finish() calls, the test's own included.
+    bool unmatched_end = false;  // An EndOp() that no TryBeginOp() admitted.
+    std::vector<DataReport> reports;
+  };
+
+  explicit FakePushSession(bool accepting = true,
+                           std::chrono::steady_clock::time_point deadline =
+                               std::chrono::steady_clock::time_point::max())
+      : accepting_(accepting), deadline_(deadline) {}
+
+  // OnDataReceived() returns `status`, as for excess data.
+  void SetDataError(absl::Status status) {
+    absl::MutexLock lock(mu_);
+    data_error_ = std::move(status);
+  }
+  // OnDataReceived() fails the session itself with `status` and returns OK,
+  // as when a receive fails on its own while a push is in flight.
+  void SetSelfFailure(absl::Status status) {
+    absl::MutexLock lock(mu_);
+    self_failure_ = std::move(status);
+  }
+  Record record() const {
+    absl::MutexLock lock(mu_);
+    return record_;
+  }
+
+  absl::Status Start() override { return absl::OkStatus(); }
+  bool Done() const override {
+    absl::MutexLock lock(mu_);
+    return done_;
+  }
+  void Finish(const absl::Status& status = absl::OkStatus()) override {
+    absl::MutexLock lock(mu_);
+    ++record_.finish_calls;
+    FinishLocked(status);
+  }
+  bool TryBeginOp() override {
+    absl::MutexLock lock(mu_);
+    ++record_.begin_calls;
+    if (!accepting_ || draining_) return false;
+    ++in_flight_;
+    return true;
+  }
+  void EndOp() override {
+    absl::MutexLock lock(mu_);
+    ++record_.end_calls;
+    if (in_flight_ == 0) {
+      record_.unmatched_end = true;
+      return;
+    }
+    --in_flight_;
+    done_ = draining_ && in_flight_ == 0;
+  }
+  absl::Status GetStatus() const override {
+    absl::MutexLock lock(mu_);
+    return status_;
+  }
+  absl::Status AwaitForDone() override {
+    absl::MutexLock lock(mu_);
+    mu_.Await(absl::Condition(&done_));
+    return status_;
+  }
+  bool IsDraining() const override {
+    absl::MutexLock lock(mu_);
+    return draining_;
+  }
+  absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
+    return absl::NotFoundError(absl::StrCat("unit ", unit, " has no slot"));
+  }
+  absl::Status OnDataReceived(size_t unit, absl::Span<const int> minor,
+                              absl::Span<const int> shards) override {
+    absl::MutexLock lock(mu_);
+    record_.reports.emplace_back(
+        unit, std::vector<int>(minor.begin(), minor.end()),
+        std::vector<int>(shards.begin(), shards.end()));
+    if (!self_failure_.ok()) FinishLocked(self_failure_);
+    return data_error_;
+  }
+  tsl::Future<> GetDataReadyFuture(size_t unit) override {
+    return tsl::Future<>(absl::OkStatus());
+  }
+  std::optional<std::shared_ptr<const TransferPlan>> plan() const override {
+    return std::nullopt;
+  }
+  std::chrono::steady_clock::time_point deadline() const override {
+    return deadline_;
+  }
+
+ private:
+  void FinishLocked(const absl::Status& status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    status_.Update(status);
+    draining_ = true;
+    done_ = in_flight_ == 0;
+  }
+
+  mutable absl::Mutex mu_;
+  const bool accepting_;
+  const std::chrono::steady_clock::time_point deadline_;
+  Record record_ ABSL_GUARDED_BY(mu_);
+  int in_flight_ ABSL_GUARDED_BY(mu_) = 0;
+  bool draining_ ABSL_GUARDED_BY(mu_) = false;
+  bool done_ ABSL_GUARDED_BY(mu_) = false;
+  absl::Status status_ ABSL_GUARDED_BY(mu_);
+  absl::Status data_error_ ABSL_GUARDED_BY(mu_);
+  absl::Status self_failure_ ABSL_GUARDED_BY(mu_);
+};
+
+// Layers SessionDelegate serves; GetHostBuffer() of any other is OutOfRange.
+constexpr size_t kSessionDelegateLayers = 2;
+
+// RawMockDelegate whose GetSession() returns the session added for a uuid,
+// else `lookup_result` (NotFound unless set).
+class SessionDelegate : public RawMockDelegate {
+ public:
+  using RawMockDelegate::GetHostBuffer;
+  using RawMockDelegate::RawMockDelegate;
+
+  void AddSession(uint64_t uuid, std::shared_ptr<TransferSession> session) {
+    absl::MutexLock lock(hooks_mu_);
+    sessions_[uuid] = std::move(session);
+  }
+  void SetLookupResult(
+      absl::StatusOr<std::shared_ptr<TransferSession>> result) {
+    absl::MutexLock lock(hooks_mu_);
+    lookup_result_ = std::move(result);
+  }
+  int get_session_calls() const {
+    absl::MutexLock lock(hooks_mu_);
+    return get_session_calls_;
+  }
+  // Runs `hook` at the start of every GetHostBuffer() call, without holding a
+  // lock. A push looks up its host buffers after its session, if any, admitted
+  // it and before it reads its payload.
+  void SetHostBufferHook(std::function<void()> hook) {
+    absl::MutexLock lock(hooks_mu_);
+    host_buffer_hook_ = std::move(hook);
+  }
+  // Waits until GetHostBuffer() has been called `count` times. Returns false
+  // on timeout.
+  bool WaitForHostBufferLookups(int count, absl::Duration timeout) const {
+    const auto reached = [this, count]() ABSL_SHARED_LOCKS_REQUIRED(hooks_mu_) {
+      return host_buffer_lookups_ >= count;
+    };
+    absl::MutexLock lock(hooks_mu_);
+    return hooks_mu_.AwaitWithTimeout(absl::Condition(&reached), timeout);
+  }
+
+  absl::StatusOr<absl::Span<const uint8_t>> GetHostBuffer(
+      size_t buffer_id, size_t shard_idx) const override {
+    std::function<void()> host_buffer_hook;
+    {
+      absl::MutexLock lock(hooks_mu_);
+      ++host_buffer_lookups_;
+      host_buffer_hook = host_buffer_hook_;
+    }
+    if (host_buffer_hook) host_buffer_hook();
+    if (buffer_id >= kSessionDelegateLayers) {
+      return absl::OutOfRangeError(
+          absl::StrCat("layer ", buffer_id, " is out of range"));
+    }
+    return RawMockDelegate::GetHostBuffer(buffer_id, shard_idx);
+  }
+  absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
+      uint64_t uuid) const override {
+    absl::MutexLock lock(hooks_mu_);
+    ++get_session_calls_;
+    const auto it = sessions_.find(uuid);
+    if (it != sessions_.end()) return it->second;
+    return lookup_result_;
+  }
+
+ private:
+  mutable absl::Mutex hooks_mu_;
+  absl::flat_hash_map<uint64_t, std::shared_ptr<TransferSession>> sessions_
+      ABSL_GUARDED_BY(hooks_mu_);
+  absl::StatusOr<std::shared_ptr<TransferSession>> lookup_result_
+      ABSL_GUARDED_BY(hooks_mu_) = absl::NotFoundError("no session");
+  mutable int get_session_calls_ ABSL_GUARDED_BY(hooks_mu_) = 0;
+  std::function<void()> host_buffer_hook_ ABSL_GUARDED_BY(hooks_mu_);
+  mutable int host_buffer_lookups_ ABSL_GUARDED_BY(hooks_mu_) = 0;
+};
+
+// Payload of the one-item pushes below; it fills a SessionDelegate buffer.
+constexpr size_t kPushBytes = 16;
+// A uuid that a test gives a session, and one that it does not.
+constexpr uint64_t kSessionUuid = 81;
+constexpr uint64_t kOtherUuid = 82;
+
+std::vector<uint8_t> RandomNonZeroBytes(size_t size) {
+  std::vector<uint8_t> bytes(size);
+  RandomNonZero(absl::MakeSpan(bytes));
+  return bytes;
+}
+
+// Serializes the header of an op-5 (kOpBufferPush) request that writes
+// `size_bytes` to offset 0 of layer 0, shard 0, without payload.
+std::vector<char> SerializeOp5Request(uint64_t uuid, uint32_t size_bytes) {
+  ChunkHeader header = {};
+  header.version = 1;
+  header.op = kOpBufferPush;
+  header.count_or_size = size_bytes;
+  header.uuid = uuid;
+  const auto s_header = SerializeChunkHeader(header);
+  return std::vector<char>(s_header.begin(), s_header.end());
+}
+
+// Pushes `payload` to offset 0 of layer 0, shard 0 as op 5 or as a one-item
+// op-7 batch and returns the ACK. With `partial`, sends only the first half of
+// the payload and then shuts down the write side, so the receiver's payload
+// read fails at EOF instead of waiting for the rest.
+absl::StatusOr<uint8_t> SendRawPush(uint8_t op, absl::string_view dst_addr,
+                                    uint64_t uuid,
+                                    absl::Span<const uint8_t> payload,
+                                    bool partial = false) {
+  const uint32_t size = static_cast<uint32_t>(payload.size());
+  const std::vector<char> req =
+      op == kOpBufferPush
+          ? SerializeOp5Request(uuid, size)
+          : SerializeOp7V2Request(uuid, {ChunkMetadata{.size_bytes = size}});
+  ABSL_ASSIGN_OR_RETURN(const int fd, ConnectToPeer(dst_addr));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+  ABSL_RETURN_IF_ERROR(WriteExact(fd, req.data(), req.size()));
+  ABSL_RETURN_IF_ERROR(WriteExact(
+      fd, payload.data(), partial ? payload.size() / 2 : payload.size()));
+  if (partial && shutdown(fd, SHUT_WR) != 0) {
+    return absl::InternalError(
+        absl::StrCat("shutdown: ", std::strerror(errno)));
+  }
+  uint8_t ack = 0;
+  ABSL_RETURN_IF_ERROR(ReadExact(fd, &ack, 1, /*timeout_ms=*/5000));
+  return ack;
+}
+
+TEST(RawBufferTransportSessionPushTest,
+     VersionedPushReportsEachItemOnceAndSkipsLegacyProgress) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  const std::string dst_addr = GetIpPort(*dst_transport);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(8);
+
+  // Items for layers {0, 0, 1}; the last one carries no bytes.
+  EXPECT_THAT(
+      SendRawOp7V2AndReadAck(
+          dst_addr,
+          {ChunkMetadata{.dst_shard_idx = 0, .size_bytes = 4},
+           ChunkMetadata{
+               .dst_shard_idx = 1, .dst_offset_bytes = 4, .size_bytes = 4},
+           ChunkMetadata{.layer_idx = 1, .dst_shard_idx = 2}},
+          payload, kSessionUuid),
+      IsOkAndHolds(1));
+  // The push ended before its ACK went out.
+  EXPECT_EQ(session->record().end_calls, 1);
+  EXPECT_THAT(session->record().reports,
+              ElementsAre(FieldsAre(0, IsEmpty(), ElementsAre(0)),
+                          FieldsAre(0, IsEmpty(), ElementsAre(1)),
+                          FieldsAre(1, IsEmpty(), ElementsAre(2))));
+  EXPECT_THAT(dst.DataSpan(0, payload.size()), ElementsAreArray(payload));
+
+  // Legacy progress did not count the versioned items, so registering what
+  // arrived fires nothing, while a legacy push to another uuid still counts.
+  ABSL_ASSERT_OK(dst_transport->RegisterExpectedLayerChunks(kSessionUuid,
+                                                            {{0, 2}, {1, 1}}));
+  ABSL_ASSERT_OK(dst_transport->RegisterExpectedChunks(kSessionUuid, 3));
+  ABSL_ASSERT_OK(
+      dst_transport->RegisterExpectedLayerChunks(kOtherUuid, {{1, 1}}));
+  EXPECT_THAT(SendRawOp7V2AndReadAck(dst_addr, {ChunkMetadata{.layer_idx = 1}},
+                                     {}, kOtherUuid),
+              IsOkAndHolds(1));
+  ASSERT_TRUE(dst.WaitForLayerTriggers(1, kNotificationTimeout));
+
+  // The destructor joins the connection workers: nothing ran after the ACKs.
+  dst_transport.reset();
+  EXPECT_THAT(dst.layer_triggers(), ElementsAre(1));
+  EXPECT_FALSE(dst.on_data_received());
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, SizeIs(3));
+  ABSL_EXPECT_OK(session->GetStatus());
+}
+
+TEST(RawBufferTransportSessionPushTest, Op5PushForSessionUuidIsRefused) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(
+      log,
+      Log(absl::LogSeverity::kError, _,
+          HasSubstr(absl::StrCat("FAILED_PRECONDITION: op-5 push of uuid=",
+                                 kSessionUuid, " refused: a session holds"))));
+  log.StartCapturingLogs();
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+
+  EXPECT_THAT(SendRawPush(kOpBufferPush, GetIpPort(*dst_transport),
+                          kSessionUuid, payload),
+              PeerClosed());
+  EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+  EXPECT_EQ(session->record().begin_calls, 0);
+  // Op 7 carries the same push into the session.
+  EXPECT_THAT(SendRawPush(kOpBufferPushBatched, GetIpPort(*dst_transport),
+                          kSessionUuid, payload),
+              IsOkAndHolds(1));
+  EXPECT_THAT(dst.DataSpan(), ElementsAreArray(payload));
+
+  dst_transport.reset();
+  EXPECT_EQ(session->record().begin_calls, 1);
+  EXPECT_EQ(session->record().end_calls, 1);
+  EXPECT_FALSE(session->record().unmatched_end);
+}
+
+TEST(RawBufferTransportSessionPushTest, PushThatSessionRefusesGetsNoEndOp) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>(/*accepting=*/false);
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+
+  EXPECT_THAT(SendRawPush(kOpBufferPushBatched, GetIpPort(*dst_transport),
+                          kSessionUuid, RandomNonZeroBytes(kPushBytes)),
+              PeerClosed());
+
+  dst_transport.reset();
+  EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 0);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST(RawBufferTransportSessionPushTest,
+     FailedPayloadReadFailsSessionWithReadError) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+
+  EXPECT_THAT(SendRawPush(kOpBufferPushBatched, GetIpPort(*dst_transport),
+                          kSessionUuid, RandomNonZeroBytes(kPushBytes),
+                          /*partial=*/true),
+              PeerClosed());
+
+  dst_transport.reset();
+  EXPECT_THAT(session->GetStatus(), PeerEof());
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST(RawBufferTransportSessionPushTest,
+     FailedItemCheckFailsSessionWithThatCheckError) {
+  SessionDelegate dst(kPushBytes);
+  auto out_of_bounds = std::make_shared<FakePushSession>();
+  auto unknown_layer = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, out_of_bounds);
+  dst.AddSession(kOtherUuid, unknown_layer);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  const std::string dst_addr = GetIpPort(*dst_transport);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+
+  EXPECT_THAT(SendRawOp7V2AndReadAck(dst_addr,
+                                     {ChunkMetadata{.dst_offset_bytes = 1,
+                                                    .size_bytes = kPushBytes}},
+                                     payload, kSessionUuid),
+              PeerClosed());
+  EXPECT_THAT(
+      SendRawOp7V2AndReadAck(dst_addr,
+                             {ChunkMetadata{.layer_idx = kSessionDelegateLayers,
+                                            .size_bytes = kPushBytes}},
+                             payload, kOtherUuid),
+      PeerClosed());
+
+  dst_transport.reset();
+  EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+  EXPECT_THAT(out_of_bounds->GetStatus(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Destination out of bounds in batched push: "
+                                 "item 0 (layer 0, shard 0) offset 1")));
+  EXPECT_THAT(
+      unknown_layer->GetStatus(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("Destination host pointer is null in batched "
+                               "push:"),
+                     HasSubstr("layer 2 is out of range"))));
+  for (const auto& session : {out_of_bounds, unknown_layer}) {
+    EXPECT_EQ(session->record().begin_calls, 1);
+    EXPECT_EQ(session->record().end_calls, 1);
+    EXPECT_FALSE(session->record().unmatched_end);
+  }
+}
+
+TEST(RawBufferTransportSessionPushTest, ReportErrorFailsSessionWithoutAck) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  session->SetDataError(
+      absl::FailedPreconditionError("Excess data for layer_idx=0"));
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+
+  EXPECT_THAT(
+      SendRawOp7V2AndReadAck(GetIpPort(*dst_transport),
+                             {ChunkMetadata{}, ChunkMetadata{.layer_idx = 1}},
+                             /*payload=*/{}, kSessionUuid),
+      PeerClosed());
+
+  dst_transport.reset();
+  EXPECT_THAT(session->GetStatus(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       "Excess data for layer_idx=0"));
+  const FakePushSession::Record record = session->record();
+  // Reporting stopped at the first error.
+  EXPECT_THAT(record.reports, SizeIs(1));
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+}
+
+TEST(RawBufferTransportSessionPushTest, SessionFailedDuringPushGetsNoAck) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       HasSubstr(absl::StrCat(
+                           "CANCELLED: op-7 push of uuid=", kSessionUuid,
+                           " ended in a failed session: receive replaced"))));
+  log.StartCapturingLogs();
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  session->SetSelfFailure(absl::AbortedError("receive replaced"));
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+
+  EXPECT_THAT(
+      SendRawOp7V2AndReadAck(GetIpPort(*dst_transport), {ChunkMetadata{}},
+                             /*payload=*/{}, kSessionUuid),
+      PeerClosed());
+
+  dst_transport.reset();
+  EXPECT_THAT(session->GetStatus(),
+              StatusIs(absl::StatusCode::kAborted, "receive replaced"));
+  EXPECT_EQ(session->record().begin_calls, 1);
+  EXPECT_EQ(session->record().end_calls, 1);
+  EXPECT_FALSE(session->record().unmatched_end);
+}
+
+// Lookup refusals and legacy pushes, run as op 5 and as op 7.
+class RawBufferTransportSessionLookupTest
+    : public ::testing::TestWithParam<uint8_t> {
+ protected:
+  absl::StatusOr<uint8_t> Push(uint64_t uuid, bool partial = false) {
+    return SendRawPush(GetParam(), dst_addr_, uuid, payload_, partial);
+  }
+
+  const std::vector<uint8_t> payload_ = RandomNonZeroBytes(kPushBytes);
+  SessionDelegate dst_{kPushBytes};
+  std::unique_ptr<RawBufferTransport> dst_transport_ =
+      std::make_unique<RawBufferTransport>(&dst_, kLocalPort);
+  const std::string dst_addr_ = GetIpPort(*dst_transport_);
+};
+
+TEST_P(RawBufferTransportSessionLookupTest, LookupErrorRefusesPush) {
+  dst_.SetLookupResult(absl::FailedPreconditionError("receive not ready"));
+
+  EXPECT_THAT(Push(kOtherUuid), PeerClosed());
+
+  dst_transport_.reset();
+  EXPECT_THAT(dst_.DataSpan(), Each(Eq(0)));
+  EXPECT_EQ(dst_.get_session_calls(), 1);
+}
+
+TEST_P(RawBufferTransportSessionLookupTest,
+       OkWithoutSessionRefusesWithInternal) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(
+      log, Log(absl::LogSeverity::kError, _,
+               HasSubstr(absl::StrCat("INTERNAL: GetSession(uuid=", kOtherUuid,
+                                      ") returned OK without a session"))));
+  log.StartCapturingLogs();
+  dst_.SetLookupResult(std::shared_ptr<TransferSession>());
+
+  EXPECT_THAT(Push(kOtherUuid), PeerClosed());
+
+  dst_transport_.reset();
+  EXPECT_THAT(dst_.DataSpan(), Each(Eq(0)));
+}
+
+TEST_P(RawBufferTransportSessionLookupTest, UnknownUuidTakesLegacyPath) {
+  ABSL_ASSERT_OK(dst_transport_->RegisterExpectedChunks(kOtherUuid, 1));
+
+  EXPECT_THAT(Push(kOtherUuid), IsOkAndHolds(1));
+  ASSERT_TRUE(dst_.WaitForDataReceived(kNotificationTimeout));
+
+  dst_transport_.reset();
+  EXPECT_EQ(dst_.get_session_calls(), 1);
+  EXPECT_THAT(dst_.DataSpan(), ElementsAreArray(payload_));
+}
+
+TEST_P(RawBufferTransportSessionLookupTest, UntaggedPushSkipsSessionLookup) {
+  EXPECT_THAT(Push(/*uuid=*/0), IsOkAndHolds(1));
+
+  dst_transport_.reset();
+  EXPECT_EQ(dst_.get_session_calls(), 0);
+  EXPECT_THAT(dst_.DataSpan(), ElementsAreArray(payload_));
+}
+
+INSTANTIATE_TEST_SUITE_P(Ops, RawBufferTransportSessionLookupTest,
+                         ::testing::Values(kOpBufferPush, kOpBufferPushBatched),
+                         [](const ::testing::TestParamInfo<uint8_t>& info) {
+                           return absl::StrCat("Op",
+                                               static_cast<int>(info.param));
+                         });
+
+// Connects to `dst_addr` and sends, in one write, the request of a one-item
+// op-5 or op-7 push of `payload_size` bytes to offset 0 of layer 0, shard 0,
+// tagged `uuid`, followed by `payload_prefix`. Returns the connected socket,
+// which the caller closes.
+absl::StatusOr<int> SendPushPrefix(uint8_t op, absl::string_view dst_addr,
+                                   uint64_t uuid, uint32_t payload_size,
+                                   absl::Span<const uint8_t> payload_prefix) {
+  std::vector<char> bytes =
+      op == kOpBufferPush
+          ? SerializeOp5Request(uuid, payload_size)
+          : SerializeOp7V2Request(uuid,
+                                  {ChunkMetadata{.size_bytes = payload_size}});
+  bytes.insert(bytes.end(), payload_prefix.begin(), payload_prefix.end());
+  ABSL_ASSIGN_OR_RETURN(const int fd, ConnectToPeer(dst_addr));
+  absl::Cleanup close_fd = [fd] { close(fd); };
+  ABSL_RETURN_IF_ERROR(WriteExact(fd, bytes.data(), bytes.size()));
+  std::move(close_fd).Cancel();
+  return fd;
+}
+
+// Reads the one-byte ACK of a push from `fd`, waiting at most `timeout`.
+absl::StatusOr<uint8_t> ReadAck(int fd, absl::Duration timeout) {
+  uint8_t ack = 0;
+  ABSL_RETURN_IF_ERROR(ReadExact(
+      fd, &ack, 1, static_cast<int>(absl::ToInt64Milliseconds(timeout))));
+  return ack;
+}
+
+// Custom op that ReportReceiveTimeout() answers.
+constexpr uint8_t kReportReceiveTimeoutOp = 200;
+
+// Custom request handler that answers kReportReceiveTimeoutOp with the
+// receive timeout (SO_RCVTIMEO) of the accepted socket, in microseconds.
+absl::Status ReportReceiveTimeout(int client_fd, const ChunkHeader& header) {
+  if (header.op != kReportReceiveTimeoutOp) {
+    return absl::UnimplementedError(absl::StrCat("op ", header.op));
+  }
+  timeval tv = {};
+  socklen_t len = sizeof(tv);
+  if (getsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &len) != 0) {
+    return absl::InternalError(
+        absl::StrCat("getsockopt SO_RCVTIMEO: ", std::strerror(errno)));
+  }
+  const int64_t timeout_us =
+      absl::ToInt64Microseconds(absl::DurationFromTimeval(tv));
+  return WriteExact(client_fd, &timeout_us, sizeof(timeout_us));
+}
+
+// Receive timeout of the receiver's end of connection `fd`, from
+// ReportReceiveTimeout().
+absl::StatusOr<absl::Duration> QueryReceiveTimeout(int fd) {
+  ChunkHeader header = {};
+  header.version = 1;
+  header.op = kReportReceiveTimeoutOp;
+  const auto s_header = SerializeChunkHeader(header);
+  ABSL_RETURN_IF_ERROR(WriteExact(fd, s_header.data(), s_header.size()));
+  int64_t timeout_us = 0;
+  ABSL_RETURN_IF_ERROR(
+      ReadExact(fd, &timeout_us, sizeof(timeout_us),
+                static_cast<int>(absl::ToInt64Milliseconds(kAckTimeout))));
+  return absl::Microseconds(timeout_us);
+}
+
+TEST(RawBufferTransportReadStallTest, RejectsNegativeAndInfiniteTimeouts) {
+  RawMockDelegate dst(kPushBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+
+  EXPECT_THAT(
+      dst_transport.SetAcceptedReadStallTimeout(absl::Milliseconds(-1)),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("got -1ms")));
+  EXPECT_THAT(
+      dst_transport.SetAcceptedReadStallTimeout(-absl::InfiniteDuration()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("got -inf")));
+  EXPECT_THAT(
+      dst_transport.SetAcceptedReadStallTimeout(absl::InfiniteDuration()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("got inf")));
+  ABSL_EXPECT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+  ABSL_EXPECT_OK(
+      dst_transport.SetAcceptedReadStallTimeout(absl::ZeroDuration()));
+}
+
+TEST(RawBufferTransportReadStallTest,
+     OnlyConnectionsAcceptedAfterTheCallGetAReceiveTimeout) {
+  RawMockDelegate dst(kPushBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort, /*local_ips=*/{},
+                                   ReportReceiveTimeout);
+  const std::string dst_addr = GetIpPort(dst_transport);
+  TF_ASSERT_OK_AND_ASSIGN(const int earlier_fd, ConnectToPeer(dst_addr));
+  const absl::Cleanup close_earlier_fd = [earlier_fd] { close(earlier_fd); };
+  // The answer also shows that the receiver accepted this connection.
+  EXPECT_THAT(QueryReceiveTimeout(earlier_fd),
+              IsOkAndHolds(absl::ZeroDuration()));
+
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+
+  TF_ASSERT_OK_AND_ASSIGN(const int later_fd, ConnectToPeer(dst_addr));
+  const absl::Cleanup close_later_fd = [later_fd] { close(later_fd); };
+  EXPECT_THAT(QueryReceiveTimeout(later_fd),
+              IsOkAndHolds(Ge(kReadStallTimeout)));
+  EXPECT_THAT(QueryReceiveTimeout(earlier_fd),
+              IsOkAndHolds(absl::ZeroDuration()));
+}
+
+TEST(RawBufferTransportReadStallTest,
+     StalledVersionedPushFailsItsSessionWithDeadlineExceeded) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport->SetAcceptedReadStallTimeout(kReadStallTimeout));
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  const absl::Time start = absl::Now();
+
+  // The sender stops after half the payload and keeps the connection open.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendPushPrefix(kOpBufferPushBatched, GetIpPort(*dst_transport),
+                     kSessionUuid, kPushBytes,
+                     absl::MakeConstSpan(payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  EXPECT_GE(absl::Now() - start, kReadStallTimeout);
+  dst_transport.reset();
+  EXPECT_THAT(session->GetStatus(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded,
+                       HasSubstr("read-stall timeout of 200ms")));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST(RawBufferTransportReadStallTest, StalledHeaderClosesTheConnection) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  HasSubstr("ProcessPeerRequest failed: DEADLINE_EXCEEDED")));
+  log.StartCapturingLogs();
+  RawMockDelegate dst(kPushBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+  const std::vector<char> request = SerializeOp5Request(/*uuid=*/0, kPushBytes);
+  TF_ASSERT_OK_AND_ASSIGN(const int fd, ConnectToPeer(GetIpPort(dst_transport)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  // Half of the request header, then nothing.
+  ABSL_ASSERT_OK(WriteExact(fd, request.data(), request.size() / 2));
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+}
+
+TEST(RawBufferTransportReadStallTest, StalledItemListClosesTheConnection) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  HasSubstr("ProcessPeerRequest failed: DEADLINE_EXCEEDED")));
+  log.StartCapturingLogs();
+  RawMockDelegate dst(kPushBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+  const std::vector<char> request = SerializeOp7V2Request(
+      /*uuid=*/0, {ChunkMetadata{.size_bytes = kPushBytes / 2},
+                   ChunkMetadata{.dst_offset_bytes = kPushBytes / 2,
+                                 .size_bytes = kPushBytes / 2}});
+  TF_ASSERT_OK_AND_ASSIGN(const int fd, ConnectToPeer(GetIpPort(dst_transport)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  // The request header and the first of its two items, then nothing.
+  ABSL_ASSERT_OK(
+      WriteExact(fd, request.data(), request.size() - kMetadataV2Size));
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+}
+
+TEST(RawBufferTransportReadStallTest, IdleConnectionOutlivesTheTimeout) {
+  RawMockDelegate dst(kPushBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  TF_ASSERT_OK_AND_ASSIGN(const int fd, ConnectToPeer(GetIpPort(dst_transport)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  absl::SleepFor(3 * kReadStallTimeout);
+  const std::vector<char> request = SerializeOp5Request(/*uuid=*/0, kPushBytes);
+  ABSL_ASSERT_OK(WriteExact(fd, request.data(), request.size()));
+  ABSL_ASSERT_OK(WriteExact(fd, payload.data(), payload.size()));
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), IsOkAndHolds(1));
+  EXPECT_THAT(dst.DataSpan(), ElementsAreArray(payload));
+}
+
+TEST(RawBufferTransportReadStallTest,
+     SenderPausingLessThanTheTimeoutBetweenPartsCompletes) {
+  // The pauses add up to more than the timeout, but none comes near it.
+  constexpr absl::Duration kTimeout = absl::Seconds(2);
+  constexpr absl::Duration kPause = absl::Milliseconds(250);
+  constexpr size_t kParts = 9;
+  constexpr size_t kPartBytes = 4;
+  RawMockDelegate dst(kParts * kPartBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kTimeout));
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kParts * kPartBytes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendPushPrefix(kOpBufferPush, GetIpPort(dst_transport), /*uuid=*/0,
+                     kParts * kPartBytes, /*payload_prefix=*/{}));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  for (size_t part = 0; part < kParts; ++part) {
+    absl::SleepFor(kPause);
+    ABSL_ASSERT_OK(WriteExact(fd, &payload[part * kPartBytes], kPartBytes));
+  }
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), IsOkAndHolds(1));
+  EXPECT_THAT(dst.DataSpan(), ElementsAreArray(payload));
+}
+
+// Legacy pushes (no session holds their uuid), run as op 5 and as op 7.
+class RawBufferTransportLegacyPushTest
+    : public ::testing::TestWithParam<uint8_t> {
+ protected:
+  const std::vector<uint8_t> payload_ = RandomNonZeroBytes(kPushBytes);
+  SessionDelegate dst_{kPushBytes};
+  std::unique_ptr<RawBufferTransport> dst_transport_ =
+      std::make_unique<RawBufferTransport>(&dst_, kLocalPort);
+  const std::string dst_addr_ = GetIpPort(*dst_transport_);
+};
+
+TEST_P(RawBufferTransportLegacyPushTest,
+       StallPastReadStallTimeoutGetsNoAckAndCountsNoProgress) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  HasSubstr("ProcessPeerRequest failed: DEADLINE_EXCEEDED")));
+  log.StartCapturingLogs();
+  ABSL_ASSERT_OK(
+      dst_transport_->SetAcceptedReadStallTimeout(kReadStallTimeout));
+  // The two complete pushes below reach this count without the stalled one.
+  ABSL_ASSERT_OK(dst_transport_->RegisterExpectedChunks(kOtherUuid, 2));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendPushPrefix(GetParam(), dst_addr_, kOtherUuid, kPushBytes,
+                     absl::MakeConstSpan(payload_).first(kPushBytes / 2)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  EXPECT_THAT(SendRawPush(GetParam(), dst_addr_, kOtherUuid, payload_),
+              IsOkAndHolds(1));
+  EXPECT_FALSE(dst_.WaitForDataReceived(kQuiesceDelay));
+  EXPECT_THAT(SendRawPush(GetParam(), dst_addr_, kOtherUuid, payload_),
+              IsOkAndHolds(1));
+  EXPECT_TRUE(dst_.WaitForDataReceived(kNotificationTimeout));
+  dst_transport_.reset();
+}
+
+INSTANTIATE_TEST_SUITE_P(Ops, RawBufferTransportLegacyPushTest,
+                         ::testing::Values(kOpBufferPush, kOpBufferPushBatched),
+                         [](const ::testing::TestParamInfo<uint8_t>& info) {
+                           return absl::StrCat("Op",
+                                               static_cast<int>(info.param));
+                         });
+
+// Send session that a test drives: its deadline is fixed at construction, and
+// Finish() makes it draining, keeping the first error it is given. Counts
+// Finish() calls, so that a test can tell the transport made none.
+class FakeSendSession final : public TransferSession {
+ public:
+  explicit FakeSendSession(std::chrono::steady_clock::time_point deadline =
+                               std::chrono::steady_clock::time_point::max())
+      : deadline_(deadline) {}
+
+  int finish_calls() const {
+    absl::MutexLock lock(mu_);
+    return finish_calls_;
+  }
+
+  absl::Status Start() override { return absl::OkStatus(); }
+  bool Done() const override { return IsDraining(); }
+  void Finish(const absl::Status& status) override {
+    absl::MutexLock lock(mu_);
+    ++finish_calls_;
+    status_.Update(status);
+    draining_ = true;
+  }
+  // Send sessions admit no incoming pushes.
+  bool TryBeginOp() override { return false; }
+  void EndOp() override {}
+  absl::Status GetStatus() const override {
+    absl::MutexLock lock(mu_);
+    return status_;
+  }
+  absl::Status AwaitForDone() override {
+    absl::MutexLock lock(mu_);
+    mu_.Await(absl::Condition(&draining_));
+    return status_;
+  }
+  bool IsDraining() const override {
+    absl::MutexLock lock(mu_);
+    return draining_;
+  }
+  absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
+    return absl::NotFoundError(absl::StrCat("unit ", unit, " has no slot"));
+  }
+  absl::Status OnDataReceived(size_t unit, absl::Span<const int> minor,
+                              absl::Span<const int> shards) override {
+    return absl::FailedPreconditionError("send sessions receive no data");
+  }
+  tsl::Future<> GetDataReadyFuture(size_t unit) override {
+    return tsl::Future<>(absl::OkStatus());
+  }
+  std::optional<std::shared_ptr<const TransferPlan>> plan() const override {
+    return std::nullopt;
+  }
+  std::chrono::steady_clock::time_point deadline() const override {
+    return deadline_;
+  }
+
+ private:
+  const std::chrono::steady_clock::time_point deadline_;
+  mutable absl::Mutex mu_;
+  int finish_calls_ ABSL_GUARDED_BY(mu_) = 0;
+  bool draining_ ABSL_GUARDED_BY(mu_) = false;
+  absl::Status status_ ABSL_GUARDED_BY(mu_);
+};
+
+// The steady-clock time `timeout` from now, as a session deadline().
+std::chrono::steady_clock::time_point DeadlineIn(absl::Duration timeout) {
+  return std::chrono::steady_clock::now() + absl::ToChronoNanoseconds(timeout);
+}
+
+// Send-session deadline of pushes whose receiver holds them: long enough for
+// a push to reach its receiver, short enough to keep the tests fast.
+constexpr absl::Duration kSendDeadline = absl::Milliseconds(300);
+
+// Generous bound on how long a push takes to stop once its send or receive
+// session is draining: one poll tick plus scheduling, even under sanitizers,
+// and far below how long held receivers (kNotificationTimeout) and hand-rolled
+// senders (kAckTimeout) wait at most.
+constexpr absl::Duration kPromptStop = absl::Seconds(5);
+
+// Makes `receiver` hold every push before reading its payload, so that it
+// sends no ACK, until `release` is notified (at most kNotificationTimeout).
+void HoldPushesUntil(SessionDelegate& receiver,
+                     const absl::Notification& release) {
+  receiver.SetHostBufferHook([&release] {
+    release.WaitForNotificationWithTimeout(kNotificationTimeout);
+  });
+}
+
+// Notifies `notification` unless that already happened.
+void NotifyOnce(absl::Notification& notification) {
+  if (!notification.HasBeenNotified()) notification.Notify();
+}
+
+// Pushes bounded by a send session (RawBufferTransport::PushBuffers()).
+class RawBufferTransportSendSessionTest : public RawBufferTransportTest {};
+
+TEST_P(RawBufferTransportSendSessionTest,
+       PushWithoutSessionWaitsForAHeldReceiver) {
+  absl::Notification release_receiver;
+  SessionDelegate dst(kPushBytes);
+  HoldPushesUntil(dst, release_receiver);
+  RawMockDelegate src(kPushBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  // Releases held pushes before the receiver's transport joins its workers.
+  const absl::Cleanup release = [&release_receiver] {
+    NotifyOnce(release_receiver);
+  };
+  BindControlChannels(&src_transport, &src, &dst_transport, &dst);
+  const std::string dst_addr = GetIpPort(dst_transport);
+  const std::vector<BufferPushTask> tasks = {
+      {.peer = dst_addr, .data_ptr = src.data(), .size_bytes = kPushBytes}};
+  absl::Notification push_returned;
+  absl::Status push_status;
+  std::thread sender([&] {
+    push_status =
+        src_transport.PushBuffers(tasks, /*parallelism=*/1, kOtherUuid);
+    push_returned.Notify();
+  });
+
+  // Held for longer than the send-session deadline below, the push waits on.
+  EXPECT_TRUE(dst.WaitForHostBufferLookups(1, kNotificationTimeout));
+  EXPECT_FALSE(push_returned.WaitForNotificationWithTimeout(2 * kSendDeadline));
+  NotifyOnce(release_receiver);
+  sender.join();
+
+  ABSL_EXPECT_OK(push_status);
+  EXPECT_THAT(dst.DataSpan(), Pointwise(Eq(), src.DataSpan()));
+  EXPECT_EQ(src_transport.IdleConnectionCount(dst_addr), 1);
+}
+
+TEST_P(RawBufferTransportSendSessionTest,
+       PushStopsAtItsSessionDeadlineWithoutPoolingItsConnection) {
+  absl::Notification release_receiver;
+  // The stopped push targets the first kPushBytes, the follow-up push below
+  // the second.
+  SessionDelegate dst(2 * kPushBytes);
+  HoldPushesUntil(dst, release_receiver);
+  RawMockDelegate src(kPushBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  const absl::Cleanup release = [&release_receiver] {
+    NotifyOnce(release_receiver);
+  };
+  BindControlChannels(&src_transport, &src, &dst_transport, &dst);
+  const std::string dst_addr = GetIpPort(dst_transport);
+  const std::vector<BufferPushTask> tasks = {
+      {.peer = dst_addr, .data_ptr = src.data(), .size_bytes = kPushBytes}};
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  FakeSendSession session(start + absl::ToChronoNanoseconds(kSendDeadline));
+
+  EXPECT_THAT(
+      src_transport.PushBuffers(tasks, /*parallelism=*/1, kOtherUuid, &session),
+      StatusIs(absl::StatusCode::kDeadlineExceeded,
+               HasSubstr(absl::StrCat("op-7 push of uuid=", kOtherUuid, " to ",
+                                      dst_addr, " stopped "))));
+  const absl::Duration elapsed =
+      absl::FromChrono(std::chrono::steady_clock::now() - start);
+  EXPECT_GE(elapsed, kSendDeadline);
+  EXPECT_LT(elapsed, kNotificationTimeout);
+  EXPECT_EQ(src_transport.IdleConnectionCount(dst_addr), 0);
+  EXPECT_EQ(session.finish_calls(), 0);
+
+  // Once the receiver ACKs again, a push pools its connection. The released
+  // stopped push may still write its queued payload to the first region, so
+  // this push writes the second.
+  NotifyOnce(release_receiver);
+  const std::vector<BufferPushTask> follow_up_tasks = {
+      {.peer = dst_addr,
+       .dst_offset_bytes = kPushBytes,
+       .data_ptr = src.data(),
+       .size_bytes = kPushBytes}};
+  ABSL_EXPECT_OK(src_transport.PushBuffers(follow_up_tasks, /*parallelism=*/1,
+                                           kOtherUuid));
+  EXPECT_THAT(dst.DataSpan(kPushBytes, kPushBytes),
+              Pointwise(Eq(), src.DataSpan()));
+  EXPECT_EQ(src_transport.IdleConnectionCount(dst_addr), 1);
+}
+
+TEST_P(RawBufferTransportSendSessionTest,
+       DrainingSessionStopsPushPromptlyWithoutPoolingItsConnections) {
+  absl::Notification release_receiver;
+  // The stopped pushes target the first 2 * kPushBytes, the follow-up pushes
+  // below the next.
+  SessionDelegate dst(4 * kPushBytes);
+  HoldPushesUntil(dst, release_receiver);
+  RawMockDelegate src(2 * kPushBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  const absl::Cleanup release = [&release_receiver] {
+    NotifyOnce(release_receiver);
+  };
+  BindControlChannels(&src_transport, &src, &dst_transport, &dst);
+  const std::string dst_addr = GetIpPort(dst_transport);
+  // Two one-item batches, sent in parallel on two connections.
+  const std::vector<BufferPushTask> tasks = {
+      {.peer = dst_addr, .data_ptr = src.data(), .size_bytes = kPushBytes},
+      {.peer = dst_addr,
+       .dst_offset_bytes = kPushBytes,
+       .data_ptr = src.data() + kPushBytes,
+       .size_bytes = kPushBytes}};
+  FakeSendSession session;
+  absl::Status push_status;
+  std::chrono::steady_clock::time_point push_end;
+  std::thread sender([&] {
+    push_status = src_transport.PushBuffers(tasks, /*parallelism=*/2,
+                                            kOtherUuid, &session);
+    push_end = std::chrono::steady_clock::now();
+  });
+  // Both batches are in flight: the receiver holds them.
+  EXPECT_TRUE(dst.WaitForHostBufferLookups(2, kNotificationTimeout));
+
+  const std::chrono::steady_clock::time_point stop =
+      std::chrono::steady_clock::now();
+  session.Finish(absl::AbortedError("superseded by a newer push"));
+  sender.join();
+
+  EXPECT_THAT(push_status, StatusIs(absl::StatusCode::kCancelled,
+                                    HasSubstr("superseded by a newer push")));
+  EXPECT_LT(absl::FromChrono(push_end - stop), kPromptStop);
+  EXPECT_EQ(src_transport.IdleConnectionCount(dst_addr), 0);
+  // The push left the session's own outcome alone.
+  EXPECT_EQ(session.finish_calls(), 1);
+  EXPECT_THAT(session.GetStatus(), StatusIs(absl::StatusCode::kAborted,
+                                            "superseded by a newer push"));
+
+  // Once the receiver ACKs again, pushes pool their connections. The released
+  // stopped pushes may still write their queued payloads to the first two
+  // regions, so these pushes write the next two.
+  NotifyOnce(release_receiver);
+  const std::vector<BufferPushTask> follow_up_tasks = {
+      {.peer = dst_addr,
+       .dst_offset_bytes = 2 * kPushBytes,
+       .data_ptr = src.data(),
+       .size_bytes = kPushBytes},
+      {.peer = dst_addr,
+       .dst_offset_bytes = 3 * kPushBytes,
+       .data_ptr = src.data() + kPushBytes,
+       .size_bytes = kPushBytes}};
+  ABSL_EXPECT_OK(src_transport.PushBuffers(follow_up_tasks, /*parallelism=*/2,
+                                           kOtherUuid));
+  EXPECT_THAT(dst.DataSpan(2 * kPushBytes, 2 * kPushBytes),
+              Pointwise(Eq(), src.DataSpan()));
+  EXPECT_GE(src_transport.IdleConnectionCount(dst_addr), 1);
+}
+
+TEST_P(RawBufferTransportSendSessionTest,
+       PushWithinItsSessionDeadlinePoolsItsConnection) {
+  // Items taken from every other block of the source, so that a batch has
+  // several iovecs, and together larger than typical socket buffers, so that
+  // its sends fill them and resume mid-item.
+  constexpr size_t kItemBytes = size_t{1} << 20;
+  constexpr size_t kItems = 8;
+  constexpr size_t kBatchBytes = kItems * kItemBytes;
+  RawMockDelegate src(2 * kBatchBytes);
+  // The plain sender's push lands in the first half, the coalescing sender's
+  // in the second.
+  RawMockDelegate dst(2 * kBatchBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport plain_sender(&src, kLocalPort);
+  RawBufferTransport coalescing_sender(&src, kLocalPort, /*local_ips=*/{},
+                                       /*custom_request_handler=*/nullptr,
+                                       /*coalesce_window_bytes=*/kBatchBytes);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  const std::string dst_addr = GetIpPort(dst_transport);
+  src.SetPeerChannel(dst_addr, StartControlServer(&dst_transport));
+  const auto items_to = [&](size_t dst_base) {
+    std::vector<BufferPushTask> tasks;
+    for (size_t i = 0; i < kItems; ++i) {
+      tasks.push_back({.peer = dst_addr,
+                       .dst_offset_bytes = dst_base + i * kItemBytes,
+                       .data_ptr = src.data() + 2 * i * kItemBytes,
+                       .size_bytes = kItemBytes});
+    }
+    return tasks;
+  };
+  FakeSendSession session(DeadlineIn(kNotificationTimeout));
+
+  ABSL_EXPECT_OK(plain_sender.PushBuffers(items_to(/*dst_base=*/0),
+                                          /*parallelism=*/1, kOtherUuid,
+                                          &session));
+  ABSL_EXPECT_OK(coalescing_sender.PushBuffers(items_to(kBatchBytes),
+                                               /*parallelism=*/1, kOtherUuid,
+                                               &session));
+
+  for (size_t i = 0; i < kItems; ++i) {
+    const absl::Span<const uint8_t> item =
+        src.DataSpan(2 * i * kItemBytes, kItemBytes);
+    EXPECT_EQ(dst.DataSpan(i * kItemBytes, kItemBytes), item)
+        << "plain item " << i;
+    EXPECT_EQ(dst.DataSpan(kBatchBytes + i * kItemBytes, kItemBytes), item)
+        << "coalesced item " << i;
+  }
+  EXPECT_EQ(plain_sender.IdleConnectionCount(dst_addr), 1);
+  EXPECT_EQ(coalescing_sender.IdleConnectionCount(dst_addr), 1);
+  EXPECT_EQ(session.finish_calls(), 0);
+}
+
+TEST_P(RawBufferTransportSendSessionTest,
+       ReceiverClosingBeforeTheDeadlineKeepsItsError) {
+  GetFaultInjector().Reset();
+  const absl::Cleanup reset_faults = [] { GetFaultInjector().Reset(); };
+  // The sender pauses between its request and its payload for longer than the
+  // receiver's read-stall timeout, which closes the connection.
+  ABSL_ASSERT_OK(InstallSendJitter(5 * kReadStallTimeout));
+  RawMockDelegate src(kPushBytes);
+  RawMockDelegate dst(kPushBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  RawBufferTransport dst_transport(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport.SetAcceptedReadStallTimeout(kReadStallTimeout));
+  BindControlChannels(&src_transport, &src, &dst_transport, &dst);
+  const std::string dst_addr = GetIpPort(dst_transport);
+  const std::vector<BufferPushTask> tasks = {
+      {.peer = dst_addr, .data_ptr = src.data(), .size_bytes = kPushBytes}};
+  FakeSendSession session(DeadlineIn(kNotificationTimeout));
+
+  EXPECT_THAT(
+      src_transport.PushBuffers(tasks, /*parallelism=*/1, kOtherUuid, &session),
+      PeerClosed());
+  EXPECT_EQ(src_transport.IdleConnectionCount(dst_addr), 0);
+  EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+  EXPECT_EQ(session.finish_calls(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(PspAndPlainTcp, RawBufferTransportSendSessionTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "PSP" : "PlainTcp";
+                         });
+
+TEST(RawBufferTransportStoppedSendSessionTest, DrainingSessionSendsNothing) {
+  PeerIpRecordingServer server(/*pull_payload=*/{});
+  RawMockDelegate client_delegate(kPushBytes);
+  RawBufferTransport client(&client_delegate, kLocalPort);
+  const std::vector<uint8_t> stopped_payload = {1, 2, 3, 4};
+  const std::vector<uint8_t> live_payload = {5, 6, 7, 8};
+  FakeSendSession stopped_session;
+  stopped_session.Finish(absl::CancelledError("listener shutting down"));
+  FakeSendSession live_session;
+
+  EXPECT_THAT(
+      client.PushBuffers(MakeSinglePushTask(server.address(), stopped_payload),
+                         /*parallelism=*/1, kOtherUuid, &stopped_session),
+      StatusIs(absl::StatusCode::kCancelled,
+               AllOf(HasSubstr("is draining"),
+                     HasSubstr("listener shutting down"))));
+  ABSL_EXPECT_OK(
+      client.PushBuffers(MakeSinglePushTask(server.address(), live_payload),
+                         /*parallelism=*/1, kOtherUuid, &live_session));
+
+  // The server accepted only the live push's connection, and only its bytes.
+  EXPECT_THAT(server.peer_ips(), SizeIs(1));
+  EXPECT_THAT(server.received(), ElementsAreArray(live_payload));
+}
+
+TEST(RawBufferTransportStoppedSendSessionTest,
+     SessionPastItsDeadlineSendsNothing) {
+  PeerIpRecordingServer server(/*pull_payload=*/{});
+  RawMockDelegate client_delegate(kPushBytes);
+  RawBufferTransport client(&client_delegate, kLocalPort);
+  const std::vector<uint8_t> expired_payload = {1, 2, 3, 4};
+  const std::vector<uint8_t> live_payload = {5, 6, 7, 8};
+  FakeSendSession expired_session(DeadlineIn(-absl::Seconds(1)));
+  FakeSendSession live_session(DeadlineIn(kNotificationTimeout));
+
+  EXPECT_THAT(
+      client.PushBuffers(MakeSinglePushTask(server.address(), expired_payload),
+                         /*parallelism=*/1, kOtherUuid, &expired_session),
+      StatusIs(absl::StatusCode::kDeadlineExceeded,
+               HasSubstr("past its session's deadline")));
+  ABSL_EXPECT_OK(
+      client.PushBuffers(MakeSinglePushTask(server.address(), live_payload),
+                         /*parallelism=*/1, kOtherUuid, &live_session));
+
+  // The server accepted only the live push's connection, and only its bytes.
+  EXPECT_THAT(server.peer_ips(), SizeIs(1));
+  EXPECT_THAT(server.received(), ElementsAreArray(live_payload));
+  EXPECT_EQ(expired_session.finish_calls(), 0);
+}
+
+// RawMockDelegate that, whenever a transport requiring PSP-TCP asks it for a
+// peer's control channel while borrowing a connection, finishes `session`
+// first and then returns no channel, so that the connect fails.
+class FinishSessionWhileConnectingDelegate : public RawMockDelegate {
+ public:
+  explicit FinishSessionWhileConnectingDelegate(FakeSendSession& session)
+      : RawMockDelegate(kPushBytes), session_(session) {}
+
+  std::shared_ptr<grpc::Channel> GetPeregrineChannel(
+      absl::string_view peer) override {
+    session_.Finish(absl::AbortedError("superseded while connecting"));
+    return nullptr;
+  }
+
+ private:
+  FakeSendSession& session_;
+};
+
+TEST(RawBufferTransportStoppedSendSessionTest,
+     SessionStoppedWhileConnectingDecidesTheError) {
+  // A transport that requires PSP-TCP asks its delegate for the peer's control
+  // channel whenever it borrows a connection.
+  absl::FlagSaver flag_saver;
+  absl::SetFlag(&FLAGS_peregrine_enable_psp_tcp, true);
+  FakeSendSession session;
+  FinishSessionWhileConnectingDelegate client_delegate(session);
+  RawBufferTransport client(&client_delegate, kLocalPort);
+  const std::vector<uint8_t> payload = {1, 2, 3, 4};
+  const std::vector<BufferPushTask> tasks =
+      MakeSinglePushTask("127.0.0.1:1", payload);
+
+  EXPECT_THAT(
+      client.PushBuffers(tasks, /*parallelism=*/1, kOtherUuid, &session),
+      StatusIs(absl::StatusCode::kCancelled,
+               AllOf(HasSubstr("superseded while connecting"),
+                     HasSubstr("gRPC channel is required"))));
+  // Without the session, the same push fails with the connect's own error.
+  EXPECT_THAT(client.PushBuffers(tasks, /*parallelism=*/1, kOtherUuid),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("gRPC channel is required")));
+}
+
+// SO_RCVBUF and SO_SNDBUF that the tests below give the two ends of a
+// connection; the kernel doubles them, so a few times this many bytes fill
+// the connection.
+constexpr int kSmallSocketBufferBytes = 4096;
+
+// The items of the pushes below: more than 1 MiB together, of a size that
+// partial sends seldom end on.
+constexpr size_t kBlockedPushItems = 8;
+constexpr size_t kBlockedPushItemBytes = 131101;
+// The header and item list that precede such a push's payload.
+constexpr size_t kBlockedPushRequestBytes =
+    kChunkHeaderSize + kBlockedPushItems * kMetadataV1Size;
+
+// How a slow receiver reads: kSlowReadBytes at a time, pausing kSlowReadPause
+// after each read.
+constexpr size_t kSlowReadBytes = 4096;
+constexpr absl::Duration kSlowReadPause = absl::Milliseconds(1);
+
+// Loopback receiver of op-7 pushes whose connections have a small receive
+// buffer: SO_RCVBUF is set on its listening socket before listen(), so every
+// accepted socket starts with it. It accepts every connection. Without
+// `read_pause` it never reads from them; with one, it reads each push
+// kSlowReadBytes at a time, pausing `read_pause` after each read, records the
+// push's payload and ACKs it.
+class SmallBufferReceiver {
+ public:
+  explicit SmallBufferReceiver(std::optional<absl::Duration> read_pause)
+      : read_pause_(read_pause) {
+    listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK_GE(listen_fd_, 0);
+    const int rcvbuf = kSmallSocketBufferBytes;
+    CHECK_EQ(
+        setsockopt(listen_fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+        0);
+    struct sockaddr_in sa = {};
+    sa.sin_family = AF_INET;
+    CHECK_EQ(inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr), 1);
+    CHECK_EQ(
+        bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)),
+        0);
+    CHECK_EQ(listen(listen_fd_, 16), 0);
+    socklen_t len = sizeof(sa);
+    CHECK_EQ(
+        getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&sa), &len),
+        0);
+    port_ = ntohs(sa.sin_port);
+    accept_thread_ = std::thread(&SmallBufferReceiver::AcceptLoop, this);
+  }
+
+  ~SmallBufferReceiver() {
+    shutdown(listen_fd_, SHUT_RDWR);
+    accept_thread_.join();
+    std::vector<std::thread> readers;
+    {
+      absl::MutexLock lock(mu_);
+      readers = std::move(readers_);
+      for (const int fd : fds_) shutdown(fd, SHUT_RDWR);
+    }
+    for (std::thread& reader : readers) reader.join();
+    absl::MutexLock lock(mu_);
+    for (const int fd : fds_) close(fd);
+    close(listen_fd_);
+  }
+
+  std::string address() const { return absl::StrCat("127.0.0.1:", port_); }
+
+  // Waits until more than `bytes` have arrived on the accepted connections
+  // and wait unread. Returns false on timeout.
+  bool WaitForUnreadBytesAbove(size_t bytes, absl::Duration timeout) const {
+    const absl::Time deadline = absl::Now() + timeout;
+    while (UnreadBytes() <= bytes) {
+      if (absl::Now() >= deadline) return false;
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+    return true;
+  }
+
+  // The payloads of the pushes it read and ACKed, in arrival order.
+  std::vector<uint8_t> received() const {
+    absl::MutexLock lock(mu_);
+    return received_;
+  }
+
+ private:
+  size_t UnreadBytes() const {
+    absl::MutexLock lock(mu_);
+    size_t unread = 0;
+    for (const int fd : fds_) {
+      int queued = 0;
+      CHECK_EQ(ioctl(fd, FIONREAD, &queued), 0);
+      unread += static_cast<size_t>(queued);
+    }
+    return unread;
+  }
+
+  void AcceptLoop() {
+    while (true) {
+      const int fd = accept(listen_fd_, nullptr, nullptr);
+      if (fd < 0) return;
+      absl::MutexLock lock(mu_);
+      fds_.push_back(fd);
+      if (read_pause_.has_value()) {
+        readers_.emplace_back([this, fd] {
+          while (ServeOnePush(fd).ok()) {
+          }
+        });
+      }
+    }
+  }
+
+  // Reads exactly `len` bytes into `buf`, kSlowReadBytes at a time, pausing
+  // `read_pause_` after each read.
+  absl::Status ReadSlowly(int fd, void* buf, size_t len) {
+    uint8_t* const bytes = static_cast<uint8_t*>(buf);
+    for (size_t done = 0; done < len;) {
+      const size_t piece = std::min(kSlowReadBytes, len - done);
+      ABSL_RETURN_IF_ERROR(ReadExact(fd, bytes + done, piece));
+      done += piece;
+      absl::SleepFor(*read_pause_);
+    }
+    return absl::OkStatus();
+  }
+
+  // Reads one op-7 push slowly, records its payload and ACKs it.
+  absl::Status ServeOnePush(int fd) {
+    char header_buf[kChunkHeaderSize];
+    ABSL_RETURN_IF_ERROR(ReadSlowly(fd, header_buf, sizeof(header_buf)));
+    ABSL_ASSIGN_OR_RETURN(const ChunkHeader header,
+                          DeserializeChunkHeader(header_buf));
+    if (header.op != kOpBufferPushBatched) {
+      return absl::UnimplementedError(
+          absl::StrCat("unexpected op ", header.op));
+    }
+    std::vector<char> metadata(header.count_or_size * header.metadata_size);
+    ABSL_RETURN_IF_ERROR(ReadSlowly(fd, metadata.data(), metadata.size()));
+    size_t payload_bytes = 0;
+    for (uint32_t i = 0; i < header.count_or_size; ++i) {
+      ABSL_ASSIGN_OR_RETURN(
+          const ChunkMetadata meta,
+          DeserializeChunkMetadata(
+              absl::MakeConstSpan(metadata.data() + i * header.metadata_size,
+                                  header.metadata_size),
+              header.version));
+      payload_bytes += static_cast<size_t>(meta.size_bytes) * meta.count;
+    }
+    std::vector<uint8_t> payload(payload_bytes);
+    ABSL_RETURN_IF_ERROR(ReadSlowly(fd, payload.data(), payload.size()));
+    {
+      absl::MutexLock lock(mu_);
+      received_.insert(received_.end(), payload.begin(), payload.end());
+    }
+    const uint8_t ack = 1;
+    return WriteExact(fd, &ack, 1);
+  }
+
+  const std::optional<absl::Duration> read_pause_;
+  int listen_fd_ = -1;
+  int port_ = 0;
+  std::thread accept_thread_;
+  mutable absl::Mutex mu_;
+  std::vector<int> fds_ ABSL_GUARDED_BY(mu_);
+  std::vector<std::thread> readers_ ABSL_GUARDED_BY(mu_);
+  std::vector<uint8_t> received_ ABSL_GUARDED_BY(mu_);
+};
+
+// Pools in `sender` a connection to `peer` with a small send buffer
+// (kSmallSocketBufferBytes), which `sender`'s next push to `peer` borrows.
+absl::Status PoolSmallSendBufferConnection(RawBufferTransport& sender,
+                                           absl::string_view peer) {
+  ABSL_ASSIGN_OR_RETURN(const int fd, sender.BorrowConnection(peer));
+  const int sndbuf = kSmallSocketBufferBytes;
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) != 0) {
+    const int last_errno = errno;
+    sender.ReturnConnection(/*ok_to_pool=*/false, fd, peer);
+    return absl::ErrnoToStatus(last_errno, "setsockopt SO_SNDBUF");
+  }
+  sender.ReturnConnection(/*ok_to_pool=*/true, fd, peer);
+  return absl::OkStatus();
+}
+
+// A push of kBlockedPushItems items of kBlockedPushItemBytes each to `peer`,
+// taken from every other block of `src`, so that its batch sends that many
+// iovecs.
+std::vector<BufferPushTask> BlockedPushTasks(RawMockDelegate& src,
+                                             absl::string_view peer) {
+  std::vector<BufferPushTask> tasks;
+  for (size_t i = 0; i < kBlockedPushItems; ++i) {
+    tasks.push_back({.peer = std::string(peer),
+                     .dst_offset_bytes = i * kBlockedPushItemBytes,
+                     .data_ptr = src.data() + 2 * i * kBlockedPushItemBytes,
+                     .size_bytes = kBlockedPushItemBytes});
+  }
+  return tasks;
+}
+
+TEST(RawBufferTransportBlockedSendTest,
+     SendWaitingForRoomStopsAtTheSessionDeadlineWithoutPoolingItsConnection) {
+  SmallBufferReceiver receiver(/*read_pause=*/std::nullopt);
+  RawMockDelegate src(2 * kBlockedPushItems * kBlockedPushItemBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  ABSL_ASSERT_OK(
+      PoolSmallSendBufferConnection(src_transport, receiver.address()));
+  ASSERT_EQ(src_transport.IdleConnectionCount(receiver.address()), 1);
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  FakeSendSession session(start + absl::ToChronoNanoseconds(kSendDeadline));
+
+  EXPECT_THAT(
+      src_transport.PushBuffers(BlockedPushTasks(src, receiver.address()),
+                                /*parallelism=*/1, kOtherUuid, &session),
+      StatusIs(absl::StatusCode::kDeadlineExceeded,
+               HasSubstr("past its session's deadline")));
+  const absl::Duration elapsed =
+      absl::FromChrono(std::chrono::steady_clock::now() - start);
+  EXPECT_GE(elapsed, kSendDeadline);
+  EXPECT_LT(elapsed, kNotificationTimeout);
+  // Some of the payload arrived and the rest could not: the push was waiting
+  // for room in its socket when the deadline passed.
+  EXPECT_TRUE(receiver.WaitForUnreadBytesAbove(kBlockedPushRequestBytes,
+                                               kNotificationTimeout));
+  EXPECT_EQ(src_transport.IdleConnectionCount(receiver.address()), 0);
+  EXPECT_EQ(session.finish_calls(), 0);
+}
+
+TEST(RawBufferTransportBlockedSendTest,
+     SendWaitingForRoomStopsPromptlyOnceTheSessionDrains) {
+  SmallBufferReceiver receiver(/*read_pause=*/std::nullopt);
+  RawMockDelegate src(2 * kBlockedPushItems * kBlockedPushItemBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  ABSL_ASSERT_OK(
+      PoolSmallSendBufferConnection(src_transport, receiver.address()));
+  ASSERT_EQ(src_transport.IdleConnectionCount(receiver.address()), 1);
+  const std::vector<BufferPushTask> tasks =
+      BlockedPushTasks(src, receiver.address());
+  // The deadline ends the push only if it misses that its session drains.
+  FakeSendSession session(DeadlineIn(kNotificationTimeout));
+  absl::Status push_status;
+  std::chrono::steady_clock::time_point push_end;
+  std::thread sender([&] {
+    push_status = src_transport.PushBuffers(tasks, /*parallelism=*/1,
+                                            kOtherUuid, &session);
+    push_end = std::chrono::steady_clock::now();
+  });
+  // Some of the payload arrived and the rest cannot: the push waits for room
+  // in its socket.
+  EXPECT_TRUE(receiver.WaitForUnreadBytesAbove(kBlockedPushRequestBytes,
+                                               kNotificationTimeout));
+
+  const std::chrono::steady_clock::time_point stop =
+      std::chrono::steady_clock::now();
+  session.Finish(absl::AbortedError("superseded by a newer push"));
+  sender.join();
+
+  EXPECT_THAT(push_status, StatusIs(absl::StatusCode::kCancelled,
+                                    HasSubstr("superseded by a newer push")));
+  EXPECT_LT(absl::FromChrono(push_end - stop), kPromptStop);
+  EXPECT_EQ(src_transport.IdleConnectionCount(receiver.address()), 0);
+}
+
+TEST(RawBufferTransportBlockedSendTest,
+     SendResumesMidIovecWhenASlowReceiverMakesRoom) {
+  SmallBufferReceiver receiver(kSlowReadPause);
+  RawMockDelegate src(2 * kBlockedPushItems * kBlockedPushItemBytes);
+  RandomNonZero(src.DataSpan());
+  RawBufferTransport src_transport(&src, kLocalPort);
+  ABSL_ASSERT_OK(
+      PoolSmallSendBufferConnection(src_transport, receiver.address()));
+  const std::vector<BufferPushTask> tasks =
+      BlockedPushTasks(src, receiver.address());
+  std::vector<uint8_t> expected_payload;
+  for (const BufferPushTask& task : tasks) {
+    expected_payload.insert(expected_payload.end(), task.data_ptr,
+                            task.data_ptr + task.size_bytes);
+  }
+  FakeSendSession session(DeadlineIn(kNotificationTimeout));
+
+  ABSL_EXPECT_OK(src_transport.PushBuffers(tasks, /*parallelism=*/1, kOtherUuid,
+                                           &session));
+
+  EXPECT_EQ(receiver.received(), expected_payload);
+  EXPECT_EQ(src_transport.IdleConnectionCount(receiver.address()), 1);
+  EXPECT_EQ(session.finish_calls(), 0);
+}
+
+// Borrows a connection to `dst_addr` from `sender`'s pool, a PSP connection
+// when the sender requires PSP, and sends `request` and then `payload_prefix`
+// on it in one write. Returns the connected socket, which the caller closes;
+// it never returns to the pool.
+absl::StatusOr<int> SendOnBorrowedConnection(
+    RawBufferTransport& sender, absl::string_view dst_addr,
+    absl::Span<const char> request, absl::Span<const uint8_t> payload_prefix) {
+  std::vector<char> bytes(request.begin(), request.end());
+  bytes.insert(bytes.end(), payload_prefix.begin(), payload_prefix.end());
+  ABSL_ASSIGN_OR_RETURN(const int fd, sender.BorrowConnection(dst_addr));
+  absl::Cleanup close_fd = [fd] { close(fd); };
+  ABSL_RETURN_IF_ERROR(WriteExact(fd, bytes.data(), bytes.size()));
+  std::move(close_fd).Cancel();
+  return fd;
+}
+
+// Receive-session deadline of pushes whose sender stalls: long enough for the
+// push to be admitted and start reading its payload, short enough to keep the
+// tests fast.
+constexpr absl::Duration kReceiveDeadline = absl::Milliseconds(300);
+
+// Versioned pushes whose receive session bounds their payload read, written by
+// hand on connections that a sender transport dials, so that they also run
+// over PSP.
+class RawBufferTransportReceiveSessionTest : public RawBufferTransportTest {};
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       DrainingSessionStopsItsPushMidPayloadPromptly) {
+  absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+  EXPECT_CALL(log,
+              Log(absl::LogSeverity::kError, _,
+                  HasSubstr(absl::StrCat(
+                      "ProcessPeerRequest failed: CANCELLED: op-7 push of "
+                      "uuid=",
+                      kSessionUuid, " stopped: its session is draining"))));
+  log.StartCapturingLogs();
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  // The sender stops after half the payload and keeps the connection open.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          absl::MakeConstSpan(payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+  // The session admitted the push, which waits for the rest of its payload.
+  ASSERT_TRUE(dst.WaitForHostBufferLookups(1, kNotificationTimeout));
+
+  // A newer receive supersedes this one: its manager finishes the session.
+  const absl::Time stop = absl::Now();
+  session->Finish(absl::AbortedError("superseded by a newer receive"));
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  EXPECT_LT(absl::Now() - stop, kPromptStop);
+  dst_transport.reset();
+  // Only the manager finished the session: it keeps its own status.
+  EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kAborted,
+                                             "superseded by a newer receive"));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 1);
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       PushStoppedAfterItsSessionFinishedOkFailsTheSession) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  // A push the receive does not need: its sender stops after half the payload
+  // and keeps the connection open.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          absl::MakeConstSpan(payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+  ASSERT_TRUE(dst.WaitForHostBufferLookups(1, kNotificationTimeout));
+
+  // Every item the receive expects has landed: the session finishes OK.
+  session->Finish(absl::OkStatus());
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  dst_transport.reset();
+  // The push failed after the receive completed, so the session takes the
+  // push's error and the receive cannot commit.
+  EXPECT_THAT(
+      session->GetStatus(),
+      StatusIs(absl::StatusCode::kCancelled,
+               HasSubstr(absl::StrCat("op-7 push of uuid=", kSessionUuid,
+                                      " stopped: its session is draining "
+                                      "with status OK"))));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 2);
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       SessionDrainedBeforeThePayloadReadGetsNoPayloadByte) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  FakePushSession* const session_ptr = session.get();
+  // A newer receive supersedes this one once the session admitted the push,
+  // before the push reads its payload.
+  dst.SetHostBufferHook([session_ptr] {
+    session_ptr->Finish(absl::AbortedError("superseded by a newer receive"));
+  });
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+
+  // The request and its whole payload in one write, so the payload is queued
+  // by the time the push would read it.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          RandomNonZeroBytes(kPushBytes)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  dst_transport.reset();
+  EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+  EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kAborted,
+                                             "superseded by a newer receive"));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 1);
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       PassedSessionDeadlineStopsItsPushMidPayloadAndFailsTheSession) {
+  SessionDelegate dst(kPushBytes);
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  auto session = std::make_shared<FakePushSession>(
+      /*accepting=*/true, start + absl::ToChronoNanoseconds(kReceiveDeadline));
+  dst.AddSession(kSessionUuid, session);
+
+  // The sender stops after half the payload and keeps the connection open.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          absl::MakeConstSpan(payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  const absl::Duration elapsed =
+      absl::FromChrono(std::chrono::steady_clock::now() - start);
+  EXPECT_GE(elapsed, kReceiveDeadline);
+  EXPECT_LT(elapsed, kNotificationTimeout);
+  dst_transport.reset();
+  EXPECT_THAT(session->GetStatus(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded,
+                       AllOf(HasSubstr(absl::StrCat("op-7 push of uuid=",
+                                                    kSessionUuid, " stopped ")),
+                             HasSubstr("past its session's deadline"))));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 1);
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       LiveSessionWithoutADeadlineLetsASlowSenderFinish) {
+  // Each pause spans several of the receiver's poll ticks.
+  constexpr absl::Duration kPause = absl::Milliseconds(100);
+  constexpr size_t kParts = 4;
+  constexpr size_t kPartBytes = kPushBytes / kParts;
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          /*payload_prefix=*/{}));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  for (size_t part = 0; part < kParts; ++part) {
+    absl::SleepFor(kPause);
+    ABSL_ASSERT_OK(WriteExact(fd, &payload[part * kPartBytes], kPartBytes));
+  }
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), IsOkAndHolds(1));
+  dst_transport.reset();
+  EXPECT_THAT(dst.DataSpan(), ElementsAreArray(payload));
+  ABSL_EXPECT_OK(session->GetStatus());
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 0);
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_THAT(record.reports, SizeIs(1));
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       ReadStallTimeoutStopsAStalledVersionedPushBeforeItsSessionDeadline) {
+  SessionDelegate dst(kPushBytes);
+  auto session = std::make_shared<FakePushSession>(
+      /*accepting=*/true, DeadlineIn(kNotificationTimeout));
+  dst.AddSession(kSessionUuid, session);
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport->SetAcceptedReadStallTimeout(kReadStallTimeout));
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPushBytes);
+  const absl::Time start = absl::Now();
+
+  // The sender stops after half the payload and keeps the connection open.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          absl::MakeConstSpan(payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), PeerClosed());
+  const absl::Duration elapsed = absl::Now() - start;
+  EXPECT_GE(elapsed, kReadStallTimeout);
+  EXPECT_LT(elapsed, kNotificationTimeout);
+  dst_transport.reset();
+  EXPECT_THAT(
+      session->GetStatus(),
+      StatusIs(absl::StatusCode::kDeadlineExceeded,
+               AllOf(HasSubstr(absl::StrCat("op-7 push of uuid=", kSessionUuid,
+                                            ": received nothing")),
+                     HasSubstr("read-stall timeout of 200ms"))));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 1);
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_FALSE(record.unmatched_end);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       ReadStallTimeoutOfAVersionedPushCountsFromItsLastBytes) {
+  // The pauses add up to more than the timeout, but none comes near it.
+  constexpr absl::Duration kTimeout = absl::Seconds(2);
+  constexpr absl::Duration kPause = absl::Milliseconds(250);
+  constexpr size_t kParts = 9;
+  constexpr size_t kPartBytes = 4;
+  constexpr size_t kPayloadBytes = kParts * kPartBytes;
+  SessionDelegate dst(kPayloadBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  RawMockDelegate src(kPayloadBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  ABSL_ASSERT_OK(dst_transport->SetAcceptedReadStallTimeout(kTimeout));
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::vector<uint8_t> payload = RandomNonZeroBytes(kPayloadBytes);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int fd,
+      SendOnBorrowedConnection(
+          src_transport, GetIpPort(*dst_transport),
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPayloadBytes}}),
+          /*payload_prefix=*/{}));
+  const absl::Cleanup close_fd = [fd] { close(fd); };
+
+  for (size_t part = 0; part < kParts; ++part) {
+    absl::SleepFor(kPause);
+    ABSL_ASSERT_OK(WriteExact(fd, &payload[part * kPartBytes], kPartBytes));
+  }
+
+  EXPECT_THAT(ReadAck(fd, kAckTimeout), IsOkAndHolds(1));
+  dst_transport.reset();
+  EXPECT_THAT(dst.DataSpan(), ElementsAreArray(payload));
+  ABSL_EXPECT_OK(session->GetStatus());
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.finish_calls, 0);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_THAT(record.reports, SizeIs(1));
+}
+
+TEST_P(RawBufferTransportReceiveSessionTest,
+       DrainingSessionLeavesALegacyPushToTheSameReceiverReading) {
+  SessionDelegate dst(2 * kPushBytes);
+  auto session = std::make_shared<FakePushSession>();
+  dst.AddSession(kSessionUuid, session);
+  RawMockDelegate src(kPushBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  const std::string dst_addr = GetIpPort(*dst_transport);
+  // No session holds kOtherUuid: its push takes the legacy path, whose
+  // progress counting fires OnDataReceived() once it lands.
+  ABSL_ASSERT_OK(dst_transport->RegisterExpectedChunks(kOtherUuid, 1));
+  const std::vector<uint8_t> versioned_payload = RandomNonZeroBytes(kPushBytes);
+  const std::vector<uint8_t> legacy_payload = RandomNonZeroBytes(kPushBytes);
+  // Both senders stop after half their payload and keep their connections
+  // open. The legacy push fills the second half of the receiver's buffer.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int versioned_fd,
+      SendOnBorrowedConnection(
+          src_transport, dst_addr,
+          SerializeOp7V2Request(kSessionUuid,
+                                {ChunkMetadata{.size_bytes = kPushBytes}}),
+          absl::MakeConstSpan(versioned_payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_versioned_fd = [versioned_fd] {
+    close(versioned_fd);
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      const int legacy_fd,
+      SendOnBorrowedConnection(
+          src_transport, dst_addr,
+          SerializeOp7V2Request(kOtherUuid,
+                                {ChunkMetadata{.dst_offset_bytes = kPushBytes,
+                                               .size_bytes = kPushBytes}}),
+          absl::MakeConstSpan(legacy_payload).first(kPushBytes / 2)));
+  const absl::Cleanup close_legacy_fd = [legacy_fd] { close(legacy_fd); };
+  // Both pushes wait for the rest of their payload.
+  ASSERT_TRUE(dst.WaitForHostBufferLookups(2, kNotificationTimeout));
+
+  session->Finish(absl::AbortedError("superseded by a newer receive"));
+
+  // The session's push stops; the legacy push still takes the rest.
+  EXPECT_THAT(ReadAck(versioned_fd, kAckTimeout), PeerClosed());
+  ABSL_ASSERT_OK(WriteExact(legacy_fd, legacy_payload.data() + kPushBytes / 2,
+                            kPushBytes / 2));
+  EXPECT_THAT(ReadAck(legacy_fd, kAckTimeout), IsOkAndHolds(1));
+  EXPECT_TRUE(dst.WaitForDataReceived(kNotificationTimeout));
+  dst_transport.reset();
+  EXPECT_THAT(dst.DataSpan(kPushBytes, kPushBytes),
+              ElementsAreArray(legacy_payload));
+  const FakePushSession::Record record = session->record();
+  EXPECT_EQ(record.begin_calls, 1);
+  EXPECT_EQ(record.end_calls, 1);
+  EXPECT_THAT(record.reports, IsEmpty());
+}
+
+INSTANTIATE_TEST_SUITE_P(PspAndPlainTcp, RawBufferTransportReceiveSessionTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "PSP" : "PlainTcp";
+                         });
 
 }  // namespace
 }  // namespace tpu_raiden::transport::lib

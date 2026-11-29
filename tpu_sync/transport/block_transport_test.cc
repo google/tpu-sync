@@ -41,6 +41,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/flags/flag.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
@@ -2394,6 +2395,77 @@ TEST(DecodeReadTimeoutTest, HandshakeAckWriteTimesOutAndReleasesLease) {
   EXPECT_TRUE(session->WaitForDone(absl::Seconds(2)));
   EXPECT_TRUE(session->Done());
   EXPECT_FALSE(session->GetStatus().ok());
+}
+
+// Connects to `receiver` and sends an untagged op-5 request for 64 bytes of
+// layer 0, shard 0 and only the first 16 of them, then nothing. Returns the
+// connected socket, which the caller closes.
+absl::StatusOr<int> SendStalledRawPush(const BlockTransport& receiver) {
+  ABSL_ASSIGN_OR_RETURN(
+      const int fd,
+      ConnectToPeer(absl::StrCat("127.0.0.1:", receiver.local_port())));
+  lib::ChunkHeader header = {};
+  header.version = 1;
+  header.op = lib::kOpBufferPush;
+  header.count_or_size = 64;
+  const auto s_header = lib::SerializeChunkHeader(header);
+  const std::vector<uint8_t> partial_payload(16, 0x5A);
+  if (::send(fd, s_header.data(), s_header.size(), MSG_NOSIGNAL) !=
+          static_cast<ssize_t>(s_header.size()) ||
+      ::send(fd, partial_payload.data(), partial_payload.size(),
+             MSG_NOSIGNAL) != static_cast<ssize_t>(partial_payload.size())) {
+    close(fd);
+    return absl::InternalError("sending the stalled op-5 push failed");
+  }
+  return fd;
+}
+
+TEST(BlockTransportAcceptedConnectionTest, ForwardsReadStallTimeout) {
+  MockDelegate delegate(/*slice_size=*/64);
+  BlockTransport receiver(&delegate, /*local_port=*/0);
+  EXPECT_THAT(
+      receiver.SetAcceptedReadStallTimeout(absl::Milliseconds(-1)),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("got -1ms")));
+  ABSL_ASSERT_OK(receiver.SetAcceptedReadStallTimeout(absl::Milliseconds(200)));
+
+  TF_ASSERT_OK_AND_ASSIGN(const int fd, SendStalledRawPush(receiver));
+  auto close_fd = absl::MakeCleanup([fd] { close(fd); });
+
+  // The receiver closes the connection instead of waiting for the rest.
+  uint8_t ack = 0;
+  EXPECT_THAT(ReadExact(fd, &ack, 1, /*timeout_ms=*/30000),
+              StatusIs(absl::StatusCode::kInternal, Not(HasSubstr("timeout"))));
+}
+
+TEST(BlockTransportSendSessionTest, PushBuffersStopsForADrainingSendSession) {
+  constexpr size_t kSize = 64;
+  MockDelegate sender_delegate(kSize);
+  MockDelegate receiver_delegate(kSize);
+  BlockTransport sender(&sender_delegate, /*local_port=*/0);
+  BlockTransport receiver(&receiver_delegate, /*local_port=*/0);
+  const std::string receiver_addr =
+      absl::StrCat("127.0.0.1:", receiver.local_port());
+  const std::vector<uint8_t> payload(kSize, 0x5A);
+  const std::vector<BufferPushTask> tasks = {{.peer = receiver_addr,
+                                              .data_ptr = payload.data(),
+                                              .size_bytes = payload.size()}};
+  // The transport only reads a send session's state, so a finished stub
+  // session stands for a send session whose driver stopped it.
+  StubReceiveSession stopped_session;
+  stopped_session.Finish(absl::AbortedError("superseded"));
+
+  EXPECT_THAT(sender.PushBuffers(tasks, /*parallelism=*/1, /*uuid=*/0,
+                                 &stopped_session),
+              StatusIs(absl::StatusCode::kCancelled, HasSubstr("superseded")));
+  EXPECT_THAT(absl::MakeConstSpan(receiver_delegate.data(), kSize),
+              Each(Eq(0)));
+  EXPECT_EQ(sender.IdleConnectionCount(receiver_addr), 0);
+
+  // Without a session, the same push lands and pools its connection.
+  ABSL_EXPECT_OK(sender.PushBuffers(tasks, /*parallelism=*/1, /*uuid=*/0));
+  EXPECT_THAT(absl::MakeConstSpan(receiver_delegate.data(), kSize),
+              Each(Eq(0x5A)));
+  EXPECT_EQ(sender.IdleConnectionCount(receiver_addr), 1);
 }
 
 TEST(TransportBackendTest, ConfigFromEnv) {

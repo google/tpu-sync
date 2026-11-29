@@ -68,6 +68,7 @@
 #include "tpu_sync/transport/lib/psp/peregrine_control_service.h"
 #include "tpu_sync/transport/lib/raw_buffer_transport.h"
 #include "tpu_sync/transport/peer_endpoint.h"
+#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 namespace transport {
@@ -1184,8 +1185,9 @@ absl::Status BlockTransport::PullBuffer(absl::string_view peer,
 }
 
 absl::Status BlockTransport::PushBuffers(
-    const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid) {
-  return raw_transport_.PushBuffers(tasks, parallelism, uuid);
+    const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid,
+    const TransferSession* absl_nullable send_session) {
+  return raw_transport_.PushBuffers(tasks, parallelism, uuid, send_session);
 }
 
 }  // namespace transport

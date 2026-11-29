@@ -20,6 +20,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
@@ -79,6 +81,7 @@
 #include "tpu_sync/transport/lib/chunk.h"
 #include "tpu_sync/transport/lib/chunk_serializer.h"
 #include "tpu_sync/transport/lib/raw_buffer_transport_delegate.h"
+#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden::transport::lib {
 
@@ -280,6 +283,313 @@ inline void AppendOrMergeIov(std::vector<struct iovec>& iovs, uint8_t* ptr,
     iovs.push_back({.iov_base = ptr, .iov_len = len});
   }
 }
+
+// Returns the session that holds a push's uuid, or nullptr when the push takes
+// the legacy path: uuid 0 (never looked up) or a uuid the delegate does not
+// know (NotFound). Any other lookup error refuses the push.
+absl::StatusOr<std::shared_ptr<TransferSession>> LookupPushSession(
+    const RawBufferTransportDelegate& delegate, uint64_t uuid) {
+  if (uuid == 0) return nullptr;
+  absl::StatusOr<std::shared_ptr<TransferSession>> session =
+      delegate.GetSession(uuid);
+  if (absl::IsNotFound(session.status())) return nullptr;
+  ABSL_RETURN_IF_ERROR(session.status());
+  if (*session == nullptr) {
+    return absl::InternalError(absl::StrCat("GetSession(uuid=", uuid,
+                                            ") returned OK without a session"));
+  }
+  return session;
+}
+
+// Admits one op-7 push into `session`, like KV's BeginIncomingPush().
+absl::Status BeginSessionPush(TransferSession& session, uint64_t uuid) {
+  if (session.TryBeginOp()) return absl::OkStatus();
+  return absl::CancelledError(
+      absl::StrCat("op-7 push of uuid=", uuid,
+                   " refused: the session is not accepting pushes"));
+}
+
+// Ends a push admitted by BeginSessionPush() exactly once, like KV's
+// EndIncomingPush(): a failed push first fails the session, unless the session
+// has already failed (it is draining with an error: superseded, failed or timed
+// out), which keeps its own status. An OK session, live or already finished OK,
+// takes the push's error, so a push that fails after the receive completed
+// still keeps it from committing. Returns the push's error, or Cancelled when
+// the session itself failed.
+absl::Status EndSessionPush(TransferSession& session, uint64_t uuid,
+                            const absl::Status& status) {
+  if (!status.ok()) {
+    const bool session_failed =
+        session.IsDraining() && !session.GetStatus().ok();
+    if (!session_failed) session.Finish(status);
+  }
+  session.EndOp();
+  ABSL_RETURN_IF_ERROR(status);
+  const absl::Status session_status = session.GetStatus();
+  if (session_status.ok()) return absl::OkStatus();
+  return absl::CancelledError(
+      absl::StrCat("op-7 push of uuid=", uuid,
+                   " ended in a failed session: ", session_status.message()));
+}
+
+// The kernel turns SO_RCVTIMEO into scheduler ticks and can wake up to one
+// tick (at most 10 ms, at CONFIG_HZ=100) before the requested time. An
+// accepted connection's receive timeout is its read-stall timeout plus this
+// margin, so a read that fails at the receive timeout has waited at least the
+// read-stall timeout, which ReadVExactAccepted() compares elapsed time with.
+constexpr absl::Duration kReceiveTimeoutTickMargin = absl::Milliseconds(10);
+
+// Sets the receive timeout of accepted socket `fd` for its read-stall timeout:
+// nothing for zero, else SO_RCVTIMEO of `read_stall_timeout` plus
+// kReceiveTimeoutTickMargin.
+absl::Status ApplyReadStallTimeout(int fd, absl::Duration read_stall_timeout) {
+  if (read_stall_timeout == absl::ZeroDuration()) return absl::OkStatus();
+  const absl::Duration receive_timeout =
+      read_stall_timeout + kReceiveTimeoutTickMargin;
+  const timeval tv = absl::ToTimeval(receive_timeout);
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0) {
+    return absl::OkStatus();
+  }
+  const int last_errno = errno;
+  return InternalError(absl::StrCat("setsockopt SO_RCVTIMEO=",
+                                    absl::FormatDuration(receive_timeout),
+                                    " on accepted tcp socket ", fd),
+                       last_errno);
+}
+
+// ReadVExact() of a request on an accepted connection whose read-stall timeout
+// is `read_stall_timeout`, zero for none. A failed read that took at least
+// that long is reported as DeadlineExceeded: elapsed time decides, not the
+// error message.
+absl::Status ReadVExactAccepted(int fd, absl::Span<const struct iovec> iovs,
+                                absl::Duration read_stall_timeout) {
+  if (read_stall_timeout == absl::ZeroDuration()) return ReadVExact(fd, iovs);
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  absl::Status status = ReadVExact(fd, iovs);
+  if (status.ok()) return status;
+  const absl::Duration elapsed =
+      absl::FromChrono(std::chrono::steady_clock::now() - start);
+  if (elapsed < read_stall_timeout) return status;
+  return absl::DeadlineExceededError(absl::StrCat(
+      "read failed after ", absl::FormatDuration(elapsed),
+      ", at or past the accepted-connection read-stall timeout of ",
+      absl::FormatDuration(read_stall_timeout), ": ", status.message()));
+}
+
+// ReadExact() counterpart of ReadVExactAccepted().
+absl::Status ReadExactAccepted(int fd, void* buf, size_t len,
+                               absl::Duration read_stall_timeout) {
+  return ReadVExactAccepted(fd, {{buf, len}}, read_stall_timeout);
+}
+
+// How often a socket wait bounded by a session checks whether the session is
+// draining, and so the longest such a wait takes to notice it.
+constexpr absl::Duration kSessionPollTick = absl::Milliseconds(20);
+
+// OK while `session` is live. Once it is draining, Cancelled naming its
+// status; else, once its deadline() has passed, DeadlineExceeded (the clock
+// decides). `what` names the operation that the session bounds.
+absl::Status SessionStopStatus(const TransferSession& session,
+                               absl::string_view what) {
+  if (session.IsDraining()) {
+    return absl::CancelledError(
+        absl::StrCat(what, " stopped: its session is draining with status ",
+                     session.GetStatus().ToString()));
+  }
+  const std::chrono::steady_clock::time_point deadline = session.deadline();
+  if (deadline == std::chrono::steady_clock::time_point::max()) {
+    return absl::OkStatus();
+  }
+  const std::chrono::steady_clock::time_point now =
+      std::chrono::steady_clock::now();
+  if (now < deadline) return absl::OkStatus();
+  return absl::DeadlineExceededError(absl::StrCat(
+      what, " stopped ", absl::FormatDuration(absl::FromChrono(now - deadline)),
+      " past its session's deadline"));
+}
+
+// Waits until `fd` is ready for `events` (POLLIN or POLLOUT), has an error or
+// hangup that the next send or receive reports, or has waited `max_wait`.
+// Polls in ticks of at most kSessionPollTick, the last one ending at the
+// deadline of `session` or once `max_wait` has passed, and returns
+// SessionStopStatus() as soon as it is not OK. Returns OK once `fd` is ready
+// or `max_wait` has passed; the caller's next send or receive tells which.
+// Every socket step that a session bounds waits here.
+absl::Status AwaitSocketForSession(
+    int fd, int16_t events, const TransferSession& session,
+    absl::string_view what,
+    absl::Duration max_wait = absl::InfiniteDuration()) {
+  const std::chrono::steady_clock::time_point start =
+      std::chrono::steady_clock::now();
+  while (true) {
+    ABSL_RETURN_IF_ERROR(SessionStopStatus(session, what));
+    const std::chrono::steady_clock::time_point now =
+        std::chrono::steady_clock::now();
+    const absl::Duration wait_left = max_wait - absl::FromChrono(now - start);
+    if (wait_left <= absl::ZeroDuration()) return absl::OkStatus();
+    absl::Duration wait = std::min(kSessionPollTick, wait_left);
+    const std::chrono::steady_clock::time_point deadline = session.deadline();
+    if (deadline != std::chrono::steady_clock::time_point::max()) {
+      wait = std::min(wait, absl::FromChrono(deadline - now));
+    }
+    // Rounded up to at least 1 ms, so that a wait that times out has reached
+    // the deadline (which SessionStopStatus() then reports) or `max_wait`.
+    const int wait_ms =
+        std::max(1, static_cast<int>(absl::ToInt64Milliseconds(
+                        absl::Ceil(wait, absl::Milliseconds(1)))));
+    struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
+    const int ready = poll(&pfd, /*nfds=*/1, wait_ms);
+    if (ready > 0) return absl::OkStatus();
+    if (ready < 0) {
+      const int last_errno = errno;
+      if (last_errno != EINTR) {
+        return InternalError(absl::StrCat(what, ": poll on tcp socket ", fd),
+                             last_errno);
+      }
+    }
+  }
+}
+
+// The bytes of at most IOV_MAX iovecs that partial sends or receives have not
+// moved yet.
+class PendingIovecs {
+ public:
+  explicit PendingIovecs(absl::Span<const struct iovec> iovs)
+      : iovs_(iovs.begin(), iovs.end()) {
+    for (const struct iovec& iov : iovs) bytes_left_ += iov.iov_len;
+  }
+
+  size_t bytes_left() const { return bytes_left_; }
+
+  // A sendmsg() or recvmsg() message over the bytes left.
+  struct msghdr Message() {
+    struct msghdr msg = {};
+    msg.msg_iov = iovs_.data() + first_iov_;
+    msg.msg_iovlen = iovs_.size() - first_iov_;
+    return msg;
+  }
+
+  // Marks the first `bytes` of the bytes left as moved.
+  void Advance(size_t bytes) {
+    bytes_left_ -= bytes;
+    while (bytes > 0) {
+      struct iovec& head = iovs_[first_iov_];
+      if (bytes < head.iov_len) {
+        head.iov_base = static_cast<uint8_t*>(head.iov_base) + bytes;
+        head.iov_len -= bytes;
+        return;
+      }
+      bytes -= head.iov_len;
+      ++first_iov_;
+    }
+  }
+
+ private:
+  std::vector<struct iovec> iovs_;
+  size_t first_iov_ = 0;  // The first iovec with bytes left.
+  size_t bytes_left_ = 0;
+};
+
+// Sends all bytes of `iovs` (at most IOV_MAX of them) on blocking socket `fd`,
+// like peregrine's WriteVExact(), but stops once `session` is not live
+// (SessionStopStatus()): checks it first, then sends without blocking and
+// waits in AwaitSocketForSession() whenever the socket buffer is full.
+absl::Status SendVForSession(int fd, absl::Span<const struct iovec> iovs,
+                             const TransferSession& session,
+                             absl::string_view what) {
+  ABSL_RETURN_IF_ERROR(SessionStopStatus(session, what));
+  PendingIovecs pending(iovs);
+  while (pending.bytes_left() > 0) {
+    struct msghdr msg = pending.Message();
+    const ssize_t sent = sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (sent > 0) {
+      pending.Advance(static_cast<size_t>(sent));
+      continue;
+    }
+    const int last_errno = errno;
+    if (sent == 0) {
+      return absl::InternalError(
+          absl::StrCat(what, ": sendmsg on tcp socket ", fd, " sent nothing"));
+    }
+    if (last_errno == EINTR) continue;
+    if (last_errno == EAGAIN || last_errno == EWOULDBLOCK) {
+      ABSL_RETURN_IF_ERROR(AwaitSocketForSession(fd, POLLOUT, session, what));
+      continue;
+    }
+    return InternalError(absl::StrCat(what, ": sendmsg on tcp socket ", fd),
+                         last_errno);
+  }
+  return absl::OkStatus();
+}
+
+// How much longer a receive on `fd` that last received bytes at
+// `last_received` may wait for more under `read_stall_timeout`: infinitely for
+// zero, which sets no timeout. Once the receive has received nothing for the
+// whole timeout, returns DeadlineExceeded instead, which elapsed time decides,
+// as in ReadVExactAccepted(). `what` names the receive.
+absl::StatusOr<absl::Duration> ReadStallWaitLeft(
+    int fd, absl::string_view what,
+    std::chrono::steady_clock::time_point last_received,
+    absl::Duration read_stall_timeout) {
+  if (read_stall_timeout == absl::ZeroDuration()) {
+    return absl::InfiniteDuration();
+  }
+  const absl::Duration stalled =
+      absl::FromChrono(std::chrono::steady_clock::now() - last_received);
+  if (stalled < read_stall_timeout) return read_stall_timeout - stalled;
+  return absl::DeadlineExceededError(absl::StrCat(
+      what, ": received nothing on tcp socket ", fd, " for ",
+      absl::FormatDuration(stalled),
+      ", at or past the accepted-connection read-stall timeout of ",
+      absl::FormatDuration(read_stall_timeout)));
+}
+
+// Receives exactly the bytes of `iovs` (at most IOV_MAX of them) from blocking
+// socket `fd`, like peregrine's ReadVExact(), but stops once `session` is not
+// live (SessionStopStatus()): checks it first, then receives without blocking
+// and waits in AwaitSocketForSession() whenever nothing is queued. A peer that
+// closes the connection first fails it with Internal. A non-zero
+// `read_stall_timeout` (an accepted connection's) also fails it once it has
+// received nothing for that long (ReadStallWaitLeft()): SO_RCVTIMEO does not
+// apply to receives that do not block.
+absl::Status RecvVForSession(
+    int fd, absl::Span<const struct iovec> iovs, const TransferSession& session,
+    absl::string_view what,
+    absl::Duration read_stall_timeout = absl::ZeroDuration()) {
+  ABSL_RETURN_IF_ERROR(SessionStopStatus(session, what));
+  PendingIovecs pending(iovs);
+  // When this receive started or last received bytes.
+  std::chrono::steady_clock::time_point last_received =
+      std::chrono::steady_clock::now();
+  while (pending.bytes_left() > 0) {
+    struct msghdr msg = pending.Message();
+    const ssize_t received = recvmsg(fd, &msg, MSG_DONTWAIT);
+    if (received > 0) {
+      pending.Advance(static_cast<size_t>(received));
+      last_received = std::chrono::steady_clock::now();
+      continue;
+    }
+    const int last_errno = errno;
+    if (received == 0) {
+      return absl::InternalError(
+          absl::StrCat(what, ": peer closed tcp socket ", fd, " (eof) with ",
+                       pending.bytes_left(), " byte(s) left to receive"));
+    }
+    if (last_errno == EINTR) continue;
+    if (last_errno == EAGAIN || last_errno == EWOULDBLOCK) {
+      ABSL_ASSIGN_OR_RETURN(
+          const absl::Duration max_wait,
+          ReadStallWaitLeft(fd, what, last_received, read_stall_timeout));
+      ABSL_RETURN_IF_ERROR(
+          AwaitSocketForSession(fd, POLLIN, session, what, max_wait));
+      continue;
+    }
+    return InternalError(absl::StrCat(what, ": recvmsg on tcp socket ", fd),
+                         last_errno);
+  }
+  return absl::OkStatus();
+}
 }  // namespace
 
 RawBufferTransport::RawBufferTransport(
@@ -363,10 +673,12 @@ RawBufferTransport::~RawBufferTransport() {
   conn_pool_.Close();
 }
 
-absl::Status RawBufferTransport::ProcessPeerRequest(int client_fd) {
+absl::Status RawBufferTransport::ProcessPeerRequest(
+    int client_fd, absl::Duration read_stall_timeout) {
   char header_buf[kChunkHeaderSize];
   FaultInjectSocket(hooks::kRawBufferTransportRecvHeader, client_fd);
-  ABSL_RETURN_IF_ERROR(ReadExact(client_fd, header_buf, sizeof(header_buf)));
+  ABSL_RETURN_IF_ERROR(ReadExactAccepted(
+      client_fd, header_buf, sizeof(header_buf), read_stall_timeout));
   ABSL_ASSIGN_OR_RETURN(const ChunkHeader header,
                         DeserializeChunkHeader(header_buf));
 
@@ -400,6 +712,14 @@ absl::Status RawBufferTransport::ProcessPeerRequest(int client_fd) {
     const uint32_t size_bytes = header.count_or_size;
     const uint16_t buf_id = header.buffer_id;
 
+    ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<TransferSession> session,
+                          LookupPushSession(*raw_delegate_, header.uuid));
+    if (session != nullptr) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "op-5 push of uuid=", header.uuid,
+          " refused: a session holds this uuid; versioned data uses op 7"));
+    }
+
     ABSL_ASSIGN_OR_RETURN(
         const absl::Span<uint8_t> host_buffer,
         raw_delegate_->GetHostBuffer(buf_id, dst_shard_idx),
@@ -411,7 +731,8 @@ absl::Status RawBufferTransport::ProcessPeerRequest(int client_fd) {
       return absl::InvalidArgumentError("Destination out of bounds");
     }
     uint8_t* const dest_ptr = base_host_ptr + dst_offset;
-    ABSL_RETURN_IF_ERROR(ReadExact(client_fd, dest_ptr, size_bytes));
+    ABSL_RETURN_IF_ERROR(
+        ReadExactAccepted(client_fd, dest_ptr, size_bytes, read_stall_timeout));
     if (size_bytes > 0 && store_ != nullptr) {
       store_->IncrementCounter(metric_names::kWeightSyncReceivedBytesTotal, {},
                                size_bytes);
@@ -508,8 +829,8 @@ absl::Status RawBufferTransport::ProcessPeerRequest(int client_fd) {
     }
     const size_t m_size = GetChunkMetadataSize(header.version);
     std::vector<char> meta_buf(m_size * batch_size);
-    ABSL_RETURN_IF_ERROR(
-        ReadExact(client_fd, meta_buf.data(), meta_buf.size()));
+    ABSL_RETURN_IF_ERROR(ReadExactAccepted(
+        client_fd, meta_buf.data(), meta_buf.size(), read_stall_timeout));
 
     std::vector<ChunkMetadata> metadata(batch_size);
     for (uint32_t i = 0; i < batch_size; ++i) {
@@ -518,151 +839,195 @@ absl::Status RawBufferTransport::ProcessPeerRequest(int client_fd) {
           metadata[i], DeserializeChunkMetadata(item_bytes, header.version));
     }
 
-    // Validate every item upfront with overflow-checked uint64_t arithmetic and
-    // zero iovec allocation; payload iovecs are streamed in fixed IOV_MAX
-    // windows below.
-    constexpr uint64_t kMaxTotalBytes =
-        static_cast<uint64_t>(std::numeric_limits<ssize_t>::max());
-    constexpr uint64_t kMaxIovs = static_cast<uint64_t>(IOV_MAX);
-    std::vector<uint8_t*> base_ptrs(batch_size, nullptr);
-    uint64_t total_bytes = 0;
-    uint64_t iov_hint = 0;
-
-    for (uint32_t i = 0; i < batch_size; ++i) {
-      const ChunkMetadata& meta = metadata[i];
-      ABSL_ASSIGN_OR_RETURN(
-          const absl::Span<uint8_t> host_buffer,
-          raw_delegate_->GetHostBuffer(meta.layer_idx, meta.dst_shard_idx),
-          _.SetCode(absl::StatusCode::kInvalidArgument).SetPrepend()
-              << "Destination host pointer is null in batched push: ");
-      base_ptrs[i] = host_buffer.data();
-      const uint64_t host_size = host_buffer.size();
-      const uint64_t count =
-          meta.count > 0 ? static_cast<uint64_t>(meta.count) : uint64_t{1};
-      const uint64_t dst_stride =
-          meta.dst_stride_bytes > 0 ? meta.dst_stride_bytes : meta.size_bytes;
-      const bool is_contiguous = count == 1 || dst_stride == meta.size_bytes;
-
-      uint64_t item_bytes = 0;
-      if (is_contiguous) {
-        if (meta.size_bytes > 0 && count > host_size / meta.size_bytes) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Destination out of bounds in batched push: item ", i, " (layer ",
-              meta.layer_idx, ", shard ", meta.dst_shard_idx, ") count ", count,
-              " * size_bytes ", meta.size_bytes, " exceeds host buffer size ",
-              host_size));
-        }
-        item_bytes = count * meta.size_bytes;
-        if (meta.dst_offset_bytes > host_size - item_bytes) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Destination out of bounds in batched push: item ", i, " (layer ",
-              meta.layer_idx, ", shard ", meta.dst_shard_idx, ") offset ",
-              meta.dst_offset_bytes, " + bytes ", item_bytes,
-              " exceeds host buffer size ", host_size));
-        }
-      } else {
-        if (dst_stride < meta.size_bytes) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Destination stride (", dst_stride,
-              ") cannot be smaller than slice size (", meta.size_bytes,
-              ") in strided push for item ", i, " (layer ", meta.layer_idx,
-              ", shard ", meta.dst_shard_idx, ")"));
-        }
-        if (meta.size_bytes > host_size) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Destination out of bounds in strided push: item ", i, " (layer ",
-              meta.layer_idx, ", shard ", meta.dst_shard_idx, ") size_bytes ",
-              meta.size_bytes, " exceeds host buffer size ", host_size));
-        }
-        if (count - 1 > (host_size - meta.size_bytes) / dst_stride) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Destination out of bounds in strided push: item ", i, " (layer ",
-              meta.layer_idx, ", shard ", meta.dst_shard_idx, ") count ", count,
-              " with stride ", dst_stride, " and size_bytes ", meta.size_bytes,
-              " exceeds host buffer size ", host_size));
-        }
-        const uint64_t span = (count - 1) * dst_stride + meta.size_bytes;
-        if (meta.dst_offset_bytes > host_size - span) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Destination out of bounds in strided push: item ", i, " (layer ",
-              meta.layer_idx, ", shard ", meta.dst_shard_idx, ") offset ",
-              meta.dst_offset_bytes, " + span ", span,
-              " exceeds host buffer size ", host_size));
-        }
-        item_bytes = count * meta.size_bytes;
-      }
-
-      if (item_bytes > kMaxTotalBytes - total_bytes) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            "Total batched push bytes overflow at item ", i, " (layer ",
-            meta.layer_idx, ", shard ", meta.dst_shard_idx, "): total_bytes ",
-            total_bytes, " + item_bytes ", item_bytes, " exceeds limit ",
-            kMaxTotalBytes));
-      }
-      total_bytes += item_bytes;
-      if (meta.size_bytes > 0) {
-        iov_hint +=
-            std::min(is_contiguous ? uint64_t{1} : count, kMaxIovs - iov_hint);
-      }
+    // If a session holds the push's uuid, that session must admit the push
+    // before any payload byte is written, bounds the payload read (it stops
+    // once the session is draining or past its deadline()), is told about each
+    // item once its bytes are in host memory, and decides the transfer's
+    // outcome, as for KV's block pushes and gRPC pushes. Pushes that no session
+    // holds take the legacy path.
+    ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<TransferSession> session,
+                          LookupPushSession(*raw_delegate_, header.uuid));
+    if (session != nullptr) {
+      ABSL_RETURN_IF_ERROR(BeginSessionPush(*session, header.uuid));
     }
 
-    if (total_bytes > 0) {
-      std::vector<struct iovec> iovs;
-      iovs.reserve(static_cast<size_t>(iov_hint));
-      auto flush_iovs = [&]() -> absl::Status {
-        if (iovs.empty()) return absl::OkStatus();
-        ABSL_RETURN_IF_ERROR(ReadVExact(client_fd, iovs));
-        iovs.clear();
-        return absl::OkStatus();
-      };
-      auto push_iov = [&](uint8_t* ptr, size_t len) -> absl::Status {
-        if (len == 0) return absl::OkStatus();
-        if (!iovs.empty() &&
-            static_cast<uint8_t*>(iovs.back().iov_base) + iovs.back().iov_len ==
-                ptr) {
-          iovs.back().iov_len += len;
-          return absl::OkStatus();
-        }
-        if (iovs.size() == IOV_MAX) {
-          ABSL_RETURN_IF_ERROR(flush_iovs());
-        }
-        iovs.push_back({.iov_base = ptr, .iov_len = len});
-        return absl::OkStatus();
-      };
+    uint64_t total_bytes = 0;
+    const absl::Status op_status = [&]() -> absl::Status {
+      // Validate every item upfront with overflow-checked uint64_t arithmetic
+      // and zero iovec allocation; payload iovecs are streamed in fixed IOV_MAX
+      // windows below.
+      constexpr uint64_t kMaxTotalBytes =
+          static_cast<uint64_t>(std::numeric_limits<ssize_t>::max());
+      constexpr uint64_t kMaxIovs = static_cast<uint64_t>(IOV_MAX);
+      std::vector<uint8_t*> base_ptrs(batch_size, nullptr);
+      uint64_t iov_hint = 0;
 
       for (uint32_t i = 0; i < batch_size; ++i) {
         const ChunkMetadata& meta = metadata[i];
-        if (meta.size_bytes == 0) continue;
-        uint8_t* const base_host_ptr = base_ptrs[i];
+        ABSL_ASSIGN_OR_RETURN(
+            const absl::Span<uint8_t> host_buffer,
+            raw_delegate_->GetHostBuffer(meta.layer_idx, meta.dst_shard_idx),
+            _.SetCode(absl::StatusCode::kInvalidArgument).SetPrepend()
+                << "Destination host pointer is null in batched push: ");
+        base_ptrs[i] = host_buffer.data();
+        const uint64_t host_size = host_buffer.size();
         const uint64_t count =
             meta.count > 0 ? static_cast<uint64_t>(meta.count) : uint64_t{1};
         const uint64_t dst_stride =
             meta.dst_stride_bytes > 0 ? meta.dst_stride_bytes : meta.size_bytes;
-        if (count == 1 || dst_stride == meta.size_bytes) {
-          const size_t task_bytes =
-              static_cast<size_t>(count * meta.size_bytes);
-          ABSL_RETURN_IF_ERROR(
-              push_iov(base_host_ptr + meta.dst_offset_bytes, task_bytes));
-        } else {
-          for (uint64_t c = 0; c < count; ++c) {
-            ABSL_RETURN_IF_ERROR(
-                push_iov(base_host_ptr + meta.dst_offset_bytes + c * dst_stride,
-                         static_cast<size_t>(meta.size_bytes)));
+        const bool is_contiguous = count == 1 || dst_stride == meta.size_bytes;
+
+        uint64_t item_bytes = 0;
+        if (is_contiguous) {
+          if (meta.size_bytes > 0 && count > host_size / meta.size_bytes) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination out of bounds in batched push: item ", i,
+                " (layer ", meta.layer_idx, ", shard ", meta.dst_shard_idx,
+                ") count ", count, " * size_bytes ", meta.size_bytes,
+                " exceeds host buffer size ", host_size));
           }
+          item_bytes = count * meta.size_bytes;
+          if (meta.dst_offset_bytes > host_size - item_bytes) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination out of bounds in batched push: item ", i,
+                " (layer ", meta.layer_idx, ", shard ", meta.dst_shard_idx,
+                ") offset ", meta.dst_offset_bytes, " + bytes ", item_bytes,
+                " exceeds host buffer size ", host_size));
+          }
+        } else {
+          if (dst_stride < meta.size_bytes) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination stride (", dst_stride,
+                ") cannot be smaller than slice size (", meta.size_bytes,
+                ") in strided push for item ", i, " (layer ", meta.layer_idx,
+                ", shard ", meta.dst_shard_idx, ")"));
+          }
+          if (meta.size_bytes > host_size) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination out of bounds in strided push: item ", i,
+                " (layer ", meta.layer_idx, ", shard ", meta.dst_shard_idx,
+                ") size_bytes ", meta.size_bytes, " exceeds host buffer size ",
+                host_size));
+          }
+          if (count - 1 > (host_size - meta.size_bytes) / dst_stride) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination out of bounds in strided push: item ", i,
+                " (layer ", meta.layer_idx, ", shard ", meta.dst_shard_idx,
+                ") count ", count, " with stride ", dst_stride,
+                " and size_bytes ", meta.size_bytes,
+                " exceeds host buffer size ", host_size));
+          }
+          const uint64_t span = (count - 1) * dst_stride + meta.size_bytes;
+          if (meta.dst_offset_bytes > host_size - span) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Destination out of bounds in strided push: item ", i,
+                " (layer ", meta.layer_idx, ", shard ", meta.dst_shard_idx,
+                ") offset ", meta.dst_offset_bytes, " + span ", span,
+                " exceeds host buffer size ", host_size));
+          }
+          item_bytes = count * meta.size_bytes;
+        }
+
+        if (item_bytes > kMaxTotalBytes - total_bytes) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Total batched push bytes overflow at item ", i, " (layer ",
+              meta.layer_idx, ", shard ", meta.dst_shard_idx, "): total_bytes ",
+              total_bytes, " + item_bytes ", item_bytes, " exceeds limit ",
+              kMaxTotalBytes));
+        }
+        total_bytes += item_bytes;
+        if (meta.size_bytes > 0) {
+          iov_hint += std::min(is_contiguous ? uint64_t{1} : count,
+                               kMaxIovs - iov_hint);
         }
       }
-      ABSL_RETURN_IF_ERROR(flush_iovs());
-    }
-    if (total_bytes > 0 && store_ != nullptr) {
-      store_->IncrementCounter(metric_names::kWeightSyncReceivedBytesTotal, {},
-                               total_bytes);
-    }
 
-    TestOnlyRateLimiter* const limiter =
-        test_only_ingress_rate_limiter_raw_.load(std::memory_order_relaxed);
-    if (ABSL_PREDICT_FALSE(limiter != nullptr)) {
-      limiter->Consume(total_bytes);
+      if (total_bytes > 0) {
+        std::vector<struct iovec> iovs;
+        iovs.reserve(static_cast<size_t>(iov_hint));
+        auto flush_iovs = [&]() -> absl::Status {
+          if (iovs.empty()) return absl::OkStatus();
+          ABSL_RETURN_IF_ERROR(
+              session == nullptr
+                  ? ReadVExactAccepted(client_fd, iovs, read_stall_timeout)
+                  : RecvVForSession(
+                        client_fd, iovs, *session,
+                        absl::StrCat("op-7 push of uuid=", header.uuid),
+                        read_stall_timeout));
+          iovs.clear();
+          return absl::OkStatus();
+        };
+        auto push_iov = [&](uint8_t* ptr, size_t len) -> absl::Status {
+          if (len == 0) return absl::OkStatus();
+          if (!iovs.empty() && static_cast<uint8_t*>(iovs.back().iov_base) +
+                                       iovs.back().iov_len ==
+                                   ptr) {
+            iovs.back().iov_len += len;
+            return absl::OkStatus();
+          }
+          if (iovs.size() == IOV_MAX) {
+            ABSL_RETURN_IF_ERROR(flush_iovs());
+          }
+          iovs.push_back({.iov_base = ptr, .iov_len = len});
+          return absl::OkStatus();
+        };
+
+        for (uint32_t i = 0; i < batch_size; ++i) {
+          const ChunkMetadata& meta = metadata[i];
+          if (meta.size_bytes == 0) continue;
+          uint8_t* const base_host_ptr = base_ptrs[i];
+          const uint64_t count =
+              meta.count > 0 ? static_cast<uint64_t>(meta.count) : uint64_t{1};
+          const uint64_t dst_stride = meta.dst_stride_bytes > 0
+                                          ? meta.dst_stride_bytes
+                                          : meta.size_bytes;
+          if (count == 1 || dst_stride == meta.size_bytes) {
+            const size_t task_bytes =
+                static_cast<size_t>(count * meta.size_bytes);
+            ABSL_RETURN_IF_ERROR(
+                push_iov(base_host_ptr + meta.dst_offset_bytes, task_bytes));
+          } else {
+            for (uint64_t c = 0; c < count; ++c) {
+              ABSL_RETURN_IF_ERROR(push_iov(
+                  base_host_ptr + meta.dst_offset_bytes + c * dst_stride,
+                  static_cast<size_t>(meta.size_bytes)));
+            }
+          }
+        }
+        ABSL_RETURN_IF_ERROR(flush_iovs());
+      }
+      if (total_bytes > 0 && store_ != nullptr) {
+        store_->IncrementCounter(metric_names::kWeightSyncReceivedBytesTotal,
+                                 {}, total_bytes);
+      }
+
+      TestOnlyRateLimiter* const limiter =
+          test_only_ingress_rate_limiter_raw_.load(std::memory_order_relaxed);
+      if (ABSL_PREDICT_FALSE(limiter != nullptr)) {
+        limiter->Consume(total_bytes);
+      }
+
+      if (session != nullptr) {
+        // One OnDataReceived() call per item, including items with no bytes:
+        // the receive session counts pushed items per layer, the same unit the
+        // sender's schedule uses.
+        for (const ChunkMetadata& meta : metadata) {
+          const int shard = static_cast<int>(meta.dst_shard_idx);
+          ABSL_RETURN_IF_ERROR(
+              session->OnDataReceived(meta.layer_idx, {}, {shard}));
+        }
+      }
+      return absl::OkStatus();
+    }();
+
+    if (session != nullptr) {
+      ABSL_RETURN_IF_ERROR(EndSessionPush(*session, header.uuid, op_status));
+      // The ACK goes out only after the push ended cleanly. On an error the
+      // connection closes, so the sender sees the push fail.
+      const uint8_t ack = 1;
+      return WriteExact(client_fd, &ack, 1);
     }
+    ABSL_RETURN_IF_ERROR(op_status);
 
     const uint8_t ack = 1;
     ABSL_RETURN_IF_ERROR(WriteExact(client_fd, &ack, 1));
@@ -761,7 +1126,8 @@ absl::Status RawBufferTransport::ProcessPeerRequest(int client_fd) {
   }
 }
 
-void RawBufferTransport::ConnectionWorker(int client_fd) {
+void RawBufferTransport::ConnectionWorker(int client_fd,
+                                          absl::Duration read_stall_timeout) {
   DCHECK_GE(client_fd, 0);
   // One connection is served by exactly this thread for its whole life, and
   // the kernel's copy into the delegate's host buffers runs on whichever CPU
@@ -816,7 +1182,8 @@ void RawBufferTransport::ConnectionWorker(int client_fd) {
       break;
     }
 
-    if (absl::Status status = ProcessPeerRequest(client_fd); !status.ok()) {
+    if (absl::Status status = ProcessPeerRequest(client_fd, read_stall_timeout);
+        !status.ok()) {
       LOG(ERROR) << "ProcessPeerRequest failed: " << status;
       break;
     }
@@ -862,8 +1229,14 @@ void RawBufferTransport::ListenerLoop() {
       continue;
     }
 
-    std::vector<int> accepted_fds;
-    accepted_fds.reserve(accept_batch_reserve);
+    // Each connection accepted in this batch, with the read-stall timeout its
+    // socket was given.
+    struct AcceptedConnection {
+      int fd;
+      absl::Duration read_stall_timeout;  // Zero for none.
+    };
+    std::vector<AcceptedConnection> accepted;
+    accepted.reserve(accept_batch_reserve);
     while (!stopping_) {
       struct sockaddr_in6 client_addr;
       socklen_t clilen = sizeof(client_addr);
@@ -892,7 +1265,17 @@ void RawBufferTransport::ListenerLoop() {
         setsockopt(client_fd, SOL_SOCKET, SO_SNDBUF, &buf_opt, sizeof(buf_opt));
         setsockopt(client_fd, SOL_SOCKET, SO_RCVBUF, &buf_opt, sizeof(buf_opt));
         DCHECK_GE(client_fd, 0);
-        accepted_fds.push_back(client_fd);
+        const absl::Duration read_stall_timeout =
+            absl::Microseconds(accepted_read_stall_timeout_us_.load());
+        if (const absl::Status status =
+                ApplyReadStallTimeout(client_fd, read_stall_timeout);
+            !status.ok()) {
+          close(client_fd);
+          LOG_EVERY_N_SEC(ERROR, 1)
+              << "Accepted tcp connection closed: " << status;
+        } else {
+          accepted.push_back({client_fd, read_stall_timeout});
+        }
       }
 
       struct pollfd next_pfd;
@@ -904,7 +1287,7 @@ void RawBufferTransport::ListenerLoop() {
       }
     }
 
-    if (accepted_fds.empty()) {
+    if (accepted.empty()) {
       if (stopping_) break;
       continue;
     }
@@ -912,17 +1295,20 @@ void RawBufferTransport::ListenerLoop() {
     {
       absl::MutexLock lock(mu_);
       if (stopping_) {
-        for (int fd : accepted_fds) {
-          close(fd);
+        for (const AcceptedConnection& connection : accepted) {
+          close(connection.fd);
         }
-        accepted_fds.clear();
+        accepted.clear();
       } else {
-        active_client_fds_.insert(accepted_fds.begin(), accepted_fds.end());
+        for (const AcceptedConnection& connection : accepted) {
+          active_client_fds_.insert(connection.fd);
+        }
       }
     }
-    for (int client_fd : accepted_fds) {
-      connection_threads_.Spawn(
-          [this, client_fd] { ConnectionWorker(client_fd); });
+    for (const AcceptedConnection& connection : accepted) {
+      connection_threads_.Spawn([this, connection] {
+        ConnectionWorker(connection.fd, connection.read_stall_timeout);
+      });
     }
   }
 }
@@ -1286,7 +1672,8 @@ absl::StatusOr<std::vector<BufferRequest>> BuildBufferRequests(
 }
 
 absl::Status RawBufferTransport::PushBuffers(
-    const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid) {
+    const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid,
+    const TransferSession* absl_nullable send_session) {
   std::vector<BufferPushTask> grouped_tasks = tasks;
   absl::flat_hash_map<std::string, size_t> peer_first_seen;
   for (const auto& task : tasks) {
@@ -1385,7 +1772,8 @@ absl::Status RawBufferTransport::PushBuffers(
         BuildBufferRequests(absl::MakeConstSpan(grouped_tasks)
                                 .subspan(batch.start_idx, batch.count),
                             uuid, kOpBufferPushBatched));
-    absl::Status s = ProcessSocketBufferBatchPush(batch.peer, requests);
+    absl::Status s =
+        ProcessSocketBufferBatchPush(batch.peer, requests, send_session);
     if (ABSL_PREDICT_FALSE(diag_vlog)) {
       batch_timings[batch_idx].end_time = absl::Now();
     }
@@ -1480,7 +1868,8 @@ absl::Status RawBufferTransport::PushBuffers(
 }
 
 absl::Status RawBufferTransport::ProcessSocketBufferBatchPush(
-    absl::string_view peer, absl::Span<const BufferRequest> requests) {
+    absl::string_view peer, absl::Span<const BufferRequest> requests,
+    const TransferSession* absl_nullable send_session) {
   if (peer.empty()) {
     absl::Status status =
         absl::InvalidArgumentError("Destination peer address cannot be empty");
@@ -1491,12 +1880,35 @@ absl::Status RawBufferTransport::ProcessSocketBufferBatchPush(
     return absl::OkStatus();
   }
 
+  // Names the batch in the errors of its send session's bounds.
+  std::string push_name;
+  if (send_session != nullptr) {
+    push_name =
+        absl::StrCat("op-7 push of uuid=", requests.front().uuid, " to ", peer);
+    // Sends nothing, not even a connect, once the session is not live.
+    if (absl::Status status = SessionStopStatus(*send_session, push_name);
+        !status.ok()) {
+      RecordWeightSyncFailure(store_, status, metric_labels::kDirectionPush);
+      return status;
+    }
+  }
+
   const std::string source_ip = SourceIpForPeer(peer);
   auto conn_or = BorrowConnection(peer, source_ip);
   if (!conn_or.ok()) {
-    RecordWeightSyncFailure(store_, conn_or.status(),
-                            metric_labels::kDirectionPush);
-    return conn_or.status();
+    absl::Status status = conn_or.status();
+    // A session that stopped while the connect ran decides the error; the
+    // connect's own error stays in the message.
+    if (send_session != nullptr) {
+      if (const absl::Status stop = SessionStopStatus(*send_session, push_name);
+          !stop.ok()) {
+        status = absl::Status(
+            stop.code(), absl::StrCat(stop.message(), " (connecting failed: ",
+                                      status.ToString(), ")"));
+      }
+    }
+    RecordWeightSyncFailure(store_, status, metric_labels::kDirectionPush);
+    return status;
   }
   const int fd = *conn_or;
   bool ok_to_pool = false;
@@ -1561,8 +1973,16 @@ absl::Status RawBufferTransport::ProcessSocketBufferBatchPush(
       iovec(s_metadata_buf.data(), s_metadata_buf.size()),
   };
   const auto start_ts = std::chrono::steady_clock::now();
+  // Sends one part of the batch: without a send session, blocking for as long
+  // as it takes; with one, checking the session before the part and whenever
+  // it waits for room in the socket (SendVForSession()).
+  const auto send_part = [&](absl::Span<const struct iovec> part) {
+    return send_session == nullptr
+               ? WriteVExact(fd, part)
+               : SendVForSession(fd, part, *send_session, push_name);
+  };
   auto send_body = [&]() -> absl::Status {
-    ABSL_RETURN_IF_ERROR(WriteVExact(fd, iovs));
+    ABSL_RETURN_IF_ERROR(send_part(iovs));
 
     FaultInjectDelay(hooks::kRawBufferTransportSendJitter);
 
@@ -1593,7 +2013,7 @@ absl::Status RawBufferTransport::ProcessSocketBufferBatchPush(
           }
         }
       }
-      ABSL_RETURN_IF_ERROR(WriteExact(fd, pack_buf.data(), total_bytes));
+      ABSL_RETURN_IF_ERROR(send_part({{pack_buf.data(), total_bytes}}));
     } else {
       // Uncoalesced path: gather write (writev) directly from requests.
       std::vector<struct iovec> iovs;
@@ -1623,15 +2043,17 @@ absl::Status RawBufferTransport::ProcessSocketBufferBatchPush(
         while (!remaining_iovs.empty()) {
           size_t chunk =
               std::min(remaining_iovs.size(), static_cast<size_t>(IOV_MAX));
-          ABSL_RETURN_IF_ERROR(
-              WriteVExact(fd, remaining_iovs.subspan(0, chunk)));
+          ABSL_RETURN_IF_ERROR(send_part(remaining_iovs.subspan(0, chunk)));
           remaining_iovs = remaining_iovs.subspan(chunk);
         }
       }
     }
 
     uint8_t ack = 0;
-    ABSL_RETURN_IF_ERROR(ReadExact(fd, &ack, 1));
+    ABSL_RETURN_IF_ERROR(
+        send_session == nullptr
+            ? ReadExact(fd, &ack, 1)
+            : RecvVForSession(fd, {{&ack, 1}}, *send_session, push_name));
     if (ack != 1) {
       return absl::InternalError(
           "ProcessSocketBufferBatchPush verification failed");
@@ -1673,6 +2095,26 @@ void RawBufferTransport::SetTestOnlyRateLimiters(
                                            std::memory_order_relaxed);
   test_only_ingress_rate_limiter_raw_.store(
       test_only_ingress_rate_limiter_.get(), std::memory_order_relaxed);
+}
+
+absl::Status RawBufferTransport::SetAcceptedReadStallTimeout(
+    absl::Duration timeout) {
+  if (timeout < absl::ZeroDuration() || timeout == absl::InfiniteDuration()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "accepted-connection read-stall timeout must be finite and "
+        "non-negative (zero sets none); got ",
+        absl::FormatDuration(timeout)));
+  }
+  // A positive timeout below the SO_RCVTIMEO granularity would truncate to
+  // zero, which the kernel takes as no timeout at all.
+  const absl::Duration rounded_timeout =
+      absl::Ceil(timeout, absl::Microseconds(1));
+  accepted_read_stall_timeout_us_.store(
+      absl::ToInt64Microseconds(rounded_timeout));
+  LOG(INFO) << "Port " << local_port_
+            << ": connections accepted from now on get a read-stall timeout of "
+            << absl::FormatDuration(rounded_timeout);
+  return absl::OkStatus();
 }
 
 void RawBufferTransport::ForgetPushProgress(uint64_t uuid) {

@@ -21,8 +21,10 @@
 #include <memory>
 #include <optional>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -41,13 +43,18 @@ class WeightSynchronizerBase;
 // source workers to D destination workers with D + S control RPCs, all sent by
 // the coordinator to the workers' listeners:
 //   1. A PrepareWeightReceiveRequest to each destination (D RPCs, in
-//      parallel), carrying the chunk counts of every source, registers the
-//      chunks the destination expects and returns before any data moves.
+//      parallel), carrying the chunk counts of every source, prepares a
+//      versioned receive on the destination (`PrepareVersionedReceive()`) with
+//      its version, optional `receive_timeout_ms`, and tiling settings, and
+//      returns the worker's `incarnation_id` before any data moves.
+//      (`data_endpoints` and `shards` stay empty for now; `report_to`, partial
+//      `expected_senders`, and `HOST_TILING_MODE_ON_ARRIVAL` return
+//      UNIMPLEMENTED.)
 //   2. Once every destination has answered, a StartWeightPushRequest in mode
 //      `coordinated` to each source (S RPCs, in parallel) makes the source
 //      stream its scheduled slices straight to the destinations' data
 //      endpoints over TCP. The source answers once the destinations have
-//      acknowledged every slice.
+//      acknowledged every slice. (Mode `direct` returns UNIMPLEMENTED.)
 // A destination's transfer completes once all of its expected chunks have
 // arrived. Apart from the PSP-TCP key exchange, which a source runs with each
 // destination's listener when PSP-TCP is required, workers send each other no
@@ -57,9 +64,11 @@ class WeightSynchronizerBase;
 // each destination will report to it with a ReportWeightReceiveRequest (D more
 // RPCs); reporting is not implemented yet, so the listener refuses such
 // prepares with UNIMPLEMENTED. The listener also serves
-// AwaitWeightReceiveRequest, with which a direct-push source will learn that a
-// destination committed; awaiting is not implemented yet either, so the
-// listener answers every valid request with UNIMPLEMENTED.
+// AwaitWeightReceiveRequest, which long-polls
+// `WeightSynchronizerBase::AwaitVersionedReceive()` until the receive commits
+// (`STATE_COMMITTED`), fails, its `timeout_ms` elapses (`STATE_PENDING`), the
+// RPC deadline expires (`DEADLINE_EXCEEDED`), or the listener stops
+// (`UNAVAILABLE`).
 //
 // On the gRPC backend the listener also serves the engine's PeregrineService
 // (RaidenManagerBase::peregrine_control_service()) on the same port, so one
@@ -124,23 +133,30 @@ class WeightSynchronizerListener final {
       std::function<void()> shutdown_callback = nullptr);
 
  private:
+  friend class WeightSynchronizerListenerTestPeer;
+
   // Registers `handle` on the pipe server as the handler of `Request` messages
   // of up to `max_payload_bytes` bytes, logging the errors it returns.
   template <typename Request, typename Response>
   void RegisterHandler(absl::StatusOr<Response> (
                            WeightSynchronizerListener::*handle)(const Request&),
                        size_t max_payload_bytes);
+  template <typename Request, typename Response>
+  void RegisterHandler(
+      absl::StatusOr<Response> (WeightSynchronizerListener::*handle)(
+          const ControlContext&, const Request&),
+      size_t max_payload_bytes);
 
   // Rejects COMMAND_START_TRANSFER once the listener is stopping; otherwise
   // runs ExecuteControlRequest().
   absl::StatusOr<::tpu_sync::rpc::ControlResponse> HandleControlRequest(
       const ::tpu_sync::rpc::ControlRequest& req);
 
-  // Step 1 of a coordinated push on a destination worker: registers the
-  // incoming transfer with the summed per-layer chunk counts. `req.version`
-  // (empty = default version 0) is validated and not recorded yet, a set
-  // `req.report_to` is validated and then refused as not implemented yet, and
-  // the reply's fields stay empty.
+  // Step 1 of a push on a destination worker: validates the request, sums
+  // per-layer chunk counts, prepares the versioned receive on `engine_` with
+  // `req.version` and `req.receive_timeout_ms`, and returns `incarnation_id`.
+  // `report_to`, partial `expected_senders`, and `HOST_TILING_MODE_ON_ARRIVAL`
+  // return Unimplemented; `data_endpoints` and `shards` stay empty for now.
   absl::StatusOr<::tpu_sync::rpc::PrepareWeightReceiveResponse>
   HandlePrepareWeightReceive(
       const ::tpu_sync::rpc::PrepareWeightReceiveRequest& req);
@@ -151,15 +167,20 @@ class WeightSynchronizerListener final {
   absl::StatusOr<::tpu_sync::rpc::StartWeightPushResponse>
   HandleStartWeightPush(const ::tpu_sync::rpc::StartWeightPushRequest& req);
 
-  // Waits for receive `req.uuid` to commit on a destination worker (validates
-  // inputs and returns Unimplemented for now).
+  // Long-polls `engine_->AwaitVersionedReceive()` for receive `req.uuid` to
+  // commit `req.version`, bounded by `req.timeout_ms`, `ctx.deadline`, and
+  // listener shutdown.
   absl::StatusOr<::tpu_sync::rpc::AwaitWeightReceiveResponse>
   HandleAwaitWeightReceive(
+      const ControlContext& ctx,
       const ::tpu_sync::rpc::AwaitWeightReceiveRequest& req);
 
   WeightSynchronizerBase* engine_;
   int listener_port_ = 0;
   std::atomic<bool> stopping_{false};
+  mutable absl::Mutex await_mu_;
+  size_t await_loop_entries_ ABSL_GUARDED_BY(await_mu_) = 0;
+  size_t in_flight_awaits_ ABSL_GUARDED_BY(await_mu_) = 0;
 
   std::unique_ptr<ControlPipeServer> pipe_server_;
 };

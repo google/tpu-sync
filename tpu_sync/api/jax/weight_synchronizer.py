@@ -171,6 +171,37 @@ class WeightSynchronizer:
     """Triggers asynchronous Host-to-Device (H2D) copy of staged host buffer back to Device memory E2E."""
     self._impl.H2d()
 
+  def h2d_version(self, version: bytes) -> None:
+    """Copies the staged weight `version` from host staging to device.
+
+    Copies the version that a versioned receive (PrepareWeightReceive) has
+    committed and blocks until the copy finishes. The receive commits when an
+    AwaitWeightReceive RPC to this synchronizer's listener observes it
+    complete; `h2d_version()` neither commits it nor runs H2D hooks. Versioned
+    receives need `auto_h2d=False` (PrepareWeightReceive returns UNIMPLEMENTED
+    otherwise), and a newer PrepareWeightReceive replaces the staged version,
+    after which the old version raises with NOT_FOUND.
+
+    While copying, it holds a read pin on `version`, which keeps out newer
+    versioned receives only. Every other write to host staging still lands and
+    is copied: `d2h()`, pushes this synchronizer sends (their D2H unless
+    `skip_d2h`, and any re-staging), legacy (unversioned) pushes it receives,
+    and writes through `get_host_buffer()` views. Do not run them between the
+    receive's commit and `h2d_version()`. A CPU-only instance only checks that
+    `version` is staged.
+
+    Args:
+      version: Tag of the committed version, at most 256 bytes; `b""` is the
+        default version.
+
+    Raises:
+      RuntimeError: If `version` cannot be copied. The message names the
+        status code: NOT_FOUND if `version` is not staged (never committed, or
+        replaced by a newer receive), INVALID_ARGUMENT if it is longer than 256
+        bytes.
+    """
+    self._impl.H2dVersion(version)
+
   def wait_for_transfer_completion(self, uuid: Optional[int] = None) -> None:
     """Blocks until the transfer with the given UUID (or any transfer if None) has finished ingestion."""
     self._impl.wait_for_transfer_completion(uuid)

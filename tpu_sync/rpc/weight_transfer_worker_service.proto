@@ -141,8 +141,7 @@ message PrepareWeightReceiveRequest {
   repeated string expected_senders = 7;
   // Per-sender chunk counts; must cover `expected_senders`.
   repeated Chunks chunks = 8;
-  // Receive deadline in milliseconds; 0 means none (positive values are not
-  // implemented yet).
+  // Receive deadline in milliseconds; 0 means none.
   int64 receive_timeout_ms = 9;
   // Set by a coordinator to get the outcome reported back (not implemented
   // yet); direct-push senders leave it unset and await instead.
@@ -158,8 +157,8 @@ message ReportTo {
   string receiver = 2;
 }
 
-// Receiver physical metadata returned to planners/direct senders (currently
-// left empty).
+// Receiver incarnation and physical metadata returned to planners/direct
+// senders (`data_endpoints` and `shards` are currently left empty).
 message PrepareWeightReceiveResponse {
   // Incarnation that accepted the prepare; later requests can target it.
   int64 incarnation_id = 1;
@@ -170,7 +169,7 @@ message PrepareWeightReceiveResponse {
 }
 
 // Long-poll wait for receive `uuid` to commit on this receiver, used by
-// direct-push senders (not implemented yet).
+// direct-push senders.
 message AwaitWeightReceiveRequest {
   // Receive attempt to await.
   int64 uuid = 1;

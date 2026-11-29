@@ -24,10 +24,21 @@ import numpy as np
 from tpu_sync.api.jax import weight_synchronizer
 from tpu_sync.common.control_pipe import control_pipe_client
 from tpu_sync.rpc import raiden_service_pb2
+from tpu_sync.rpc import weight_transfer_worker_service_pb2 as worker_service_pb2
 
 os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
 
 WeightSynchronizer = weight_synchronizer.WeightSynchronizer
+
+# Longest weight version a synchronizer accepts (kMaxWeightVersionBytes).
+_MAX_WEIGHT_VERSION_BYTES = 256
+
+# Timeout of a control RPC to a synchronizer's listener.
+_LISTENER_RPC_TIMEOUT_SECS = 10.0
+
+# Longest wait of an AwaitWeightReceiveRequest for its receive to commit; below
+# _LISTENER_RPC_TIMEOUT_SECS so that the listener answers before the RPC fails.
+_AWAIT_TIMEOUT_MS = 5000
 
 
 def _send_control_request(
@@ -725,6 +736,141 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
     for shard_idx in range(4):
       dst_buf = ws_dest.get_host_buffer(layer_idx=0, shard_idx=shard_idx)
       np.testing.assert_array_equal(dst_buf[:64], 10 + shard_idx)
+
+  def test_h2d_version_copies_only_the_committed_version_to_device(self):
+    # Tile-aligned shards, so device and logical bytes also match on TPU.
+    shape = (64, 128)
+    src_arrs = [
+        jax.device_put(
+            jnp.arange(np.prod(shape), dtype=self.dtype).reshape(shape),
+            self.sharding,
+        )
+    ]
+    dst_arrs = [
+        jax.device_put(jnp.zeros(shape, dtype=self.dtype), self.sharding)
+    ]
+    for arr in src_arrs + dst_arrs:
+      arr.block_until_ready()
+    ws_source = WeightSynchronizer(
+        jax_arrays=src_arrs,
+        local_port=0,
+        unsafe_skip_buffer_lock=True,
+        listener_port=0,
+        bind_ip="127.0.0.1",
+    )
+    ws_dest = WeightSynchronizer(
+        jax_arrays=dst_arrs,
+        local_port=0,
+        unsafe_skip_buffer_lock=True,
+        listener_port=0,
+        bind_ip="127.0.0.1",
+    )
+    self.addCleanup(ws_source.shutdown)
+    self.addCleanup(ws_dest.shutdown)
+    pipe_client = control_pipe_client.ControlPipeClient(
+        backend=control_pipe_client.ControlPipeBackendType.GRPC
+    )
+    self.addCleanup(pipe_client.close)
+    # An embedded NUL and a non-UTF-8 byte, which the binding must keep.
+    version = b"v\x00\xff"
+    version_pattern = r'version\(len=3, "v\\x00\\xff"\)'
+    with self.assertRaisesRegex(
+        RuntimeError, "NOT_FOUND: .*" + version_pattern
+    ):
+      ws_dest.h2d_version(version)
+
+    # Commits `version` on ws_dest as a coordinator does: prepare, push, await.
+    uuid = 90001
+    newer_uuid = 90002
+    src_shards = src_arrs[0].addressable_shards
+    prepare = worker_service_pb2.PrepareWeightReceiveRequest(
+        uuid=uuid,
+        expected_senders=["trainer/0"],
+        chunks=[
+            worker_service_pb2.Chunks(
+                sender="trainer/0", layer_chunk_counts={0: len(src_shards)}
+            )
+        ],
+    )
+    prepare.version.tag = version
+    pipe_client.call_sync(
+        f"localhost:{ws_dest.listener_port}",
+        prepare,
+        worker_service_pb2.PrepareWeightReceiveResponse,
+        timeout=_LISTENER_RPC_TIMEOUT_SECS,
+    )
+    # Sends each source shard whole to the destination shard of its device.
+    push = worker_service_pb2.StartWeightPushRequest(uuid=uuid)
+    for shard_idx, shard in enumerate(src_shards):
+      entry = push.coordinated.shard_push_schedules[shard_idx].entries.add()
+      entry.dst_peers.append(f"127.0.0.1:{ws_dest.local_port}")
+      entry.dst_shard_idx = shard_idx
+      entry.size_bytes = shard.data.nbytes
+      entry.layer_idx = 0
+    pipe_client.call_sync(
+        f"localhost:{ws_source.listener_port}",
+        push,
+        worker_service_pb2.StartWeightPushResponse,
+        timeout=_LISTENER_RPC_TIMEOUT_SECS,
+    )
+    await_request = worker_service_pb2.AwaitWeightReceiveRequest(
+        uuid=uuid, timeout_ms=_AWAIT_TIMEOUT_MS
+    )
+    await_request.version.tag = version
+    awaited = pipe_client.call_sync(
+        f"localhost:{ws_dest.listener_port}",
+        await_request,
+        worker_service_pb2.AwaitWeightReceiveResponse,
+        timeout=_LISTENER_RPC_TIMEOUT_SECS,
+    )
+    self.assertEqual(
+        awaited.state,
+        worker_service_pb2.AwaitWeightReceiveResponse.STATE_COMMITTED,
+    )
+    # The commit only staged host memory. jnp.any() reads the device buffers
+    # without caching a host copy of the array, which np.asarray() would.
+    self.assertFalse(jnp.any(dst_arrs[0]))
+
+    ws_dest.h2d_version(version)
+
+    np.testing.assert_array_equal(
+        np.asarray(dst_arrs[0]), np.asarray(src_arrs[0])
+    )
+    with self.assertRaisesRegex(
+        RuntimeError, r'NOT_FOUND: .*version\(len=2, "v2"\)'
+    ):
+      ws_dest.h2d_version(b"v2")
+    # A newer receive unstages `version`.
+    prepare.uuid = newer_uuid
+    prepare.version.tag = b"v2"
+    pipe_client.call_sync(
+        f"localhost:{ws_dest.listener_port}",
+        prepare,
+        worker_service_pb2.PrepareWeightReceiveResponse,
+        timeout=_LISTENER_RPC_TIMEOUT_SECS,
+    )
+    with self.assertRaisesRegex(
+        RuntimeError, "NOT_FOUND: .*" + version_pattern
+    ):
+      ws_dest.h2d_version(version)
+
+  def test_h2d_version_rejects_versions_longer_than_256_bytes(self):
+    ws = WeightSynchronizer.test_only_create_cpu_instance(
+        num_layers=1, num_shards=1, slice_byte_size=1024
+    )
+    self.addCleanup(ws.shutdown)
+    # The longest valid version passes parsing and reaches the staging buffer.
+    with self.assertRaisesRegex(
+        RuntimeError, r"NOT_FOUND: .*version\(len=256, "
+    ):
+      ws.h2d_version(b"x" * _MAX_WEIGHT_VERSION_BYTES)
+    with self.assertRaisesRegex(
+        RuntimeError,
+        "INVALID_ARGUMENT: h2d_version version has"
+        f" {_MAX_WEIGHT_VERSION_BYTES + 1} bytes, more than"
+        f" kMaxWeightVersionBytes={_MAX_WEIGHT_VERSION_BYTES}",
+    ):
+      ws.h2d_version(b"x" * (_MAX_WEIGHT_VERSION_BYTES + 1))
 
 
 if __name__ == "__main__":

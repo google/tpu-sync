@@ -24,8 +24,10 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "xla/tsl/platform/statusor.h"
 #include "tpu_sync/frameworks/jax/weight_synchronizer.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 ABSL_DECLARE_FLAG(size_t, raiden_weight_sync_host_buffer_scratchpad_size);
 
@@ -35,6 +37,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 using ::testing::SizeIs;
 
 TEST(WeightSynchronizerTest,
@@ -66,6 +69,19 @@ TEST(WeightSynchronizerTest,
                                               /*local_shard_idx=*/1)
                   .Await(),
               StatusIs(absl::StatusCode::kOutOfRange));
+}
+
+TEST(WeightSynchronizerTest, H2dVersionReturnsNotFoundForUnstagedVersion) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizer> ws,
+                       WeightSynchronizer::test_only_create_cpu_instance(
+                           /*num_layers=*/1, /*num_shards=*/1,
+                           /*slice_byte_size=*/1024));
+  TF_ASSERT_OK_AND_ASSIGN(const weight_sync::WeightVersion v1,
+                       weight_sync::WeightVersion::FromBytes("v1", "version"));
+
+  // No versioned receive has committed `v1`, so the engine refuses it.
+  EXPECT_THAT(ws->H2dVersion(v1), StatusIs(absl::StatusCode::kNotFound,
+                                           HasSubstr(absl::StrCat(v1))));
 }
 
 }  // namespace

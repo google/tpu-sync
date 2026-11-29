@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <memory>
 #include <optional>
@@ -50,6 +51,9 @@
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/weight_sync/staging_buffer_guard.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 namespace tpu_sync {
 namespace rpc {
@@ -72,9 +76,9 @@ struct WeightSyncMetrics {
   // host detiling). Recorded by D2h() and by PushWeightsResharded() when it
   // performs the D2H.
   double last_d2h_time_ms = 0.0;
-  // Duration of the most recent completed H2D: from H2d() (or the auto-H2D of
-  // a received transfer) until every copied layer is on device (including host
-  // tiling).
+  // Duration of the most recent completed H2D: from H2d() or H2dVersion() (or
+  // the auto-H2D of a received transfer) until every copied layer is on device
+  // (including host tiling).
   double last_h2d_time_ms = 0.0;
   double last_h2h_time_ms = 0.0;
   double last_staging_time_ms = 0.0;
@@ -108,10 +112,36 @@ struct WeightSyncMetrics {
   uint64_t push_resharded_call_count = 0;
 };
 
+class WeightGrpcTransportDelegate;
 class WeightSynchronizerListener;
+
+// Settings for one versioned weight receive. Repeated prepares for the same
+// transfer ID must agree on these fields.
+struct VersionedReceiveSpec {
+  WeightVersion version;
+  tpu_sync::rpc::HostTilingMode host_tiling_mode =
+      tpu_sync::rpc::HOST_TILING_MODE_DEFERRED;
+  std::vector<bool> skip_tiling;
+  std::vector<size_t> expected_layer_chunks;
+
+  bool operator==(const VersionedReceiveSpec&) const = default;
+};
+
+struct VersionedReceiveOptions {
+  WeightVersion version;
+  // Max transfer duration (0 or infinite means no limit; negative fails).
+  absl::Duration receive_timeout = absl::ZeroDuration();
+  // Max wait for earlier writes, reads, and receive sessions to finish.
+  absl::Duration drain_timeout = absl::Seconds(30);
+};
 
 class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
  public:
+  // Default accepted-connection read-stall timeout enabled by the constructors;
+  // override with SetAcceptedReadStallTimeout().
+  // TODO(raiden-eng): Confirm default with production telemetry.
+  static constexpr absl::Duration kAcceptedReadStallTimeout = absl::Seconds(60);
+
   // Creates a synchronizer wrapping the raw PJRT buffers in `layer_buffers`
   // (outer index = layer, inner index = shard) and allocates (or, when
   // `external_host_ptrs` is set, adopts) one host staging buffer per shard.
@@ -425,6 +455,86 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
 
   void ForgetPushProgress(uint64_t uuid) override;
 
+  // Attaches (or clears with nullptr) the gRPC delegate for ready sessions.
+  // Attach before starting receives; stop its server or clear before teardown.
+  void SetGrpcTransportDelegate(
+      WeightGrpcTransportDelegate* absl_nullable delegate)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Sets up a receive for `request.uuid()`, or joins it if active with the same
+  // settings. Claims staging, waits for earlier work, and registers once. For a
+  // new transfer, if the ready receive's session is done with OK, it is
+  // committed first; otherwise the active receive is cancelled. A prepare (or a
+  // waiting joiner) for a receive that already committed gets
+  // FailedPrecondition. HOST_TILING_MODE_ON_ARRIVAL gets Unimplemented, and so
+  // does an engine with auto_h2d or H2D hooks: a versioned receive only stages
+  // host memory, and H2dVersion() copies it to the device.
+  absl::Status PrepareVersionedReceive(
+      const tpu_sync::rpc::StartTransferRequest& request,
+      const VersionedReceiveOptions& options)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Fails the active receive for `uuid` with non-OK `status` and cleans up
+  // unlocked. First settles the active receive if it is ready (commits it if
+  // its session is done with OK, fails it if its session failed or is past its
+  // deadline). Then fails `uuid` if it is still active; otherwise does nothing
+  // more.
+  void FailVersionedReceive(uint64_t uuid, absl::Status status)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Waits up to `timeout` for the receive of transfer `uuid` to commit
+  // `version`, which means all of it reached the host staging buffer (it is
+  // not copied to the device until H2dVersion(), and a newer receive may
+  // overwrite it later).
+  // Returns true once it committed, false if it was still running when the
+  // wait ended, or the error that ended it with its own code (for example
+  // Aborted if a newer receive replaced it, or DeadlineExceeded if it timed
+  // out). A zero `timeout` checks once. Returns NotFound for an unknown or
+  // forgotten transfer (at least the last kMaxFinishedReceives finished
+  // receives are kept) and InvalidArgument for another version or a negative
+  // `timeout`. Because a failed receive's error keeps its own code, NotFound or
+  // InvalidArgument can also come from the receive itself. The wait ending does
+  // not fail the receive. Each call also checks the ready receive (commits it,
+  // fails it, or times it out); nothing does this in the background.
+  absl::StatusOr<bool> AwaitVersionedReceive(uint64_t uuid,
+                                             const WeightVersion& version,
+                                             absl::Duration timeout)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Returns the receive session for `uuid` while it is ready. Returns NotFound
+  // only when `uuid` is unknown or forgotten (so RawBufferTransport takes the
+  // legacy path), and FailedPrecondition when `uuid` is a known receive that is
+  // pending, committed, or failed (so RawBufferTransport refuses the push
+  // before writing any payload byte).
+  absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
+      uint64_t uuid) const override ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Copies the staged `version` from the host staging buffer to the bound
+  // device buffers and waits for the copy. Layers of a receive prepared with
+  // HOST_TILING_MODE_DEFERRED are tiled into device layout unless skip_tiling
+  // is set; HOST_TILING_MODE_PRE_TILED layers are copied as is. Does not commit
+  // a finished receive (AwaitVersionedReceive() does) and does not run H2D
+  // hooks. Returns NotFound if `version` is not the staged version (never
+  // committed, or unstaged by a newer PrepareVersionedReceive(), even one that
+  // then failed), FailedPrecondition if the device weights are unbound, or the
+  // copy error. Without device buffers, only checks `version`. Must not be
+  // called from the receive path or a shard-pool task.
+  //
+  // Holds a read pin on `version` until every issued copy has finished, so a
+  // newer versioned receive waits (up to its drain_timeout) instead of
+  // overwriting host staging mid-copy. Other writers of host staging neither
+  // take the pin nor unstage `version`: device-to-host copies (D2h(),
+  // D2hLayer(), and the D2H or re-staging of PushWeightsResharded()), legacy
+  // pushes (untagged, or for a uuid GetSession() does not know), TileLayer(),
+  // and writes through host buffer spans. If one ran after `version` committed
+  // or runs during the copy, H2dVersion() copies its bytes (it even waits for
+  // an in-flight explicit D2h() to finish first).
+  // TODO(raiden-eng): Wire StagingBufferGuard::BeginLegacyWrite() and
+  // EndLegacyWrite() into these writers so that they unstage the staged
+  // version and wait for read pins.
+  absl::Status H2dVersion(const WeightVersion& version)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
  protected:
   // Two-phase construction for Create() and subclasses: the constructors only
   // initialize the base class, thread pools and layer names and never fail;
@@ -675,6 +785,12 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
                                                              bool tile);
   // Copies all shards of `layer_idx` to device via H2dShard().
   absl::StatusOr<raiden::PjRtCopyFuture> H2dLayer(size_t layer_idx, bool tile);
+  // Starts the host-to-device copy of every layer of every shard via
+  // H2dShard(), tiling layer `layer_idx` iff `tile_layer[layer_idx]`
+  // (num_layers_ entries). Shards are tiled and copied concurrently on
+  // `shard_pool_`. If a layer of a shard fails to start, the returned future
+  // fails only once the copies already started for that shard have finished.
+  raiden::PjRtCopyFuture ScheduleH2dCopies(std::vector<bool> tile_layer);
   // Starts the device-to-host copy of shard `shard_idx` of layer `layer_idx`
   // into its host staging buffer. If the shard has a tiled layout and
   // `skip_tiling` is false, copies into the shard's scratchpad and detiles into
@@ -831,6 +947,108 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   std::optional<size_t> pipeline_group_size_override_;
   void UpdateAllocatedOccupancyMetric(size_t delta = 0);
   std::atomic<size_t> allocated_host_dram_bytes_{0};
+
+  // TODO(raiden-eng): Confirm default with production telemetry.
+  static constexpr absl::Duration kReceiveDrainPollInterval =
+      absl::Milliseconds(5);
+  // TODO(raiden-eng): Confirm with production telemetry.
+  static constexpr size_t kMaxFinishedReceives = 1024;
+  enum class ReceivePhase { kPending, kReady, kCommitted, kFailed };
+  struct ReceiveEntry {
+    uint64_t uuid = 0;
+    VersionedReceiveSpec spec;
+    std::shared_ptr<TransferSession> session;
+    ReceivePhase phase = ReceivePhase::kPending;
+    bool registered_with_grpc_delegate = false;
+    absl::Time drain_deadline = absl::InfiniteFuture();
+    absl::Status outcome;
+    bool IsActive() const {
+      return phase == ReceivePhase::kPending || phase == ReceivePhase::kReady;
+    }
+  };
+  struct RetiredSession {
+    uint64_t uuid = 0;
+    std::shared_ptr<TransferSession> session;
+  };
+  // Tiling settings of a committed receive; see staged_layout_.
+  struct StagedLayout {
+    uint64_t uuid = 0;
+    WeightVersion version;
+    tpu_sync::rpc::HostTilingMode host_tiling_mode =
+        tpu_sync::rpc::HOST_TILING_MODE_DEFERRED;
+    std::vector<bool> skip_tiling;
+  };
+
+  void DetachIfDoneLocked(ReceiveEntry& e, std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  std::vector<uint64_t> CollectUndrainedSessionsLocked(
+      uint64_t self_uuid, std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  void RetireUnlocked(std::vector<RetiredSession>& retired)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+  absl::Status FailActiveLocked(
+      uint64_t uuid, const absl::Status& status,
+      std::vector<RetiredSession>* absl_nullable retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  void FailActiveAndLogLocked(
+      uint64_t uuid, const absl::Status& status,
+      std::vector<RetiredSession>* absl_nullable retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  // Checks the ready receive, like KVCacheManagerWithTransfer::
+  // CompleteReadWithDetails(): fails it if its session failed, commits it once
+  // its session is done (every push has returned) with OK, and times it out
+  // once it is past its deadline. Then detaches finished sessions and forgets
+  // the oldest finished receives past the limit.
+  void CompleteVersionedReceivesLocked(std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  // Commits `e`, the ready receive, whose session the caller checked is done
+  // with OK. On error `e` is still active, with its gRPC registration removed
+  // and a claim that was not ready dropped; the caller must fail it.
+  absl::Status CommitActiveLocked(ReceiveEntry& e,
+                                  std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  absl::Status UnregisterFromGrpcDelegateLocked(ReceiveEntry& e)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  void RecordFinishedLocked(ReceiveEntry& e)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  void TrimFinishedReceivesLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+  static absl::Status RefusalFor(const ReceiveEntry& e);
+  static absl::string_view ReceivePhaseName(ReceivePhase phase);
+  // Copies host staging to the bound device buffers, tiling the layers as
+  // `layout` says, waits for the copy, and records the H2D metrics. OK
+  // without device buffers. The caller holds a read pin on `layout.version`.
+  absl::Status CopyStagedToDevice(const StagedLayout& layout);
+
+  StagingBufferGuard staging_guard_;
+  // Only one receive uses the staging buffer at a time. Never hold this mutex
+  // while waiting, calling ForgetPushProgress(), or destroying a session.
+  mutable absl::Mutex receive_state_mu_;
+  WeightGrpcTransportDelegate* absl_nullable grpc_delegate_
+      ABSL_GUARDED_BY(receive_state_mu_) = nullptr;
+  // Committed and failed receives stay in `receives_` so a late prepare for the
+  // same transfer is refused and so AwaitVersionedReceive can report their
+  // result. `finished_receive_uuids_` lists them oldest first. Past
+  // `max_finished_receives_`, the oldest are dropped once their sessions are
+  // gone; an old receive whose session is still running stops the trim until
+  // it is gone (transfer IDs are never reused).
+  absl::flat_hash_map<uint64_t, ReceiveEntry> receives_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  std::deque<uint64_t> finished_receive_uuids_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  size_t max_finished_receives_ ABSL_GUARDED_BY(receive_state_mu_) =
+      kMaxFinishedReceives;
+  absl::flat_hash_set<uint64_t> live_receive_uuids_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  uint64_t active_receive_uuid_ ABSL_GUARDED_BY(receive_state_mu_) = 0;
+  // Tiling settings of the receive whose commit staging_guard_ holds. Set by
+  // CommitActiveLocked(); cleared when a new receive claims the buffer.
+  // Claim() and CommitAndPin() only run under receive_state_mu_, so while it is
+  // held, a successful TryAcquireReadPin(version) means staged_layout_
+  // describes the pinned commit.
+  std::optional<StagedLayout> staged_layout_ ABSL_GUARDED_BY(receive_state_mu_);
+  absl::Duration receive_drain_poll_interval_
+      ABSL_GUARDED_BY(receive_state_mu_) = kReceiveDrainPollInterval;
 };
 
 }  // namespace weight_sync

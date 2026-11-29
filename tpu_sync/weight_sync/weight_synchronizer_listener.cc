@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "absl/base/optimization.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -40,6 +41,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
@@ -58,6 +61,10 @@ constexpr char kStoppingMessage[] = "WeightSynchronizerListener is stopping";
 // The longest request timeout (for example `receive_timeout_ms`) of
 // weight_transfer_worker_service.proto.
 constexpr absl::Duration kMaxTransferTimeout = absl::Hours(1);
+
+// Poll slice inside HandleAwaitWeightReceive() so Shutdown() unblocks well
+// within the 2 s gRPC server shutdown grace period.
+constexpr absl::Duration kAwaitPollSlice = absl::Milliseconds(50);
 
 // Returns InvalidArgument unless `value_ms` milliseconds lie in [0, `max`].
 absl::Status CheckDurationMs(int64_t value_ms, absl::Duration max) {
@@ -373,6 +380,24 @@ void WeightSynchronizerListener::RegisterHandler(
       HandlerOptions<Request>().WithMaxPayloadBytes(max_payload_bytes));
 }
 
+template <typename Request, typename Response>
+void WeightSynchronizerListener::RegisterHandler(
+    absl::StatusOr<Response> (WeightSynchronizerListener::*handle)(
+        const ControlContext&, const Request&),
+    size_t max_payload_bytes) {
+  pipe_server_->dispatcher().RegisterHandler<Request, Response>(
+      [this, handle](const ControlContext& ctx,
+                     const Request& req) -> absl::StatusOr<Response> {
+        absl::StatusOr<Response> resp = (this->*handle)(ctx, req);
+        if (!resp.ok()) {
+          LOG(ERROR) << Request::descriptor()->name()
+                     << " failed: " << resp.status();
+        }
+        return resp;
+      },
+      HandlerOptions<Request>().WithMaxPayloadBytes(max_payload_bytes));
+}
+
 WeightSynchronizerListener::WeightSynchronizerListener(
     WeightSynchronizerBase* engine, int listener_port,
     std::optional<ControlPipeBackendType> backend_type)
@@ -594,13 +619,11 @@ WeightSynchronizerListener::HandlePrepareWeightReceive(
     return absl::InvalidArgumentError(absl::StrCat(
         "PrepareWeightReceive requires a positive uuid; got ", req.uuid()));
   }
-  // TODO(raiden-eng): Commit the version into the staging buffer once the
-  // buffer tracks versions; until then nothing on the worker reads it.
-  ABSL_RETURN_IF_ERROR(
+  ABSL_ASSIGN_OR_RETURN(
+      const WeightVersion version,
       WeightVersion::FromProto(
-          req.version(),
-          absl::StrCat("PrepareWeightReceive (uuid=", req.uuid(), ") version"))
-          .status());
+          req.version(), absl::StrCat("PrepareWeightReceive (uuid=", req.uuid(),
+                                      ") version")));
   ABSL_RETURN_IF_ERROR(CheckTargetIncarnation(*engine_, "PrepareWeightReceive",
                                               req.uuid(),
                                               req.target_incarnation_id()));
@@ -619,12 +642,6 @@ WeightSynchronizerListener::HandlePrepareWeightReceive(
   recv.set_is_sender(false);
   recv.set_uuid(req.uuid());
   ABSL_RETURN_IF_ERROR(SumChunkCounts(*engine_, req, recv));
-  if (req.receive_timeout_ms() != 0) {
-    return absl::UnimplementedError(
-        absl::StrCat("PrepareWeightReceive (uuid=", req.uuid(),
-                     ") sets receive_timeout_ms=", req.receive_timeout_ms(),
-                     "; receive deadlines are not implemented yet"));
-  }
   if (req.has_report_to()) {
     return absl::UnimplementedError(absl::StrCat(
         "PrepareWeightReceive (uuid=", req.uuid(),
@@ -634,8 +651,14 @@ WeightSynchronizerListener::HandlePrepareWeightReceive(
   recv.set_host_tiling_mode(req.host_tiling_mode());
   *recv.mutable_skip_tiling() = req.skip_tiling();
   recv.set_req_id(req.req_id());
-  ABSL_RETURN_IF_ERROR(RegisterIncomingTransfer(*engine_, recv));
-  return ::tpu_sync::rpc::PrepareWeightReceiveResponse();
+  ABSL_RETURN_IF_ERROR(engine_->PrepareVersionedReceive(
+      recv, VersionedReceiveOptions{
+                .version = version,
+                .receive_timeout = absl::Milliseconds(req.receive_timeout_ms()),
+            }));
+  ::tpu_sync::rpc::PrepareWeightReceiveResponse resp;
+  resp.set_incarnation_id(engine_->incarnation_id());
+  return resp;
 }
 
 absl::StatusOr<::tpu_sync::rpc::StartWeightPushResponse>
@@ -707,6 +730,7 @@ WeightSynchronizerListener::HandleStartWeightPush(
 
 absl::StatusOr<::tpu_sync::rpc::AwaitWeightReceiveResponse>
 WeightSynchronizerListener::HandleAwaitWeightReceive(
+    const ControlContext& ctx,
     const ::tpu_sync::rpc::AwaitWeightReceiveRequest& req) {
   if (stopping_.load()) {
     return absl::UnavailableError(kStoppingMessage);
@@ -730,9 +754,53 @@ WeightSynchronizerListener::HandleAwaitWeightReceive(
                      absl::FormatDuration(kMaxTransferTimeout), "]; got ",
                      req.timeout_ms()));
   }
-  return absl::UnimplementedError(
-      absl::StrCat(await_name, " for ", version,
-                   ": awaiting a receive's commit is not implemented yet"));
+
+  {
+    absl::MutexLock lock(await_mu_);
+    ++await_loop_entries_;
+    ++in_flight_awaits_;
+  }
+  absl::Cleanup finish_await = [this] {
+    absl::MutexLock lock(await_mu_);
+    --in_flight_awaits_;
+  };
+
+  const absl::Time req_deadline =
+      absl::Now() + absl::Milliseconds(req.timeout_ms());
+  const absl::Time effective_deadline = std::min(req_deadline, ctx.deadline);
+  const uint64_t uuid = static_cast<uint64_t>(req.uuid());
+  while (true) {
+    if (stopping_.load()) {
+      return absl::UnavailableError(kStoppingMessage);
+    }
+    const absl::Duration remaining = effective_deadline - absl::Now();
+    const absl::Duration slice = remaining <= absl::ZeroDuration()
+                                     ? absl::ZeroDuration()
+                                     : std::min(remaining, kAwaitPollSlice);
+    ABSL_ASSIGN_OR_RETURN(const bool committed,
+                          engine_->AwaitVersionedReceive(uuid, version, slice));
+    if (committed) {
+      ::tpu_sync::rpc::AwaitWeightReceiveResponse resp;
+      resp.set_state(
+          ::tpu_sync::rpc::AwaitWeightReceiveResponse::STATE_COMMITTED);
+      *resp.mutable_committed_version() = version.ToProto();
+      return resp;
+    }
+    if (stopping_.load()) {
+      return absl::UnavailableError(kStoppingMessage);
+    }
+    const absl::Time after = absl::Now();
+    if (after >= req_deadline) {
+      ::tpu_sync::rpc::AwaitWeightReceiveResponse resp;
+      resp.set_state(
+          ::tpu_sync::rpc::AwaitWeightReceiveResponse::STATE_PENDING);
+      return resp;
+    }
+    if (after >= ctx.deadline) {
+      return absl::DeadlineExceededError(absl::StrCat(
+          await_name, ": RPC deadline exceeded while waiting for commit"));
+    }
+  }
 }
 
 }  // namespace weight_sync

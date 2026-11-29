@@ -34,6 +34,7 @@
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 #ifndef WITHOUT_PYTHON
 #include "absl/strings/str_cat.h"
@@ -121,6 +122,11 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizer::D2h(uint64_t uuid) {
 
 absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizer::H2d(uint64_t uuid) {
   return base_->H2d(uuid);
+}
+
+absl::Status WeightSynchronizer::H2dVersion(
+    const weight_sync::WeightVersion& version) {
+  return base_->H2dVersion(version);
 }
 
 absl::Status WeightSynchronizer::WaitForTransferCompletion(uint64_t uuid) {

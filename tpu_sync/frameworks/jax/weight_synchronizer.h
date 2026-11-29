@@ -32,6 +32,7 @@
 #include <nanobind/nanobind.h>
 #endif
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 namespace tpu_raiden {
 namespace jax {
@@ -65,6 +66,9 @@ class WeightSynchronizer {
 
   absl::StatusOr<raiden::PjRtCopyFuture> D2h(uint64_t uuid = 0);
   absl::StatusOr<raiden::PjRtCopyFuture> H2d(uint64_t uuid = 0);
+  // Copies the staged weight `version` to device and waits; see
+  // weight_sync::WeightSynchronizerBase::H2dVersion() for the contract.
+  absl::Status H2dVersion(const weight_sync::WeightVersion& version);
   absl::Status WaitForTransferCompletion(uint64_t uuid = 0);
   void SetSkipTiling(const std::vector<bool>& skip_tiling);
   void SetSkipTiling(bool skip_all);

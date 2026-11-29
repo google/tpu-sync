@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <future>  // NOLINT(build/c++11)
 #include <limits>
 #include <memory>
 #include <optional>
@@ -34,6 +35,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/flags/flag.h"
 #include "absl/flags/reflection.h"
 #include "absl/status/status.h"
@@ -42,6 +44,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "grpcpp/channel.h"
@@ -72,6 +75,47 @@ class WeightSynchronizerBaseTestPeer {
     return engine.RecordPeerControlEndpoints(peers, request);
   }
 };
+
+// Gives tests deterministic visibility into HandleAwaitWeightReceive().
+class WeightSynchronizerListenerTestPeer {
+ public:
+  static size_t AwaitLoopEntries(const WeightSynchronizerListener& listener) {
+    absl::MutexLock lock(listener.await_mu_);
+    return listener.await_loop_entries_;
+  }
+  static bool WaitForAwaitEntries(const WeightSynchronizerListener& listener,
+                                  size_t min_entries, absl::Duration timeout) {
+    absl::MutexLock lock(listener.await_mu_);
+    auto reached = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(listener.await_mu_) {
+      return listener.await_loop_entries_ >= min_entries;
+    };
+    return listener.await_mu_.AwaitWithTimeout(absl::Condition(&reached),
+                                               timeout);
+  }
+  static bool WaitForInFlightAwait(const WeightSynchronizerListener& listener,
+                                   absl::Duration timeout) {
+    absl::MutexLock lock(listener.await_mu_);
+    auto active = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(listener.await_mu_) {
+      return listener.in_flight_awaits_ > 0;
+    };
+    return listener.await_mu_.AwaitWithTimeout(absl::Condition(&active),
+                                               timeout);
+  }
+  static bool WaitForNoInFlightAwaits(
+      const WeightSynchronizerListener& listener, absl::Duration timeout) {
+    absl::MutexLock lock(listener.await_mu_);
+    auto idle = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(listener.await_mu_) {
+      return listener.in_flight_awaits_ == 0;
+    };
+    return listener.await_mu_.AwaitWithTimeout(absl::Condition(&idle), timeout);
+  }
+  static absl::StatusOr<::tpu_sync::rpc::AwaitWeightReceiveResponse>
+  HandleAwait(WeightSynchronizerListener& listener, const ControlContext& ctx,
+              const ::tpu_sync::rpc::AwaitWeightReceiveRequest& req) {
+    return listener.HandleAwaitWeightReceive(ctx, req);
+  }
+};
+using ListenerPeer = WeightSynchronizerListenerTestPeer;
 
 using ::peregrine::internal::control::PeregrineService;
 using ::peregrine::internal::proto::PspToken;
@@ -796,20 +840,30 @@ StartWeightPushRequest MakeDirectPushRequest(int64_t uuid) {
 
 // Sends `req` to `listener` over a control pipe of the listener's backend.
 template <typename Response, typename Request>
-absl::Status CallListener(const WeightSynchronizerListener& listener,
-                          const Request& req) {
+absl::StatusOr<Response> CallListenerResponse(
+    const WeightSynchronizerListener& listener, const Request& req) {
   ControlPipeConfig cfg;
   cfg.backend_type = listener.backend_type();
-  return CreateControlPipeClient(cfg)
-      ->Call<Request, Response>(
-          absl::StrCat("127.0.0.1:", listener.listener_port()), req,
-          absl::Seconds(10))
-      .status();
+  return CreateControlPipeClient(cfg)->Call<Request, Response>(
+      absl::StrCat("127.0.0.1:", listener.listener_port()), req,
+      absl::Seconds(10));
+}
+
+template <typename Response, typename Request>
+absl::Status CallListener(const WeightSynchronizerListener& listener,
+                          const Request& req) {
+  return CallListenerResponse<Response>(listener, req).status();
+}
+
+absl::StatusOr<PrepareWeightReceiveResponse> SendPrepareResponse(
+    const WeightSynchronizerListener& listener,
+    const PrepareWeightReceiveRequest& req) {
+  return CallListenerResponse<PrepareWeightReceiveResponse>(listener, req);
 }
 
 absl::Status SendPrepare(const WeightSynchronizerListener& listener,
                          const PrepareWeightReceiveRequest& req) {
-  return CallListener<PrepareWeightReceiveResponse>(listener, req);
+  return SendPrepareResponse(listener, req).status();
 }
 
 absl::Status SendStartPush(const WeightSynchronizerListener& listener,
@@ -826,9 +880,15 @@ AwaitWeightReceiveRequest MakeAwaitRequest(int64_t uuid) {
   return req;
 }
 
+absl::StatusOr<AwaitWeightReceiveResponse> SendAwaitResponse(
+    const WeightSynchronizerListener& listener,
+    const AwaitWeightReceiveRequest& req) {
+  return CallListenerResponse<AwaitWeightReceiveResponse>(listener, req);
+}
+
 absl::Status SendAwait(const WeightSynchronizerListener& listener,
                        const AwaitWeightReceiveRequest& req) {
-  return CallListener<AwaitWeightReceiveResponse>(listener, req);
+  return SendAwaitResponse(listener, req).status();
 }
 
 // Sets byte `i` of source shard `s` to `s * kSrcShardBytes + i`.
@@ -870,14 +930,20 @@ TEST(WeightSynchronizerListenerTest, RendezvousPushDeliversReshardedSlices) {
     PrepareWeightReceiveRequest prepare =
         MakePrepareRequest(kPushUuid, /*num_chunks=*/2);
     prepare.set_target_incarnation_id(dst->incarnation_id());
-    ABSL_ASSERT_OK(SendPrepare(dst_listener, prepare));
+    TF_ASSERT_OK_AND_ASSIGN(PrepareWeightReceiveResponse prep_resp,
+                         SendPrepareResponse(dst_listener, prepare));
+    EXPECT_EQ(prep_resp.incarnation_id(), dst->incarnation_id());
     StartWeightPushRequest push = MakeSwapPushRequest(
         kPushUuid, absl::StrCat("127.0.0.1:", *dst->local_port()));
     push.set_target_incarnation_id(src->incarnation_id());
     ABSL_ASSERT_OK(SendStartPush(src_listener, push));
 
-    // Returns once both chunks registered in phase 1 have arrived.
-    ABSL_ASSERT_OK(dst->WaitForTransferCompletion(kPushUuid));
+    // Commits once both chunks registered in phase 1 have arrived.
+    TF_ASSERT_OK_AND_ASSIGN(
+        AwaitWeightReceiveResponse await_resp,
+        SendAwaitResponse(dst_listener, MakeAwaitRequest(kPushUuid)));
+    EXPECT_EQ(await_resp.state(), AwaitWeightReceiveResponse::STATE_COMMITTED);
+    EXPECT_EQ(await_resp.committed_version().tag(), "v7");
     EXPECT_THAT(DestinationBytes(*dst),
                 IsOkAndHolds(std::vector<uint8_t>(
                     {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7})));
@@ -937,7 +1003,10 @@ TEST(WeightSynchronizerListenerTest,
   // 0 skips the check.
   push.set_target_incarnation_id(0);
   ABSL_ASSERT_OK(SendStartPush(src_listener, push));
-  ABSL_ASSERT_OK(dst->WaitForTransferCompletion(kPushUuid));
+  TF_ASSERT_OK_AND_ASSIGN(
+      AwaitWeightReceiveResponse await_resp,
+      SendAwaitResponse(dst_listener, MakeAwaitRequest(kPushUuid)));
+  EXPECT_EQ(await_resp.state(), AwaitWeightReceiveResponse::STATE_COMMITTED);
   EXPECT_THAT(DestinationBytes(*dst),
               IsOkAndHolds(std::vector<uint8_t>(
                   {8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7})));
@@ -1093,13 +1162,11 @@ TEST(WeightSynchronizerListenerTest,
       CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
   WeightSynchronizerListener listener(engine.get(), /*listener_port=*/0);
 
-  PrepareWeightReceiveRequest deadline = MakePrepareRequest(kPushUuid, 2);
-  deadline.set_receive_timeout_ms(1000);
+  PrepareWeightReceiveRequest on_arrival = MakePrepareRequest(kPushUuid, 2);
+  on_arrival.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL);
   EXPECT_THAT(
-      SendPrepare(listener, deadline),
-      StatusIs(absl::StatusCode::kUnimplemented,
-               AllOf(HasSubstr("receive_timeout_ms"),
-                     HasSubstr("receive deadlines are not implemented yet"))));
+      SendPrepare(listener, on_arrival),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("ON_ARRIVAL")));
   PrepareWeightReceiveRequest reported = MakePrepareRequest(kPushUuid, 2);
   reported.mutable_report_to()->set_endpoint("coordinator:1234");
   reported.mutable_report_to()->set_receiver("receiver/0");
@@ -1155,11 +1222,6 @@ TEST(WeightSynchronizerListenerTest,
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("(uuid=4242) receive_timeout_ms must be in "
                                  "[0, 1h]; got 3600001")));
-  deadline.set_receive_timeout_ms(kHourMs);
-  EXPECT_THAT(SendPrepare(listener, deadline),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("receive_timeout_ms=3600000; receive "
-                                 "deadlines are not implemented yet")));
   // An incomplete report_to is invalid, not merely unimplemented.
   PrepareWeightReceiveRequest no_endpoint = MakePrepareRequest(kPushUuid, 2);
   no_endpoint.set_receive_timeout_ms(1000);
@@ -1175,55 +1237,109 @@ TEST(WeightSynchronizerListenerTest,
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("sets report_to with an empty endpoint or "
                                  "receiver")));
+  // At the upper bound (1h), receive_timeout_ms is accepted.
+  deadline.set_receive_timeout_ms(kHourMs);
+  ABSL_EXPECT_OK(SendPrepare(listener, deadline));
 }
-
-// Captures the transfer that PrepareWeightReceive registers, which it hands to
-// StoreSkipTiling(), on a 2-layer engine.
-class ReceiveCapturingEngine : public WeightSynchronizerBase {
- public:
-  ReceiveCapturingEngine()
-      : WeightSynchronizerBase(
-            /*num_layers=*/2, /*num_shards=*/1,
-            /*slice_byte_sizes=*/{kSrcShardBytes, kSrcShardBytes},
-            /*local_port=*/0, /*parallelism=*/1, /*bind_ip=*/std::nullopt,
-            /*layer_names=*/{}, /*auto_h2d=*/false) {}
-
-  absl::Status Init() {
-    return InitHostBuffers({kSrcShardBytes, kSrcShardBytes},
-                           /*listener_port=*/std::nullopt);
-  }
-
-  void StoreSkipTiling(uint64_t /*uuid*/,
-                       const StartTransferRequest& request) override {
-    absl::MutexLock lock(mu_);
-    registered_ = request;
-  }
-
-  StartTransferRequest registered() const {
-    absl::MutexLock lock(mu_);
-    return registered_;
-  }
-
- private:
-  mutable absl::Mutex mu_;
-  StartTransferRequest registered_ ABSL_GUARDED_BY(mu_);
-};
 
 TEST(WeightSynchronizerListenerTest,
      PrepareWeightReceiveExpectsEverySendersChunksSummedPerLayer) {
-  ReceiveCapturingEngine engine;
-  ABSL_ASSERT_OK(engine.Init());
-  WeightSynchronizerListener listener(&engine, /*listener_port=*/0);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizerBase> src,
+      WeightSynchronizerBase::Create(
+          /*num_layers=*/2, /*num_shards=*/1, kSrcShardBytes,
+          /*local_port=*/0, /*host_blocks_to_allocate=*/std::nullopt,
+          /*parallelism=*/1, /*listener_port=*/std::nullopt));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizerBase> dst,
+      WeightSynchronizerBase::Create(
+          /*num_layers=*/2, /*num_shards=*/1, kSrcShardBytes,
+          /*local_port=*/0, /*host_blocks_to_allocate=*/std::nullopt,
+          /*parallelism=*/1, /*listener_port=*/std::nullopt));
+  ASSERT_TRUE(dst->local_port().has_value());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_l0, src->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_l1, src->GetHostBuffer(1, 0));
+  std::fill(src_l0.begin(), src_l0.end(), 0xA1);
+  std::fill(src_l1.begin(), src_l1.end(), 0xB2);
+  WeightSynchronizerListener src_listener(src.get(), /*listener_port=*/0);
+  WeightSynchronizerListener dst_listener(dst.get(), /*listener_port=*/0);
+
+  // Two senders: trainer/0 sends (layer 0: 1, layer 1: 2), trainer/1 sends
+  // (layer 0: 3) => 4 layer-0 chunks + 2 layer-1 chunks = 6 chunks total.
   PrepareWeightReceiveRequest req = MakePrepareRequest(kPushUuid, 1);
   (*req.mutable_chunks(0)->mutable_layer_chunk_counts())[1] = 2;
   AddSender(req, "trainer/1", 3);
+  req.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+  (*req.mutable_skip_tiling())[0] = true;
 
-  ABSL_ASSERT_OK(SendPrepare(listener, req));
-  const StartTransferRequest registered = engine.registered();
-  EXPECT_EQ(registered.uuid(), kPushUuid);
-  EXPECT_THAT(registered.expected_layer_chunk_counts(),
-              UnorderedElementsAre(Pair(0, 4), Pair(1, 2)));
-  EXPECT_EQ(registered.expected_block_count(), 6);
+  ABSL_ASSERT_OK(SendPrepare(dst_listener, req));
+  // Duplicate prepare with matching settings is idempotent.
+  ABSL_EXPECT_OK(SendPrepare(dst_listener, req));
+  // Conflicting tiling settings for the same active uuid are rejected.
+  PrepareWeightReceiveRequest bad_skip = req;
+  (*bad_skip.mutable_skip_tiling())[0] = false;
+  EXPECT_THAT(
+      SendPrepare(dst_listener, bad_skip),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("skip_tiling")));
+  PrepareWeightReceiveRequest bad_mode = req;
+  bad_mode.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_DEFERRED);
+  EXPECT_THAT(SendPrepare(dst_listener, bad_mode),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("host_tiling_mode")));
+
+  const std::string dst_peer = absl::StrCat("127.0.0.1:", *dst->local_port());
+  auto add_chunk = [&](StartWeightPushRequest& push, int layer_idx,
+                       size_t offset, size_t size) {
+    ShardPushEntryProto* e =
+        (*push.mutable_coordinated()->mutable_shard_push_schedules())[0]
+            .add_entries();
+    e->add_dst_peers(dst_peer);
+    e->set_dst_shard_idx(0);
+    e->set_src_offset_bytes(offset);
+    e->set_dst_offset_bytes(offset);
+    e->set_size_bytes(size);
+    e->set_layer_idx(layer_idx);
+  };
+
+  // Deliver 5 of 6 chunks (all 4 of layer 0, 1 of 2 for layer 1): stays
+  // pending.
+  StartWeightPushRequest push1;
+  push1.set_uuid(kPushUuid);
+  push1.set_skip_d2h(true);
+  for (size_t i = 0; i < 4; ++i) add_chunk(push1, /*layer_idx=*/0, i * 2, 2);
+  add_chunk(push1, /*layer_idx=*/1, /*offset=*/0, /*size=*/4);
+  ABSL_ASSERT_OK(SendStartPush(src_listener, push1));
+
+  AwaitWeightReceiveRequest short_await = MakeAwaitRequest(kPushUuid);
+  short_await.set_timeout_ms(50);
+  TF_ASSERT_OK_AND_ASSIGN(AwaitWeightReceiveResponse pending_resp,
+                       SendAwaitResponse(dst_listener, short_await));
+  EXPECT_EQ(pending_resp.state(), AwaitWeightReceiveResponse::STATE_PENDING);
+  EXPECT_FALSE(pending_resp.has_committed_version());
+
+  // Deliver the 6th chunk (second half of layer 1): receive commits.
+  StartWeightPushRequest push2;
+  push2.set_uuid(kPushUuid);
+  push2.set_skip_d2h(true);
+  add_chunk(push2, /*layer_idx=*/1, /*offset=*/4, /*size=*/4);
+  ABSL_ASSERT_OK(SendStartPush(src_listener, push2));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      AwaitWeightReceiveResponse committed_resp,
+      SendAwaitResponse(dst_listener, MakeAwaitRequest(kPushUuid)));
+  EXPECT_EQ(committed_resp.state(),
+            AwaitWeightReceiveResponse::STATE_COMMITTED);
+  EXPECT_EQ(committed_resp.committed_version().tag(), "v7");
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst_l0,
+                       dst->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> dst_l1,
+                       dst->GetHostBuffer(1, 0));
+  EXPECT_EQ(
+      std::vector<uint8_t>(dst_l0.begin(), dst_l0.begin() + kSrcShardBytes),
+      std::vector<uint8_t>(kSrcShardBytes, 0xA1));
+  EXPECT_EQ(
+      std::vector<uint8_t>(dst_l1.begin(), dst_l1.begin() + kSrcShardBytes),
+      std::vector<uint8_t>(kSrcShardBytes, 0xB2));
 }
 
 TEST(WeightSynchronizerListenerTest, RendezvousRequestsRejectedAfterShutdown) {
@@ -1527,27 +1643,24 @@ TEST(WeightSynchronizerListenerTest,
                              HasSubstr(kPeerB), Not(HasSubstr(kPeerA)))));
 }
 
-TEST(WeightSynchronizerListenerTest, PrepareWeightReceiveReturnsEmptyReply) {
+TEST(WeightSynchronizerListenerTest, PrepareWeightReceiveReturnsIncarnationId) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightSynchronizerBase> engine,
       CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
   WeightSynchronizerListener listener(engine.get(), /*listener_port=*/0);
 
-  ControlPipeConfig cfg;
-  cfg.backend_type = listener.backend_type();
   TF_ASSERT_OK_AND_ASSIGN(
       PrepareWeightReceiveResponse resp,
-      (CreateControlPipeClient(cfg)
-           ->Call<PrepareWeightReceiveRequest, PrepareWeightReceiveResponse>(
-               absl::StrCat("127.0.0.1:", listener.listener_port()),
-               MakePrepareRequest(kPushUuid, /*num_chunks=*/2),
-               absl::Seconds(10))));
-  EXPECT_EQ(resp.incarnation_id(), 0);
+      SendPrepareResponse(listener,
+                          MakePrepareRequest(kPushUuid, /*num_chunks=*/2)));
+  EXPECT_GT(resp.incarnation_id(), 0);
+  EXPECT_EQ(resp.incarnation_id(), engine->incarnation_id());
   EXPECT_TRUE(resp.data_endpoints().empty());
   EXPECT_TRUE(resp.shards().empty());
 }
 
-TEST(WeightSynchronizerListenerTest, AwaitWeightReceiveIsNotImplementedYet) {
+TEST(WeightSynchronizerListenerTest,
+     AwaitWeightReceiveChecksIncarnationAndUnknownUuid) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightSynchronizerBase> engine,
       CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
@@ -1555,10 +1668,7 @@ TEST(WeightSynchronizerListenerTest, AwaitWeightReceiveIsNotImplementedYet) {
 
   AwaitWeightReceiveRequest req = MakeAwaitRequest(kPushUuid);
   EXPECT_THAT(SendAwait(listener, req),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("AwaitWeightReceive (uuid=4242) for "
-                                 "version(len=2, \"v7\"): awaiting a "
-                                 "receive's commit is not implemented yet")));
+              StatusIs(absl::StatusCode::kNotFound, HasSubstr("uuid=4242")));
   req.set_target_incarnation_id(engine->incarnation_id() + 1);
   EXPECT_THAT(SendAwait(listener, req),
               StatusIs(absl::StatusCode::kFailedPrecondition,
@@ -1566,31 +1676,25 @@ TEST(WeightSynchronizerListenerTest, AwaitWeightReceiveIsNotImplementedYet) {
                                  "incarnation_id=")));
   req.set_target_incarnation_id(engine->incarnation_id());
   EXPECT_THAT(SendAwait(listener, req),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("not implemented yet")));
+              StatusIs(absl::StatusCode::kNotFound, HasSubstr("uuid=4242")));
 }
 
-TEST(WeightSynchronizerListenerTest, AwaitWeightReceiveValidatesBeforeItsStub) {
+TEST(WeightSynchronizerListenerTest, AwaitWeightReceiveValidatesInputs) {
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightSynchronizerBase> engine,
       CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
   WeightSynchronizerListener listener(engine.get(), /*listener_port=*/0);
   constexpr int64_t kHourMs = 60 * 60 * 1000;
 
-  // Each request is a valid await, which reaches the stub, with one invalid
-  // field.
   EXPECT_THAT(SendAwait(listener, MakeAwaitRequest(/*uuid=*/0)),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("AwaitWeightReceive requires a positive "
                                  "uuid; got 0")));
   AwaitWeightReceiveRequest req = MakeAwaitRequest(kPushUuid);
-  // Unset version maps to default version 0 and reaches the stub.
+  // Unset version maps to default version 0 and reaches AwaitVersionedReceive.
   req.clear_version();
   EXPECT_THAT(SendAwait(listener, req),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("AwaitWeightReceive (uuid=4242) for "
-                                 "version(default): awaiting a receive's "
-                                 "commit is not implemented yet")));
+              StatusIs(absl::StatusCode::kNotFound, HasSubstr("uuid=4242")));
   req.mutable_version()->set_tag(std::string(kMaxWeightVersionBytes + 1, 'x'));
   EXPECT_THAT(SendAwait(listener, req),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -1612,17 +1716,240 @@ TEST(WeightSynchronizerListenerTest, AwaitWeightReceiveValidatesBeforeItsStub) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("(uuid=4242) timeout_ms must be in (0, 1h]; "
                                  "got 3600001")));
-  // At the bounds (a 256-byte version, 1 h), the request reaches the stub.
+  // At the bounds (a 256-byte version, 1 h), validation passes and reaches
+  // AwaitVersionedReceive (NotFound for an unknown uuid).
   req.set_timeout_ms(kHourMs);
   EXPECT_THAT(SendAwait(listener, req),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("not implemented yet")));
+              StatusIs(absl::StatusCode::kNotFound, HasSubstr("uuid=4242")));
   // The incarnation is checked before uuid, version and timeout_ms.
   AwaitWeightReceiveRequest wrong_incarnation;
   wrong_incarnation.set_target_incarnation_id(engine->incarnation_id() + 1);
   EXPECT_THAT(SendAwait(listener, wrong_incarnation),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("targets incarnation_id")));
+}
+
+TEST(WeightSynchronizerListenerTest,
+     AwaitWeightReceiveReportsPendingThenCommittedAndRejectsWrongVersion) {
+  for (ControlPipeBackendType backend :
+       {ControlPipeBackendType::kGrpc, ControlPipeBackendType::kTcp}) {
+    SCOPED_TRACE(ControlPipeBackendTypeName(backend));
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<WeightSynchronizerBase> src,
+        CreateShardedCpuEngine(/*num_shards=*/2, kSrcShardBytes));
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<WeightSynchronizerBase> dst,
+        CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
+    ASSERT_TRUE(dst->local_port().has_value());
+    ABSL_ASSERT_OK(FillSourceShards(*src));
+    WeightSynchronizerListener src_listener(src.get(), /*listener_port=*/0,
+                                            backend);
+    WeightSynchronizerListener dst_listener(dst.get(), /*listener_port=*/0,
+                                            backend);
+    const std::string dst_peer = absl::StrCat("127.0.0.1:", *dst->local_port());
+
+    const PrepareWeightReceiveRequest prep_v7 =
+        MakePrepareRequest(kPushUuid, /*num_chunks=*/2);
+    ABSL_ASSERT_OK(SendPrepare(dst_listener, prep_v7));
+
+    AwaitWeightReceiveRequest short_await = MakeAwaitRequest(kPushUuid);
+    short_await.set_timeout_ms(50);
+    TF_ASSERT_OK_AND_ASSIGN(AwaitWeightReceiveResponse pending,
+                         SendAwaitResponse(dst_listener, short_await));
+    EXPECT_EQ(pending.state(), AwaitWeightReceiveResponse::STATE_PENDING);
+    EXPECT_FALSE(pending.has_committed_version());
+
+    AwaitWeightReceiveRequest wrong_ver = MakeAwaitRequest(kPushUuid);
+    wrong_ver.mutable_version()->set_tag("v8");
+    EXPECT_THAT(
+        SendAwait(dst_listener, wrong_ver),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("version")));
+
+    ABSL_ASSERT_OK(
+        SendStartPush(src_listener, MakeSwapPushRequest(kPushUuid, dst_peer)));
+    TF_ASSERT_OK_AND_ASSIGN(
+        AwaitWeightReceiveResponse committed,
+        SendAwaitResponse(dst_listener, MakeAwaitRequest(kPushUuid)));
+    EXPECT_EQ(committed.state(), AwaitWeightReceiveResponse::STATE_COMMITTED);
+    EXPECT_TRUE(committed.has_committed_version());
+    EXPECT_EQ(committed.committed_version().tag(), "v7");
+
+    EXPECT_THAT(SendPrepare(dst_listener, prep_v7),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("already committed")));
+
+    // Default (unset) version commits with an empty tag.
+    constexpr int64_t kDefaultUuid = kPushUuid + 1;
+    PrepareWeightReceiveRequest prep_default =
+        MakePrepareRequest(kDefaultUuid, /*num_chunks=*/2);
+    prep_default.clear_version();
+    ABSL_ASSERT_OK(SendPrepare(dst_listener, prep_default));
+    ABSL_ASSERT_OK(SendStartPush(src_listener,
+                                 MakeSwapPushRequest(kDefaultUuid, dst_peer)));
+    AwaitWeightReceiveRequest await_default = MakeAwaitRequest(kDefaultUuid);
+    await_default.clear_version();
+    TF_ASSERT_OK_AND_ASSIGN(AwaitWeightReceiveResponse default_committed,
+                         SendAwaitResponse(dst_listener, await_default));
+    EXPECT_EQ(default_committed.state(),
+              AwaitWeightReceiveResponse::STATE_COMMITTED);
+    EXPECT_TRUE(default_committed.has_committed_version());
+    EXPECT_TRUE(default_committed.committed_version().tag().empty());
+  }
+}
+
+TEST(WeightSynchronizerListenerTest,
+     PrepareWeightReceiveTimeoutAndSupersedePropagateToAwait) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizerBase> src,
+      CreateShardedCpuEngine(/*num_shards=*/2, kSrcShardBytes));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizerBase> dst,
+      CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
+  ASSERT_TRUE(dst->local_port().has_value());
+  ABSL_ASSERT_OK(FillSourceShards(*src));
+  // Pin gRPC explicitly: Case 3 exercises ControlContext::deadline propagation,
+  // which TcpControlPipeServer does not populate.
+  WeightSynchronizerListener src_listener(src.get(), /*listener_port=*/0,
+                                          ControlPipeBackendType::kGrpc);
+  WeightSynchronizerListener dst_listener(dst.get(), /*listener_port=*/0,
+                                          ControlPipeBackendType::kGrpc);
+  const std::string dst_peer = absl::StrCat("127.0.0.1:", *dst->local_port());
+  const std::string dst_endpoint =
+      absl::StrCat("127.0.0.1:", dst_listener.listener_port());
+  ControlPipeConfig client_cfg;
+  client_cfg.backend_type = ControlPipeBackendType::kGrpc;
+  std::unique_ptr<ControlPipeClient> dst_client =
+      CreateControlPipeClient(client_cfg);
+  auto prepare_dst = [&](const PrepareWeightReceiveRequest& req) {
+    return dst_client
+        ->Call<PrepareWeightReceiveRequest, PrepareWeightReceiveResponse>(
+            dst_endpoint, req, absl::Seconds(10))
+        .status();
+  };
+  auto await_dst = [&](const AwaitWeightReceiveRequest& req,
+                       absl::Duration rpc_timeout = absl::Seconds(20)) {
+    return dst_client
+        ->Call<AwaitWeightReceiveRequest, AwaitWeightReceiveResponse>(
+            dst_endpoint, req, rpc_timeout);
+  };
+
+  // Case 1: receive_timeout_ms expires without a push -> DeadlineExceeded.
+  PrepareWeightReceiveRequest timed =
+      MakePrepareRequest(kPushUuid, /*num_chunks=*/2);
+  timed.set_receive_timeout_ms(50);
+  ABSL_ASSERT_OK(prepare_dst(timed));
+  AwaitWeightReceiveRequest await_timed = MakeAwaitRequest(kPushUuid);
+  await_timed.set_timeout_ms(10000);
+  const absl::Time timeout_start = absl::Now();
+  EXPECT_THAT(
+      await_dst(await_timed),
+      StatusIs(absl::StatusCode::kDeadlineExceeded, HasSubstr("timed out")));
+  EXPECT_LT(absl::Now() - timeout_start, absl::Seconds(5));
+
+  // Case 2: newer prepare supersedes older receive -> Aborted for A, pending
+  // then committed for B.
+  constexpr int64_t kUuidA = kPushUuid + 1;
+  constexpr int64_t kUuidB = kPushUuid + 2;
+  PrepareWeightReceiveRequest prep_a =
+      MakePrepareRequest(kUuidA, /*num_chunks=*/2);
+  prep_a.mutable_version()->set_tag("vA");
+  PrepareWeightReceiveRequest prep_b =
+      MakePrepareRequest(kUuidB, /*num_chunks=*/2);
+  prep_b.mutable_version()->set_tag("vB");
+  ABSL_ASSERT_OK(prepare_dst(prep_a));
+  ABSL_ASSERT_OK(prepare_dst(prep_b));
+
+  AwaitWeightReceiveRequest await_a = MakeAwaitRequest(kUuidA);
+  await_a.mutable_version()->set_tag("vA");
+  EXPECT_THAT(await_dst(await_a),
+              StatusIs(absl::StatusCode::kAborted,
+                       HasSubstr("Replaced by newer receive")));
+
+  AwaitWeightReceiveRequest await_b = MakeAwaitRequest(kUuidB);
+  await_b.mutable_version()->set_tag("vB");
+  await_b.set_timeout_ms(50);
+  TF_ASSERT_OK_AND_ASSIGN(AwaitWeightReceiveResponse b_pending,
+                       await_dst(await_b));
+  EXPECT_EQ(b_pending.state(), AwaitWeightReceiveResponse::STATE_PENDING);
+  ABSL_ASSERT_OK(
+      SendStartPush(src_listener, MakeSwapPushRequest(kUuidB, dst_peer)));
+  await_b.set_timeout_ms(1000);
+  TF_ASSERT_OK_AND_ASSIGN(AwaitWeightReceiveResponse b_committed,
+                       await_dst(await_b));
+  EXPECT_EQ(b_committed.state(), AwaitWeightReceiveResponse::STATE_COMMITTED);
+  EXPECT_EQ(b_committed.committed_version().tag(), "vB");
+
+  // Case 3: RPC deadline shorter than req.timeout_ms unblocks the server
+  // handler on ctx.deadline while the listener remains active.
+  constexpr int64_t kUuidC = kPushUuid + 3;
+  ABSL_ASSERT_OK(prepare_dst(MakePrepareRequest(kUuidC, /*num_chunks=*/2)));
+  AwaitWeightReceiveRequest await_c = MakeAwaitRequest(kUuidC);
+  await_c.set_timeout_ms(60000);
+  const size_t entries_before = ListenerPeer::AwaitLoopEntries(dst_listener);
+  const absl::Time rpc_start = absl::Now();
+  EXPECT_THAT(await_dst(await_c, /*rpc_timeout=*/absl::Milliseconds(200)),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  EXPECT_LT(absl::Now() - rpc_start, absl::Seconds(5));
+  ASSERT_TRUE(dst_listener.is_active());
+  ASSERT_TRUE(ListenerPeer::WaitForAwaitEntries(
+      dst_listener, entries_before + 1, absl::Seconds(5)));
+  ASSERT_TRUE(
+      ListenerPeer::WaitForNoInFlightAwaits(dst_listener, absl::Seconds(5)));
+
+  ControlContext short_ctx;
+  short_ctx.backend_type = ControlPipeBackendType::kGrpc;
+  short_ctx.deadline = absl::Now() + absl::Milliseconds(50);
+  EXPECT_THAT(
+      ListenerPeer::HandleAwait(dst_listener, short_ctx, await_c),
+      StatusIs(absl::StatusCode::kDeadlineExceeded,
+               HasSubstr("RPC deadline exceeded while waiting for commit")));
+}
+
+TEST(WeightSynchronizerListenerTest,
+     ShutdownUnblocksInFlightAwaitWeightReceive) {
+  for (ControlPipeBackendType backend :
+       {ControlPipeBackendType::kGrpc, ControlPipeBackendType::kTcp}) {
+    SCOPED_TRACE(ControlPipeBackendTypeName(backend));
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<WeightSynchronizerBase> engine,
+        CreateShardedCpuEngine(/*num_shards=*/1, 2 * kSrcShardBytes));
+    WeightSynchronizerListener listener(engine.get(), /*listener_port=*/0,
+                                        backend);
+    ControlPipeConfig cfg;
+    cfg.backend_type = backend;
+    std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(cfg);
+    const std::string endpoint =
+        absl::StrCat("127.0.0.1:", listener.listener_port());
+
+    // Prepare over the same client first so the channel/connection is ready
+    // before launching the long-poll AwaitWeightReceive.
+    ABSL_ASSERT_OK(
+        (client
+             ->Call<PrepareWeightReceiveRequest, PrepareWeightReceiveResponse>(
+                 endpoint, MakePrepareRequest(kPushUuid, /*num_chunks=*/2),
+                 absl::Seconds(10))
+             .status()));
+
+    AwaitWeightReceiveRequest req = MakeAwaitRequest(kPushUuid);
+    req.set_timeout_ms(60000);
+    std::future<absl::StatusOr<AwaitWeightReceiveResponse>> await_future =
+        std::async(std::launch::async, [&] {
+          return client
+              ->Call<AwaitWeightReceiveRequest, AwaitWeightReceiveResponse>(
+                  endpoint, req, absl::Seconds(30));
+        });
+    absl::Cleanup stop_listener = [&] { listener.Shutdown(); };
+
+    ASSERT_TRUE(
+        ListenerPeer::WaitForInFlightAwait(listener, absl::Seconds(10)));
+    const absl::Time shutdown_start = absl::Now();
+    std::move(stop_listener).Invoke();
+    EXPECT_LT(absl::Now() - shutdown_start, absl::Seconds(5));
+    EXPECT_THAT(await_future.get(),
+                StatusIs(absl::StatusCode::kUnavailable,
+                         "WeightSynchronizerListener is stopping"));
+    EXPECT_LT(absl::Now() - shutdown_start, absl::Seconds(5));
+  }
 }
 
 ControlPipeConfig GrpcClientConfig() {

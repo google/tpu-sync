@@ -18,12 +18,14 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -54,6 +56,7 @@
 #include "tpu_sync/solutions/mooncake/jax/mooncake_provider_bindings.h"
 #include "tpu_sync/solutions/mooncake/mooncake_provider.h"
 #include "tpu_sync/telemetry/python/telemetry_binding.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 namespace nb = nanobind;
 
@@ -457,6 +460,28 @@ NB_MODULE(_tpu_raiden_jax, m) {
             }
           },
           nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "H2dVersion",
+          [](WeightSynchronizer& self, const nb::bytes& version) {
+            const absl::Status status = [&]() -> absl::Status {
+              ABSL_ASSIGN_OR_RETURN(
+                  const tpu_raiden::weight_sync::WeightVersion parsed,
+                  tpu_raiden::weight_sync::WeightVersion::FromBytes(
+                      absl::string_view(version.c_str(), version.size()),
+                      "h2d_version version"));
+              // `version` is read above with the GIL held; only the blocking
+              // copy runs without it.
+              nb::gil_scoped_release release;
+              return self.H2dVersion(parsed);
+            }();
+            if (!status.ok()) {
+              throw std::runtime_error(
+                  absl::StrCat("Weight sync H2dVersion failed: ",
+                               absl::StatusCodeToString(status.code()), ": ",
+                               status.message()));
+            }
+          },
+          nb::arg("version"))
       .def(
           "wait_for_transfer_completion",
           [](WeightSynchronizer& self, std::optional<uint64_t> uuid) {

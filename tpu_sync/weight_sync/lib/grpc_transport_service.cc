@@ -15,6 +15,7 @@
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 
 #include <chrono>  // NOLINT(build/c++11)
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -35,6 +36,7 @@
 #include "grpcpp/server_context.h"
 #include "grpcpp/support/server_callback.h"
 #include "grpcpp/support/status.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/grpc_transport_service.grpc.pb.h"
 #include "tpu_sync/proto/grpc_transport_service.pb.h"
@@ -74,8 +76,46 @@ absl::Cord MakeOwnedZeroCopyCord(absl::Span<const uint8_t> data,
       [owner = std::move(owner)](absl::string_view) {});
 }
 
+void PopulatePullResponse(GrpcTransportDelegate* delegate,
+                          const PullChunksRequest& pull_req,
+                          ::tpu_sync::proto::GrpcPullResponse* response,
+                          std::shared_ptr<const void>* owner) {
+  absl::StatusOr<PullChunksResponse> pulled = delegate->OnPullChunks(pull_req);
+  if (!pulled.ok()) {
+    SetStatusProto(pulled.status(), response->mutable_status());
+    return;
+  }
+
+  response->mutable_chunks()->Reserve(static_cast<int>(pulled->chunks.size()));
+  for (const ChunkSpec& spec : pulled->chunks) {
+    ::tpu_sync::proto::ChunkProto* chunk = response->add_chunks();
+    if (const auto* scatter = std::get_if<ScatterChunkSpec>(&spec)) {
+      ::tpu_sync::proto::ScatterChunkProto* dst =
+          chunk->mutable_scatter_chunk();
+      dst->set_byte_offset(scatter->byte_offset);
+      dst->set_byte_size(scatter->byte_size);
+      dst->set_byte_stride(scatter->byte_stride);
+      dst->mutable_payload()->set_data(
+          MakeOwnedZeroCopyCord(scatter->payload, pulled->owner));
+    } else {
+      const auto& gather = std::get<GatherChunkSpec>(spec);
+      ::tpu_sync::proto::GatherChunkProto* dst = chunk->mutable_gather_chunk();
+      dst->set_byte_offset(gather.byte_offset);
+      dst->mutable_payloads()->Reserve(
+          static_cast<int>(gather.payloads.size()));
+      for (absl::Span<const uint8_t> span : gather.payloads) {
+        dst->add_payloads()->set_data(
+            MakeOwnedZeroCopyCord(span, pulled->owner));
+      }
+    }
+  }
+  *owner = std::move(pulled->owner);
+  SetStatusProto(absl::OkStatus(), response->mutable_status());
+}
+
 // Self-deleting ServerWriteReactor that streams a single GrpcPullResponse
-// message and keeps |owner| alive until OnDone().
+// message and keeps |owner| alive until OnDone(). Supports async continuation
+// passing via TransferSession::GetDataReadyFuture().OnReady().
 class PullChunksReactor final
     : public grpc::ServerWriteReactor<::tpu_sync::proto::GrpcPullResponse> {
  public:
@@ -83,6 +123,34 @@ class PullChunksReactor final
                              std::shared_ptr<const void> owner = nullptr)
       : owner_(std::move(owner)), response_(std::move(response)) {
     StartWriteAndFinish(&response_, grpc::WriteOptions(), grpc::Status::OK);
+  }
+
+  PullChunksReactor(GrpcTransportDelegate* delegate,
+                    std::shared_ptr<::tpu_raiden::TransferSession> session,
+                    PullChunksRequest pull_req) {
+    tsl::Future<> ready_future =
+        session->GetDataReadyFuture(static_cast<size_t>(pull_req.buffer_id));
+    if (!ready_future.IsValid()) {
+      absl::Status err = absl::InternalError(
+          absl::StrCat("TransferSession::GetDataReadyFuture returned invalid "
+                       "future for buffer_id=",
+                       pull_req.buffer_id));
+      session->Finish(err);
+      SetStatusProto(err, response_.mutable_status());
+      StartWriteAndFinish(&response_, grpc::WriteOptions(), grpc::Status::OK);
+      return;
+    }
+    ready_future.OnReady([this, delegate, session = std::move(session),
+                          pull_req](absl::Status ready_status) mutable {
+      if (!ready_status.ok()) {
+        session->Finish(ready_status);
+        SetStatusProto(ready_status, response_.mutable_status());
+        StartWriteAndFinish(&response_, grpc::WriteOptions(), grpc::Status::OK);
+        return;
+      }
+      PopulatePullResponse(delegate, pull_req, &response_, &owner_);
+      StartWriteAndFinish(&response_, grpc::WriteOptions(), grpc::Status::OK);
+    });
   }
 
   void OnDone() override { delete this; }
@@ -162,39 +230,20 @@ class GrpcTransportServer::GrpcTransportServiceImpl final
         .shard_id = request->shard_id(),
         .chunk_batch_id = request->chunk_batch_id(),
     };
-    absl::StatusOr<PullChunksResponse> pulled =
-        delegate_->OnPullChunks(pull_req);
-    if (!pulled.ok()) {
-      SetStatusProto(pulled.status(), response.mutable_status());
+
+    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
+        delegate_->GetSession(pull_req.uuid);
+    if (session.ok() && *session != nullptr && !(*session)->Done()) {
+      return new PullChunksReactor(delegate_, *std::move(session), pull_req);
+    }
+    if (!session.ok() && !absl::IsNotFound(session.status())) {
+      SetStatusProto(session.status(), response.mutable_status());
       return new PullChunksReactor(std::move(response));
     }
 
-    response.mutable_chunks()->Reserve(static_cast<int>(pulled->chunks.size()));
-    for (const ChunkSpec& spec : pulled->chunks) {
-      ::tpu_sync::proto::ChunkProto* chunk = response.add_chunks();
-      if (const auto* scatter = std::get_if<ScatterChunkSpec>(&spec)) {
-        ::tpu_sync::proto::ScatterChunkProto* dst =
-            chunk->mutable_scatter_chunk();
-        dst->set_byte_offset(scatter->byte_offset);
-        dst->set_byte_size(scatter->byte_size);
-        dst->set_byte_stride(scatter->byte_stride);
-        dst->mutable_payload()->set_data(
-            MakeOwnedZeroCopyCord(scatter->payload, pulled->owner));
-      } else {
-        const auto& gather = std::get<GatherChunkSpec>(spec);
-        ::tpu_sync::proto::GatherChunkProto* dst =
-            chunk->mutable_gather_chunk();
-        dst->set_byte_offset(gather.byte_offset);
-        dst->mutable_payloads()->Reserve(
-            static_cast<int>(gather.payloads.size()));
-        for (absl::Span<const uint8_t> span : gather.payloads) {
-          dst->add_payloads()->set_data(
-              MakeOwnedZeroCopyCord(span, pulled->owner));
-        }
-      }
-    }
-    SetStatusProto(absl::OkStatus(), response.mutable_status());
-    return new PullChunksReactor(std::move(response), std::move(pulled->owner));
+    std::shared_ptr<const void> owner;
+    PopulatePullResponse(delegate_, pull_req, &response, &owner);
+    return new PullChunksReactor(std::move(response), std::move(owner));
   }
 
  private:

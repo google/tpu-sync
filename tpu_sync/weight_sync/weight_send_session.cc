@@ -208,7 +208,8 @@ class PushSendSession final : public WeightSendSession {
                   int max_concurrency, std::vector<PushTask> tasks,
                   WeightSendSessionOptions options)
       : WeightSendSession(uuid, options.deadline,
-                          std::move(options.host_buffer_owner)),
+                          std::move(options.host_buffer_owner),
+                          std::move(options.data_ready_future_provider)),
         client_(client),
         tasks_(std::move(tasks)),
         max_concurrency_(max_concurrency),
@@ -267,6 +268,24 @@ class PushSendSession final : public WeightSendSession {
       }
 
       const PushTask& task = tasks_[task_idx];
+      tsl::Future<> ready_future =
+          GetDataReadyFuture(static_cast<size_t>(task.request.buffer_id));
+      if (!ready_future.IsValid()) {
+        Finish(absl::InternalError(
+            absl::StrCat("GetDataReadyFuture returned invalid future for "
+                         "buffer_id=",
+                         task.request.buffer_id)));
+        return;
+      }
+      absl::Status ready_status = ready_future.Await();
+      if (!ready_status.ok()) {
+        Finish(ready_status);
+        return;
+      }
+      if (IsDraining()) {
+        return;
+      }
+
       absl::Duration timeout = absl::ZeroDuration();
       if (deadline_ != std::chrono::steady_clock::time_point::max()) {
         auto now = std::chrono::steady_clock::now();
@@ -328,11 +347,28 @@ class PullSendSession final
                   absl::flat_hash_map<WeightChunkBatchKey, ServeEntry> entries,
                   size_t total_expected_pulls, WeightSendSessionOptions options)
       : WeightSendSession(uuid, options.deadline,
-                          std::move(options.host_buffer_owner)),
+                          std::move(options.host_buffer_owner),
+                          std::move(options.data_ready_future_provider)),
         entries_(std::move(entries)),
-        total_remaining_pulls_(total_expected_pulls) {}
+        total_remaining_pulls_(total_expected_pulls) {
+    valid_buffer_ids_.reserve(entries_.size());
+    for (const auto& [key, unused] : entries_) {
+      valid_buffer_ids_.insert(key.buffer_id);
+    }
+  }
 
   ~PullSendSession() override = default;
+
+  tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) override {
+    // Reject unknown/bogus buffer_ids before invoking the caller's provider so
+    // an unexpected wire request cannot trigger an out-of-bounds lookup or
+    // abort the session; OnPullChunks() will return kNotFound cleanly.
+    if (!valid_buffer_ids_.contains(
+            static_cast<uint64_t>(major_dimension_idx))) {
+      return tsl::Future<>(absl::OkStatus());
+    }
+    return WeightSendSession::GetDataReadyFuture(major_dimension_idx);
+  }
 
   absl::Status Start() override {
     absl::Status status = MarkStarted(/*allow_already_succeeded=*/true);
@@ -369,6 +405,26 @@ class PullSendSession final
           "PullSendSession deadline exceeded on PullChunks");
       Finish(err);
       return err;
+    }
+
+    tsl::Future<> ready_future =
+        GetDataReadyFuture(static_cast<size_t>(request.buffer_id));
+    if (!ready_future.IsValid()) {
+      absl::Status err = absl::InternalError(
+          absl::StrCat("GetDataReadyFuture returned invalid future for "
+                       "buffer_id=",
+                       request.buffer_id));
+      Finish(err);
+      return err;
+    }
+    absl::Status ready_status = ready_future.Await();
+    if (!ready_status.ok()) {
+      Finish(ready_status);
+      return ready_status;
+    }
+    if (IsDraining()) {
+      return absl::FailedPreconditionError(
+          "PullSendSession is draining or done");
     }
 
     WeightChunkBatchKey key{request.buffer_id, request.shard_id,
@@ -416,6 +472,7 @@ class PullSendSession final
   }
 
  private:
+  absl::flat_hash_set<uint64_t> valid_buffer_ids_;
   absl::Mutex entries_mu_;
   absl::flat_hash_map<WeightChunkBatchKey, ServeEntry> entries_
       ABSL_GUARDED_BY(entries_mu_);
@@ -426,10 +483,12 @@ class PullSendSession final
 
 WeightSendSession::WeightSendSession(
     uint64_t uuid, std::chrono::steady_clock::time_point deadline,
-    std::shared_ptr<const void> host_buffer_owner)
+    std::shared_ptr<const void> host_buffer_owner,
+    DataReadyFutureProvider data_ready_future_provider)
     : uuid_(uuid),
       deadline_(deadline),
-      host_buffer_owner_(std::move(host_buffer_owner)) {}
+      host_buffer_owner_(std::move(host_buffer_owner)),
+      data_ready_future_provider_(std::move(data_ready_future_provider)) {}
 
 absl::StatusOr<PullChunksResponse> WeightSendSession::OnPullChunks(
     const PullChunksRequest& request) {
@@ -504,6 +563,16 @@ absl::Status WeightSendSession::OnDataReceived(
 
 tsl::Future<> WeightSendSession::GetDataReadyFuture(
     size_t major_dimension_idx) {
+  if (data_ready_future_provider_) {
+    tsl::Future<> future = data_ready_future_provider_(major_dimension_idx);
+    if (future.IsValid()) {
+      return future;
+    }
+    return tsl::Future<>(absl::InternalError(
+        absl::StrCat("data_ready_future_provider returned invalid future for "
+                     "major_dimension_idx=",
+                     major_dimension_idx)));
+  }
   return tsl::Future<>(absl::OkStatus());
 }
 

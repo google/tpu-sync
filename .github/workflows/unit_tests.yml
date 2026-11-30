@@ -12,6 +12,8 @@
 #   3. Dynamic module binding verification: verifies that _tpu_raiden_jax.so
 #      and generated protobufs import cleanly in Python 3.12 (with JAX mocked
 #      on CPU) and runs framework-neutral Python CPU unit tests.
+#   4. Lean 4 formal verification (`lean_proofs`): builds `tpu_sync/formal_verification`
+#      with `lake build` via `leanprover/lean-action`, checking all theorems and `#guard`s.
 #
 # Builds run in the ml-build container used by the wheel workflows. Runs from
 # a branch of this repo (including Copybara presubmit branches) authenticate
@@ -77,3 +79,20 @@ jobs:
           export BAZEL_CACHE_DIR="${RUNNER_TEMP}/bazel_cache"
           export BAZEL_OUTPUT_BASE="${BAZEL_CACHE_DIR}/output_base"
           bash ci/run_unit_tests.sh
+
+  lean_proofs:
+    name: "Lean 4 formal verification"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout tpu-sync
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+
+      # lean-action installs elan, fetches the Lean version pinned in
+      # lean-toolchain, and runs `lake build` (checking every theorem and `#guard`).
+      - name: Check Lean proofs
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee  # v1.7.1
+        with:
+          lake-package-directory: tpu_sync/formal_verification

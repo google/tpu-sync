@@ -450,7 +450,7 @@ def _torch_worker_fn(
       else:
         t = torch.randn(shard_shape, dtype=dt, device=device)
       src_tensors.append([t])
-    torch.tpu.synchronize()
+    torch.accelerator.synchronize()
 
     manager = kv_cache_manager_torch.KVCacheManager(
         device_tensors=src_tensors,
@@ -472,7 +472,7 @@ def _torch_worker_fn(
             dst_offsets_major_dim=[half],
             copy_sizes_major_dim=[half],
         ).Await()
-        torch.tpu.synchronize()
+        torch.accelerator.synchronize()
         for li, shards in enumerate(src_tensors):
           d = shards[0].cpu().numpy()
           np.testing.assert_array_equal(
@@ -491,7 +491,7 @@ def _torch_worker_fn(
     def once():
       for shards in src_tensors:
         shards[0].add_(1 if shards[0].dtype == torch.int32 else 0.01)
-      torch.tpu.synchronize()
+      torch.accelerator.synchronize()
       if world_size > 1:
         dist.barrier()
       gc.disable()
@@ -501,7 +501,7 @@ def _torch_worker_fn(
           dst_offsets_major_dim=offsets,
           copy_sizes_major_dim=sizes,
       ).Await()
-      torch.tpu.synchronize()
+      torch.accelerator.synchronize()
       t1 = time.perf_counter()
       gc.enable()
       gc.collect()
@@ -515,7 +515,7 @@ def _torch_worker_fn(
           dst_offsets_major_dim=offsets,
           copy_sizes_major_dim=sizes,
       ).Await()
-      torch.tpu.synchronize()
+      torch.accelerator.synchronize()
       t3 = time.perf_counter()
       gc.enable()
       gc.collect()

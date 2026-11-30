@@ -138,7 +138,7 @@ def _allocate_weights(
     else:
       t = torch.zeros(shape, dtype=dtype, device=device)
     tensors.append(t)
-  torch.tpu.synchronize()
+  torch.accelerator.synchronize()
   return tensors
 
 
@@ -250,7 +250,7 @@ def _source_worker_fn(local_rank: int) -> None:
   # 6. Benchmark D2H
   # Warmup
   ws.d2h().wait()
-  torch.tpu.synchronize()
+  torch.accelerator.synchronize()
   if dist.is_initialized():
     dist.barrier()
 
@@ -259,7 +259,7 @@ def _source_worker_fn(local_rank: int) -> None:
   for _ in range(num_iters):
     t0 = time.perf_counter()
     ws.d2h().wait()
-    torch.tpu.synchronize()
+    torch.accelerator.synchronize()
     if dist.is_initialized():
       dist.barrier()
     d2h_times.append(time.perf_counter() - t0)
@@ -480,7 +480,7 @@ def _destination_worker_fn(local_rank: int) -> None:
     # B. Timed Host-to-Device Copy (H2D)
     t_h2d_start = time.perf_counter()
     ws.h2d()
-    torch.tpu.synchronize()
+    torch.accelerator.synchronize()
     if dist.is_initialized():
       dist.barrier()
     h2d_duration_s = time.perf_counter() - t_h2d_start

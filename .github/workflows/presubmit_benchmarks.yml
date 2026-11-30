@@ -28,7 +28,7 @@ jobs:
     with:
       registry_file: "tpu_sync/benchmarks/benchmark_registry.pbtxt"
       bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
-      runner: "linux-x86-n2-8"
+      runner: "linux-x86-n4-8"
       # Benchmark the PR head commit by SHA. The reusable workflow otherwise
       # checks out the head branch name from this repository, which does not
       # exist for pull requests opened from forks or after the branch is

@@ -13,4 +13,4 @@ jobs:
     with:
       registry_file: "tpu_sync/benchmarks/benchmark_registry_record.pbtxt"
       bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
-      runner: "linux-x86-n2-32"
+      runner: "linux-x86-n4-32"

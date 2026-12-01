@@ -115,6 +115,11 @@ _MAX_MARGIN = flags.DEFINE_float(
     'max_margin', 0.10, 'Floor is never looser than this fractional drop.')
 _GATE_THROUGHPUT = flags.DEFINE_bool(
     'gate_throughput', True, 'Fail when the median drops below the floor.')
+_ENABLE_PEREGRINE = flags.DEFINE_bool(
+    'enable_peregrine',
+    False,
+    'Set TPU_RAIDEN_ENABLE_PEREGRINE=true on runner subprocesses.',
+)
 
 # (block_size_bytes, num_blocks, parallelism) -- see H2H_MULTIHOST_TEST.md.
 _CORRECTNESS_CONFIGS = [
@@ -292,9 +297,14 @@ def _base_argv(cc, bs, nb, p, port):
 
 
 def _popen(argv):
-  return subprocess.Popen(argv, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT,
-                          env={**os.environ, 'PYTHONUNBUFFERED': '1'})
+  env = {**os.environ, 'PYTHONUNBUFFERED': '1'}
+  if _ENABLE_PEREGRINE.value:
+    env['TPU_RAIDEN_ENABLE_PEREGRINE'] = 'true'
+  else:
+    env.pop('TPU_RAIDEN_ENABLE_PEREGRINE', None)
+  return subprocess.Popen(
+      argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+  )
 
 
 class _StreamWatcher(threading.Thread):
@@ -860,9 +870,12 @@ def main(_):
 
   own_ip = _resolve_control_plane()
   cc = _locate_runner()
-  print(f'[topology] stage={stage} worker_id={worker_id} hosts={hosts} '
-        f'sender={_SENDER_IDX.value} receiver={_RECEIVER_IDX.value} '
-        f'control_ip={own_ip}', flush=True)
+  print(
+      f'[topology] stage={stage} worker_id={worker_id} hosts={hosts} '
+      f'sender={_SENDER_IDX.value} receiver={_RECEIVER_IDX.value} '
+      f'control_ip={own_ip} enable_peregrine={_ENABLE_PEREGRINE.value}',
+      flush=True,
+  )
   print(f'[topology] configs={[_label(*c) for c in configs]} '
         f'iters={_ITERS.value} runs_per_config={max(1, _RUNS.value)} '
         f'runner={cc}', flush=True)

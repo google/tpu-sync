@@ -28,3 +28,10 @@ keep only `1048576B_x64_P1` in `h2h_multihost_baselines.json`, and commit it.
 Fails on `DATA CORRUPTION` (receiver byte mismatch), `NO MEASUREMENT`,
 `NO VERDICT`, or `BELOW FLOOR`. Unlisted configs run `NO FLOOR` (integrity only).
 
+## Peregrine Backend
+
+Pass `--enable_peregrine=true` to run the C++ `h2h_benchmark_runner` subprocesses
+with `TPU_RAIDEN_ENABLE_PEREGRINE=true`. The BAP registry entry in
+`benchmark_registry_h2h_multihost_peregrine.pbtxt` (`h2h_multihost_gate_peregrine`)
+gates on cross-host byte integrity with `--nogate_throughput` and emits MEDIAN
+GB/s metrics for MLCompass tracking.

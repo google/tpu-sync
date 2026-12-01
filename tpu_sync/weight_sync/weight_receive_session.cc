@@ -120,12 +120,9 @@ class PullReceiveSession final : public WeightReceiveSession {
   }
 
   absl::Status Start() override {
-    absl::Status status = MarkStarted();
-    if (!status.ok()) {
-      return status;
-    }
-    if (tasks_.empty()) {
-      Finish(absl::OkStatus());
+    const bool empty = tasks_.empty();
+    ABSL_RETURN_IF_ERROR(MarkStarted(/*complete_immediately=*/empty));
+    if (empty) {
       return absl::OkStatus();
     }
 
@@ -134,7 +131,7 @@ class PullReceiveSession final : public WeightReceiveSession {
     absl::MutexLock lock(workers_mu_);
     workers_.reserve(num_workers);
     for (size_t i = 0; i < num_workers; ++i) {
-      if (!TryBeginInternalOp()) {
+      if (!TryBeginInternalOp().ok()) {
         break;
       }
       workers_.emplace_back(&PullReceiveSession::WorkerLoop, this);
@@ -223,14 +220,7 @@ class PushReceiveSession final : public WeightReceiveSession {
   ~PushReceiveSession() override = default;
 
   absl::Status Start() override {
-    absl::Status status = MarkStarted();
-    if (!status.ok()) {
-      return status;
-    }
-    if (HasNoRemainingBatches()) {
-      Finish(absl::OkStatus());
-    }
-    return absl::OkStatus();
+    return MarkStarted(/*complete_immediately=*/HasNoRemainingBatches());
   }
 };
 
@@ -263,17 +253,20 @@ void WeightReceiveSession::Finish(const absl::Status& status) {
   }
 }
 
-bool WeightReceiveSession::TryBeginOp() { return TryBeginInternalOp(); }
+bool WeightReceiveSession::TryBeginOp() { return TryBeginInternalOp().ok(); }
 
 void WeightReceiveSession::EndOp() { EndInternalOp(); }
 
-bool WeightReceiveSession::TryBeginInternalOp() {
+absl::Status WeightReceiveSession::TryBeginInternalOp() {
   absl::MutexLock lock(mu_);
-  if (draining_ || done_) {
-    return false;
+  if (!started_ || draining_ || done_) {
+    ABSL_RETURN_IF_ERROR(status_);
+    return absl::FailedPreconditionError(absl::StrCat(
+        "WeightReceiveSession(uuid=", uuid_,
+        (draining_ || done_) ? ") is draining or done" : ") is not started"));
   }
   ++in_flight_;
-  return true;
+  return absl::OkStatus();
 }
 
 void WeightReceiveSession::EndInternalOp() {
@@ -313,12 +306,7 @@ absl::Status WeightReceiveSession::OnDataReceived(
   if (!minor_dimension_indices.empty()) {
     return absl::OkStatus();
   }
-  if (!TryBeginInternalOp()) {
-    absl::Status status = GetStatus();
-    return !status.ok() ? status
-                        : absl::FailedPreconditionError(
-                              "WeightReceiveSession is draining or done");
-  }
+  ABSL_RETURN_IF_ERROR(TryBeginInternalOp());
   absl::Cleanup end_op = [this]() { EndInternalOp(); };
   if (deadline_ != std::chrono::steady_clock::time_point::max() &&
       std::chrono::steady_clock::now() >= deadline_) {
@@ -364,17 +352,21 @@ std::chrono::steady_clock::time_point WeightReceiveSession::deadline() const {
   return deadline_;
 }
 
-absl::Status WeightReceiveSession::MarkStarted() {
+absl::Status WeightReceiveSession::MarkStarted(bool complete_immediately) {
   absl::MutexLock lock(mu_);
   if (started_) {
-    return absl::FailedPreconditionError(
-        "WeightReceiveSession::Start() already called");
+    return absl::FailedPreconditionError(absl::StrCat(
+        "WeightReceiveSession(uuid=", uuid_, ")::Start() already called"));
   }
   if (draining_ || done_) {
-    return absl::FailedPreconditionError(
-        "WeightReceiveSession is already draining or done");
+    return absl::FailedPreconditionError(absl::StrCat(
+        "WeightReceiveSession(uuid=", uuid_, ") is already draining or done"));
   }
   started_ = true;
+  if (complete_immediately) {
+    draining_ = true;
+    done_ = true;
+  }
   return absl::OkStatus();
 }
 

@@ -49,8 +49,10 @@ namespace {
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::Gt;
+using ::testing::HasSubstr;
 using ::testing::UnorderedElementsAre;
 
 using BufferShardKey = std::pair<uint64_t, uint32_t>;
@@ -356,6 +358,63 @@ TEST(WeightReceiveSessionTest, PushReceiveSessionReceivesWholeModelFromSpec) {
   server.Stop();
 }
 
+TEST(WeightReceiveSessionTest, PushReceiveSessionAdmitsOnlyAfterStart) {
+  ::tpu_sync::rpc::StartTransferRequest spec;
+  spec.set_uuid(7008);
+  (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
+
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> created =
+      WeightReceiveSession::CreatePushReceiveSession(spec);
+  ABSL_ASSERT_OK(created);
+  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(created);
+
+  EXPECT_FALSE(session->TryBeginOp());
+  EXPECT_THAT(
+      session->OnDataReceived(0, {}, {}),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr("uuid=7008"), HasSubstr("is not started"))));
+  EXPECT_FALSE(session->IsDraining());
+  EXPECT_FALSE(session->Done());
+
+  ABSL_ASSERT_OK(session->Start());
+  ASSERT_TRUE(session->TryBeginOp());
+  session->EndOp();
+  EXPECT_THAT(session->Start(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       AllOf(HasSubstr("WeightReceiveSession(uuid=7008)"),
+                             HasSubstr("::Start() already called"))));
+
+  ABSL_EXPECT_OK(session->OnDataReceived(0, {}, {}));
+  EXPECT_TRUE(session->Done());
+  EXPECT_FALSE(session->TryBeginOp());
+  EXPECT_THAT(session->OnDataReceived(0, {}, {}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       AllOf(HasSubstr("uuid=7008"),
+                             HasSubstr("is draining or done"))));
+}
+
+TEST(WeightReceiveSessionTest, PushReceiveStartFailsWhenFinishedBeforeStart) {
+  ::tpu_sync::rpc::StartTransferRequest spec;
+  spec.set_uuid(7009);
+  (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
+
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> created =
+      WeightReceiveSession::CreatePushReceiveSession(spec);
+  ABSL_ASSERT_OK(created);
+  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(created);
+
+  session->Finish(absl::AbortedError("aborted before start"));
+  EXPECT_TRUE(session->Done());
+  EXPECT_FALSE(session->TryBeginOp());
+  EXPECT_THAT(
+      session->OnDataReceived(0, {}, {}),
+      StatusIs(absl::StatusCode::kAborted, HasSubstr("aborted before start")));
+  EXPECT_THAT(session->Start(),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       AllOf(HasSubstr("WeightReceiveSession(uuid=7009)"),
+                             HasSubstr("is already draining or done"))));
+}
+
 TEST(WeightReceiveSessionTest, PushReceiveDrainAndStickyFailureSemantics) {
   ::tpu_sync::rpc::StartTransferRequest spec;
   spec.set_uuid(7007);
@@ -417,7 +476,9 @@ TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> push_recv_or =
       WeightReceiveSession::CreatePushReceiveSession(spec);
   ASSERT_THAT(push_recv_or, IsOk());
+  EXPECT_FALSE((*push_recv_or)->TryBeginOp());
   ASSERT_THAT((*push_recv_or)->Start(), IsOk());
+  EXPECT_FALSE((*push_recv_or)->TryBeginOp());
   EXPECT_TRUE((*push_recv_or)->Done());
   EXPECT_THAT((*push_recv_or)->AwaitForDone(), IsOk());
 }

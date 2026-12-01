@@ -265,6 +265,7 @@ TEST(WeightGrpcTransportDelegateTest, RegistrationAndErrorHandling) {
       *std::move(fail_or);
 
   ASSERT_THAT(delegate.RegisterSession(303, fail_session), IsOk());
+  ABSL_ASSERT_OK(fail_session->Start());
   EXPECT_THAT(delegate.RegisterSession(303, fail_session),
               StatusIs(absl::StatusCode::kAlreadyExists));
   EXPECT_THAT(delegate.OnPullChunks(PullChunksRequest{.uuid = 303}),
@@ -333,6 +334,7 @@ TEST(WeightGrpcTransportDelegateTest,
         return absl::MakeSpan(dst_buf);
       });
   ASSERT_THAT(delegate.RegisterSession(404, session), IsOk());
+  ABSL_ASSERT_OK(session->Start());
 
   GrpcTransportServer server(&delegate);
   ASSERT_THAT(server.Start(0), IsOkAndHolds(Gt(0)));

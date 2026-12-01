@@ -171,9 +171,9 @@ BeginIncomingPush(GrpcTransportDelegate* delegate, uint64_t uuid) {
     return absl::NotFoundError(absl::StrCat("Session ", uuid, " not found"));
   }
   if (!session->TryBeginOp()) {
-    return absl::CancelledError(
-        absl::StrCat("Session for uuid=", uuid,
-                     " is not accepting pushes (draining or a send session)"));
+    return absl::CancelledError(absl::StrCat(
+        "Session for uuid=", uuid,
+        " is not accepting pushes (not started, draining, or a send session)"));
   }
   return session;
 }

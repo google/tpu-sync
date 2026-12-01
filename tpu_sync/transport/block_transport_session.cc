@@ -269,9 +269,9 @@ absl::StatusOr<std::shared_ptr<TransferSession>> BeginIncomingPush(
                         delegate->GetSession(uuid));
   FaultInjectDelay(hooks::kBlockTransportRecvBeginPush);
   if (!session->TryBeginOp()) {
-    return absl::CancelledError(
-        absl::StrCat("Session for uuid=", uuid,
-                     " is not accepting pushes (draining or a send session)"));
+    return absl::CancelledError(absl::StrCat(
+        "Session for uuid=", uuid,
+        " is not accepting pushes (not started, draining, or a send session)"));
   }
   return session;
 }

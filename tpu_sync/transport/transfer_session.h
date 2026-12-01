@@ -40,7 +40,9 @@ class TransferSession {
   // Begins the work this side initiates, once the session is registered with
   // its manager. Sessions that only wait for a peer (passive receives, and
   // send sessions driven by the consumer's pull) return OkStatus(). Call at
-  // most once, without holding the manager's lock. Thread-safe.
+  // most once, without holding the manager's lock, unless the implementation
+  // documents that its Start() neither blocks nor calls back into the manager.
+  // Thread-safe.
   virtual absl::Status Start() = 0;
 
   // Returns true once the session's outcome has been decided and all in-flight
@@ -53,9 +55,9 @@ class TransferSession {
   virtual void Finish(const absl::Status& status = absl::OkStatus()) = 0;
 
   // Attempts to admit an incoming push on this session, returning true if the
-  // session accepts it and false if it is draining or done, or never accepts
-  // pushes (send sessions). Each successful TryBeginOp() must be paired with a
-  // matching EndOp().
+  // session accepts it and false if it is draining or done, never accepts
+  // pushes (send sessions), or has not been started yet. Each successful
+  // TryBeginOp() must be paired with a matching EndOp().
   virtual bool TryBeginOp() = 0;
 
   // Marks one in-flight operation started via TryBeginOp() as complete,

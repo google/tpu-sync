@@ -43,7 +43,8 @@ struct WeightReceiveSessionOptions {
 
 // Base class for whole-model weight receive sessions implementing
 // TransferSession from a StartTransferRequest spec (host-buffer transfer only;
-// H2D is handled externally). Thread-safe.
+// H2D is handled externally). Incoming pushes and data are admitted only after
+// Start(). Thread-safe.
 class WeightReceiveSession : public ::tpu_raiden::TransferSession {
  public:
   using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
@@ -61,7 +62,10 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
                            WeightReceiveSessionOptions options = {});
 
   // Creates a passive push-based receive session from |spec|, tracking expected
-  // chunk batches per layer from |spec.expected_layer_chunk_counts()|.
+  // chunk batches per layer from |spec.expected_layer_chunk_counts()|. Admits
+  // incoming pushes and data only after Start(); Start() takes only
+  // session-internal leaf locks and neither blocks nor calls back into the
+  // manager.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePushReceiveSession(const ::tpu_sync::rpc::StartTransferRequest& spec,
                            WeightReceiveSessionOptions options = {});
@@ -94,12 +98,15 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
                        OnLayerReceivedCallback on_layer_received = nullptr);
 
   // Marks the session as started; returns FailedPreconditionError if already
-  // started, draining, or done.
-  absl::Status MarkStarted();
+  // started, draining, or done. When |complete_immediately| is true, also marks
+  // the session draining and done under the same lock.
+  absl::Status MarkStarted(bool complete_immediately = false);
 
   // Internal operation reference counting for subclasses that reject external
-  // TryBeginOp() calls.
-  bool TryBeginInternalOp();
+  // TryBeginOp() calls. TryBeginInternalOp() returns OkStatus() after
+  // incrementing in_flight_, or the sticky failure status /
+  // FailedPreconditionError if not started, draining, or done.
+  absl::Status TryBeginInternalOp();
   void EndInternalOp();
 
   // Returns true when no expected chunk batches remain.

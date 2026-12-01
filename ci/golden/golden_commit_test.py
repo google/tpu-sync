@@ -114,13 +114,42 @@ class VllmBuildEnvTest(unittest.TestCase):
     self.assertNotIn("KUBE_OWNS_NIGHTLY", env)
     self.assertNotIn("TORCH_TPU_VERSION_OVERRIDE", env)
     self.assertNotIn("CI_LANES", env)
+    self.assertNotIn("CI_SUITE", env)
 
-  def test_optional_overrides(self):
-    env = golden_commit.vllm_build_env(
-        "1", torch_tpu_version="0.1.1.dev1", lanes="tests"
+  def test_suite_override(self):
+    env = golden_commit.vllm_build_env("1", suite="full")
+    self.assertEqual(env["CI_SUITE"], "full")
+    self.assertNotIn("CI_LANES", env)
+
+  def test_defaults_to_the_tpu_sync_canary_pipeline(self):
+    args = golden_commit.build_parser().parse_args(["vllm", "--version", "1"])
+    self.assertEqual(args.pipeline, "vllm-torchtpu-canary-tpu-sync")
+
+  def test_cmd_vllm_sends_suite_to_the_canary_pipeline(self):
+    args = golden_commit.build_parser().parse_args(
+        ["vllm", "--version", "1", "--suite", "full", "--no-wait"]
     )
-    self.assertEqual(env["TORCH_TPU_VERSION_OVERRIDE"], "0.1.1.dev1")
-    self.assertEqual(env["CI_LANES"], "tests")
+    with (
+        mock.patch.dict(os.environ, {"BUILDKITE_API_TOKEN": "bk"}, clear=True),
+        mock.patch.object(
+            golden_commit,
+            "_buildkite",
+            return_value={
+                "number": 7,
+                "web_url": "https://bk/7",
+                "state": "scheduled",
+            },
+        ) as bk_mock,
+    ):
+      golden_commit.cmd_vllm(args)
+    self.assertEqual(
+        bk_mock.call_args.args[0],
+        "/organizations/vllm/pipelines/vllm-torchtpu-canary-tpu-sync/builds",
+    )
+    env = bk_mock.call_args.kwargs["payload"]["env"]
+    self.assertEqual(env["CI_SUITE"], "full")
+    self.assertNotIn("CI_LANES", env)
+    self.assertNotIn("TORCH_TPU_VERSION_OVERRIDE", env)
 
 
 class SglangTest(unittest.TestCase):

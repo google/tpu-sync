@@ -7,10 +7,10 @@
 #   resolve         The candidate: the newest tpu-sync-torch .dev release on
 #                   PyPI (or the tpu_sync_torch_version input) and the main
 #                   commit its nightly was built from.
-#   vllm_canary     A build of the vllm-torchtpu canary pipeline on Buildkite
-#                   (vllm-torchtpu-torchtpu-nightly) with the candidate layered
-#                   over the base image (TORCHTPU_NIGHTLY_LEG=tpu-sync), every
-#                   lane, waited for.
+#   vllm_canary     A build of the vllm-torchtpu tpu-sync canary pipeline on
+#                   Buildkite (vllm-torchtpu-canary-tpu-sync) with the candidate
+#                   layered over the base image (TORCHTPU_NIGHTLY_LEG=tpu-sync),
+#                   its default suite, waited for.
 #   sglang_canary   sglang-torchtpu's weekly scheduled "Nightly Test (TPU -
 #                   Remote Wheel)" run (or a dispatch with
 #                   wheel=tpu-sync-torch==<candidate> when SGLANG_GITHUB_TOKEN
@@ -52,7 +52,7 @@
 #                               branches are pushed to, when the token cannot
 #                               push to the downstream repositories.
 #   vars.VLLM_CANARY_PIPELINE   (optional) Buildkite pipeline slug of the
-#                               canary (default vllm-torchtpu-torchtpu-nightly).
+#                               canary (default vllm-torchtpu-canary-tpu-sync).
 
 name: Golden Commit
 
@@ -152,7 +152,7 @@ jobs:
     env:
       BUILDKITE_API_TOKEN: ${{ secrets.BUILDKITE_API_TOKEN }}
       VERSION: ${{ needs.resolve.outputs.version }}
-      PIPELINE: ${{ vars.VLLM_CANARY_PIPELINE || 'vllm-torchtpu-torchtpu-nightly' }}
+      PIPELINE: ${{ vars.VLLM_CANARY_PIPELINE || 'vllm-torchtpu-canary-tpu-sync' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
         with:

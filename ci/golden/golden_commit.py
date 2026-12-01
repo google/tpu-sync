@@ -65,10 +65,10 @@ MANIFEST_ARTIFACT_PREFIX = "nightly-manifest-"
 # window of the version stamp (the stamp is taken at the start of the run).
 NIGHTLY_MATCH_WINDOW = datetime.timedelta(minutes=20)
 
-# The vllm-torchtpu canary: the Buildkite pipeline that tests torch-tpu and
-# tpu-sync-torch nightlies (TORCHTPU_NIGHTLY=1 in its bootstrap.sh).
+# The vllm-torchtpu tpu-sync canary: the Buildkite pipeline that layers a
+# tpu-sync-torch nightly over the vllm-torchtpu base image and runs its tests.
 DEFAULT_BUILDKITE_ORG = "vllm"
-DEFAULT_VLLM_PIPELINE = "vllm-torchtpu-torchtpu-nightly"
+DEFAULT_VLLM_PIPELINE = "vllm-torchtpu-canary-tpu-sync"
 # States in which Buildkite still changes a build; "blocked" is left out on
 # purpose: a build waiting on a block step never finishes on its own.
 BUILDKITE_UNFINISHED_STATES = frozenset({
@@ -353,20 +353,18 @@ def cmd_resolve(args):
 # --- vllm -------------------------------------------------------------------
 
 
-def vllm_build_env(version, torch_tpu_version=None, lanes=None):
-  """Builds the environment of a canary build that tests only tpu-sync-torch.
+def vllm_build_env(version, suite=None):
+  """Builds the environment of a canary build for a tpu-sync-torch nightly.
 
-  TORCHTPU_NIGHTLY=1 makes setup_docker_env.sh layer the named wheels over the
-  base image; TORCHTPU_NIGHTLY_LEG=tpu-sync runs the lanes on the image whose
-  only change is tpu-sync-torch. NIGHTLY=1 runs every lane, including the
-  nightly-only tests; the verify lane pushes nothing without
-  KUBE_OWNS_NIGHTLY, which only the scheduled nightly sets.
+  The canary layers only the tpu-sync-torch wheel over the base image
+  (TORCHTPU_NIGHTLY_LEG=tpu-sync; the pipeline also infers the leg from its
+  name). NIGHTLY=1 runs the nightly-only tests too; the verify lane pushes
+  nothing without KUBE_OWNS_NIGHTLY, which only the scheduled nightly sets.
 
   Args:
     version: The tpu-sync-torch nightly to layer over the base image.
-    torch_tpu_version: The torch-tpu nightly of the other leg, which is built
-      but not tested; the newest when None.
-    lanes: A CI_LANES value to run a subset of the lanes; every lane when None.
+    suite: A CI_SUITE value to run instead of the pipeline's default suite;
+      the pipeline's default when None.
 
   Returns:
     The build environment, variable to value.
@@ -377,10 +375,8 @@ def vllm_build_env(version, torch_tpu_version=None, lanes=None):
       "TPU_SYNC_TORCH_VERSION_OVERRIDE": version,
       "NIGHTLY": "1",
   }
-  if torch_tpu_version:
-    env["TORCH_TPU_VERSION_OVERRIDE"] = torch_tpu_version
-  if lanes:
-    env["CI_LANES"] = lanes
+  if suite:
+    env["CI_SUITE"] = suite
   return env
 
 
@@ -408,9 +404,7 @@ def cmd_vllm(args):
             "message": (
                 f"tpu-sync golden candidate: tpu-sync-torch=={args.version}"
             ),
-            "env": vllm_build_env(
-                args.version, args.torch_tpu_version, args.lanes
-            ),
+            "env": vllm_build_env(args.version, args.suite),
             "meta_data": {"tpu_sync_torch_version": args.version},
         },
     )
@@ -776,12 +770,8 @@ def build_parser():
       "--branch", default="main", help="vllm-torchtpu branch to build"
   )
   p.add_argument(
-      "--torch-tpu-version",
-      help="torch-tpu nightly for the other leg (default: newest)",
-  )
-  p.add_argument(
-      "--lanes",
-      help="CI_LANES override, e.g. 'tests integration' (default: all)",
+      "--suite",
+      help="CI_SUITE override, e.g. 'full' (default: the pipeline's suite)",
   )
   p.add_argument(
       "--build-number",

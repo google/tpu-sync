@@ -163,10 +163,11 @@ every Monday and on `workflow_dispatch`:
    `nightly-manifest-<version>` artifact the nightly leaves (older nightlies
    are matched by their start time).
 2. **vllm-torchtpu**: a build of the Buildkite canary pipeline
-   `vllm-torchtpu-torchtpu-nightly` with `TORCHTPU_NIGHTLY_LEG=tpu-sync` and
+   `vllm-torchtpu-canary-tpu-sync` with `TORCHTPU_NIGHTLY_LEG=tpu-sync` and
    `TPU_SYNC_TORCH_VERSION_OVERRIDE=<candidate>`: the candidate layered over
-   the image built from vllm-torchtpu's current pins, every lane (tests,
-   integration, perf and eval, verify). It must pass.
+   the image built from vllm-torchtpu's current pins, running the pipeline's
+   default suite (tests, integration and verify, including the nightly-only
+   tests; `--suite full` adds perf and eval). It must pass.
 3. **sglang-torchtpu**: `sglang-torchtpu` runs `Nightly Test (TPU - Remote
    Wheel)` with `tpu-sync-torch` on a Monday 12:00 UTC schedule; `sglang_canary`
    finds and waits for that scheduled run read-only when `SGLANG_GITHUB_TOKEN`

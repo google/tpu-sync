@@ -343,6 +343,43 @@ NB_MODULE(_tpu_raiden_torch, m) {
           },
           nb::arg("uuid"))
       .def(
+          "cancel_receive",
+          [](KVCacheManager& self, uint64_t uuid) {
+            absl::StatusOr<bool> settled =
+                self.CancelReceiveAndCheckSettled(uuid);
+            if (!settled.ok()) {
+              throw std::runtime_error(
+                  "KVCacheManager cancel_receive failed: " +
+                  std::string(settled.status().message()));
+            }
+            return *settled;
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "is_receive_settled",
+          [](const KVCacheManager& self, uint64_t uuid) {
+            return self.IsReceiveSettled(uuid);
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "cancel_send",
+          [](KVCacheManager& self, uint64_t uuid) {
+            absl::StatusOr<bool> settled = self.CancelSendAndCheckSettled(uuid);
+            if (!settled.ok()) {
+              throw std::runtime_error(
+                  "KVCacheManager cancel_send failed: " +
+                  std::string(settled.status().message()));
+            }
+            return *settled;
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
+          "is_send_settled",
+          [](const KVCacheManager& self, uint64_t uuid) {
+            return self.IsSendSettled(uuid);
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
           "plan_host_blocks",
           [](KVCacheManager& self, uint64_t uuid,
              const std::vector<int64_t>& block_ids) {
@@ -716,6 +753,10 @@ NB_MODULE(_tpu_raiden_torch, m) {
           nb::arg("configs"), "Registers optional backends on this worker.");
   tpu_raiden::torch_bindings::BindPoolApi<tpu_raiden::RaidenFuture>(
       manager_cls);
+  manager_cls.attr("SUPPORTS_CANCEL_RECEIVE") = true;
+  manager_cls.attr("SUPPORTS_CANCEL_SEND") = true;
+  m.attr("SUPPORTS_CANCEL_RECEIVE") = true;
+  m.attr("SUPPORTS_CANCEL_SEND") = true;
 
   // =========================================================================
   // 3. Bind WeightSynchronizer

@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -147,7 +148,7 @@ class ReshardReceiveSession final
 
   absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
     if (transfer_plan_ == nullptr || Done()) {
-      return absl::nullopt;
+      return std::nullopt;
     }
     return transfer_plan_;
   }
@@ -655,6 +656,7 @@ void ReshardReceiveSession::ReleaseStaging() {
 }
 
 void ReshardReceiveSession::FinishLocked(const absl::Status& status) {
+  if (done_) return;
   if (!status.ok() && status_.ok()) {
     status_ = status;
   }
@@ -662,7 +664,7 @@ void ReshardReceiveSession::FinishLocked(const absl::Status& status) {
   draining_ = true;
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
-  if (in_flight_ == 0 && !done_) {
+  if (in_flight_ == 0) {
     ReleaseStagingLocked();
     done_ = true;
   }

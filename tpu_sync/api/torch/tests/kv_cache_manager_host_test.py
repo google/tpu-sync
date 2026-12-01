@@ -181,6 +181,55 @@ class KVCacheManagerHostTest(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "no active PJRT client"):
       manager.experimental_map_shared_memory(4096, 4096, page_nbytes=0)
 
+  def test_cancel_and_settled_receive_and_send_surface(self):
+    # pylint: disable=g-import-not-at-top
+    from tpu_sync.frameworks.torch import _tpu_raiden_host
+    # pylint: enable=g-import-not-at-top
+
+    self.assertTrue(kv_cache_manager.SUPPORTS_CANCEL_RECEIVE)
+    self.assertTrue(kv_cache_manager.SUPPORTS_CANCEL_SEND)
+    self.assertTrue(kv_cache_manager.KVCacheManager.SUPPORTS_CANCEL_RECEIVE)
+    self.assertTrue(kv_cache_manager.KVCacheManager.SUPPORTS_CANCEL_SEND)
+    self.assertTrue(_tpu_raiden_host.SUPPORTS_CANCEL_RECEIVE)
+    self.assertTrue(_tpu_raiden_host.SUPPORTS_CANCEL_SEND)
+    self.assertTrue(_tpu_raiden_host.KVCacheManager.SUPPORTS_CANCEL_RECEIVE)
+    self.assertTrue(_tpu_raiden_host.KVCacheManager.SUPPORTS_CANCEL_SEND)
+
+    manager = kv_cache_manager.KVCacheManager.create_host_only_for_testing(
+        num_layers=1,
+        num_shards=1,
+        slice_byte_size=128,
+        node_id=7,
+        host_blocks=4,
+        parallelism=1,
+    )
+
+    # Unknown UUIDs never error and report settled=True immediately.
+    self.assertTrue(manager.is_receive_settled(9101))
+    self.assertTrue(manager.cancel_receive(9101))
+    self.assertTrue(manager.is_receive_settled(9101))
+    with self.assertRaisesRegex(RuntimeError, "was cancelled"):
+      manager.register_active_plan(9101, b"", is_sender=False)
+    self.assertTrue(manager.is_send_settled(9201))
+    self.assertTrue(manager.cancel_send(9201))
+    self.assertTrue(manager.is_send_settled(9201))
+
+    # Direct native _tpu_raiden_host.KVCacheManager exposes the same surface.
+    raw_host = _tpu_raiden_host.KVCacheManager(
+        num_layers=1,
+        num_shards=1,
+        slice_byte_size=128,
+        node_id=8,
+        host_blocks_to_allocate=2,
+        parallelism=1,
+    )
+    self.assertTrue(raw_host.SUPPORTS_CANCEL_RECEIVE)
+    self.assertTrue(raw_host.SUPPORTS_CANCEL_SEND)
+    self.assertTrue(raw_host.is_receive_settled(9301))
+    self.assertTrue(raw_host.cancel_receive(9301))
+    self.assertTrue(raw_host.is_send_settled(9302))
+    self.assertTrue(raw_host.cancel_send(9302))
+
   def test_peregrine_transfer_address_reflects_peregrine_enablement(self):
     with mock.patch.dict(os.environ, {}, clear=False):
       os.environ.pop("TPU_RAIDEN_ENABLE_PEREGRINE", None)

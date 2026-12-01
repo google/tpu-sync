@@ -40,7 +40,6 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
@@ -60,6 +59,7 @@
 #include "tpu_sync/kv_cache/reshard_send_session.h"
 #include "tpu_sync/kv_cache/transfer_receive_session.h"
 #include "tpu_sync/kv_cache/transfer_send_session.h"
+#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/peer_endpoint.h"
 #include "tpu_sync/transport/transfer_session.h"
 
@@ -134,6 +134,16 @@ std::string DescribeFailure(absl::string_view req_id,
   return line;
 }
 
+bool HasActiveSubPlan(
+    absl::Span<const std::shared_ptr<TransferSession>> sub_sessions) {
+  for (const std::shared_ptr<TransferSession>& sub_session : sub_sessions) {
+    if (sub_session != nullptr && !sub_session->Done()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 TransferDetails DetailsFromStatus(const absl::Status& status) {
@@ -145,9 +155,40 @@ TransferDetails DetailsFromStatus(const absl::Status& status) {
   return details;
 }
 
+bool KVCacheManagerWithTransfer::IsReceiveSessionEntry(
+    const SessionEntry& entry) {
+  return entry.role == SessionRole::kPoolReshardReceive ||
+         (entry.role == SessionRole::kTransfer &&
+          std::dynamic_pointer_cast<TransferReceiveSession>(entry.session) !=
+              nullptr);
+}
+
+bool KVCacheManagerWithTransfer::IsSendSessionEntry(const SessionEntry& entry) {
+  return entry.role == SessionRole::kPoolReshardSend ||
+         (entry.role == SessionRole::kTransfer &&
+          std::dynamic_pointer_cast<TransferSendSession>(entry.session) !=
+              nullptr);
+}
+
+uint64_t KVCacheManagerWithTransfer::ResolvePoolReshardRootUuidLocked(
+    const ::tpu_sync::rpc::StartTransferRequest& plan) const {
+  if (plan.root_uuid() > 0) {
+    return static_cast<uint64_t>(plan.root_uuid());
+  }
+  const uint64_t plan_uuid = static_cast<uint64_t>(plan.uuid());
+  if (plan.sub_plan_count() <= 1 || plan.sub_plan_index() <= 0) {
+    return plan_uuid;
+  }
+  if (auto it = sub_plan_chains_.find(plan.req_id());
+      it != sub_plan_chains_.end() && it->second.root_uuid != 0) {
+    return it->second.root_uuid;
+  }
+  return plan_uuid;
+}
+
 void KVCacheManagerWithTransfer::NoteSubPlanRegisteredLocked(
     const std::string& req_id, const std::shared_ptr<TransferSession>& session,
-    int32_t sub_plan_index, int32_t sub_plan_count) {
+    int32_t sub_plan_index, int32_t sub_plan_count, uint64_t root_uuid) {
   if (sub_plan_count <= 1 || sub_plan_index < 0) {
     sub_plan_chains_.erase(req_id);
     return;
@@ -172,6 +213,9 @@ void KVCacheManagerWithTransfer::NoteSubPlanRegisteredLocked(
     }
     progress = SubPlanChainProgress{};
     progress.anchored = true;
+    progress.root_uuid = root_uuid;
+  } else if (progress.root_uuid == 0 && root_uuid != 0) {
+    progress.root_uuid = root_uuid;
   }
   const size_t needed_size = std::max<size_t>(
       progress.sub_sessions.size(),
@@ -220,17 +264,29 @@ void KVCacheManagerWithTransfer::RecordPoolReshardTerminalLocked(
   if (progress.failed || progress.completed) {
     return;  // the request's terminal was already reported
   }
-  if (!status.ok()) {
-    progress.failed = true;
-    failed_recving_.insert(req_id);
+  if (!status.ok() && !progress.pending_failure.has_value()) {
     TransferDetails details = DetailsFromStatus(status);
     details.reason = absl::StrCat("sub-plan ", sub_plan_index, " of ",
                                   sub_plan_count, ": ", status.message());
-    transfer_details_[req_id] = std::move(details);
+    progress.pending_failure = std::move(details);
+    progress.pending_failure_index = sub_plan_index;
     LOG(WARNING) << "Pool reshard " << (is_recv ? "receive" : "send")
                  << " req_id=" << req_id << " failed at sub-plan "
                  << sub_plan_index << " of " << sub_plan_count << ": "
                  << status;
+  }
+  if (progress.pending_failure.has_value()) {
+    if (HasActiveSubPlan(progress.sub_sessions)) {
+      VLOG(1) << "Pool reshard " << (is_recv ? "receive" : "send")
+              << " req_id=" << req_id << " deferring failure from sub-plan "
+              << progress.pending_failure_index << " of " << sub_plan_count
+              << " while a sibling sub-plan is still active";
+      return;
+    }
+    progress.failed = true;
+    failed_recving_.insert(req_id);
+    transfer_details_[req_id] = *std::move(progress.pending_failure);
+    progress.pending_failure.reset();
     return;
   }
   size_t settled_count = 0;
@@ -258,6 +314,17 @@ void KVCacheManagerWithTransfer::SweepSubPlanChainsLocked(
       std::chrono::duration<double>(timeout_s_));
   for (auto it = sub_plan_chains_.begin(); it != sub_plan_chains_.end();) {
     SubPlanChainProgress& progress = it->second;
+    if (!progress.failed && !progress.completed &&
+        progress.pending_failure.has_value() &&
+        !HasActiveSubPlan(progress.sub_sessions)) {
+      failed_recving_.insert(it->first);
+      transfer_details_[it->first] = *std::move(progress.pending_failure);
+      progress.pending_failure.reset();
+      progress.failed = true;
+      progress.last_activity = now;
+      ++it;
+      continue;
+    }
     if (now - progress.last_activity <= stall) {
       ++it;
       continue;
@@ -576,8 +643,8 @@ int64_t KVCacheManagerWithTransfer::NotifyForRead(
       return 0;
     }
     if (!sessions_
-             .try_emplace(uuid,
-                          SessionEntry{session, req_id, SessionRole::kTransfer})
+             .try_emplace(uuid, SessionEntry{session, req_id,
+                                             SessionRole::kTransfer, uuid})
              .second) {
       throw std::runtime_error(
           absl::StrCat("NotifyForRead rejected duplicate uuid=", uuid,
@@ -604,7 +671,8 @@ int64_t KVCacheManagerWithTransfer::NotifyForRead(
 
 absl::Status KVCacheManagerWithTransfer::EmplaceRecvSessionLocked(
     uint64_t uuid, absl::string_view req_id,
-    const std::shared_ptr<TransferReceiveSession>& session) {
+    const std::shared_ptr<TransferReceiveSession>& session,
+    uint64_t root_uuid) {
   if (auto existing = sessions_.find(uuid); existing != sessions_.end()) {
     if (auto recv = std::dynamic_pointer_cast<TransferReceiveSession>(
             existing->second.session);
@@ -615,9 +683,11 @@ absl::Status KVCacheManagerWithTransfer::EmplaceRecvSessionLocked(
   }
   // try_emplace leaves session untouched on a duplicate. Callers rely on that
   // guarantee to release staging owned by the rejected session.
+  const uint64_t effective_root_uuid = root_uuid == 0 ? uuid : root_uuid;
   if (!sessions_
-           .try_emplace(uuid, SessionEntry{session, std::string(req_id),
-                                           SessionRole::kTransfer})
+           .try_emplace(
+               uuid, SessionEntry{session, std::string(req_id),
+                                  SessionRole::kTransfer, effective_root_uuid})
            .second) {
     return absl::AlreadyExistsError(
         absl::StrCat("Receive with UUID ", uuid, " is already registered"));
@@ -633,6 +703,13 @@ absl::Status KVCacheManagerWithTransfer::RegisterActivePlan(
   std::shared_ptr<TransferSession> registered;
   {
     absl::MutexLock lock(mu_);
+    const uint64_t root_uuid = request.root_uuid() > 0
+                                   ? static_cast<uint64_t>(request.root_uuid())
+                                   : uuid;
+    if (!is_sender && PoolReshardRecvCancelledLocked(uuid, root_uuid)) {
+      return absl::CancelledError(
+          absl::StrCat("Receive plan for UUID ", uuid, " was cancelled"));
+    }
     auto existing = sessions_.find(uuid);
     if ((existing != sessions_.end() &&
          existing->second.session->plan().has_value()) ||
@@ -667,9 +744,9 @@ absl::Status KVCacheManagerWithTransfer::RegisterActivePlan(
       }
       registered = send_session;
       // The incumbent was retired under this lock, so the insert cannot fail.
-      (void)sessions_.try_emplace(uuid,
-                                  SessionEntry{std::move(send_session), req_id,
-                                               SessionRole::kTransfer});
+      (void)sessions_.try_emplace(
+          uuid, SessionEntry{std::move(send_session), req_id,
+                             SessionRole::kTransfer, root_uuid});
     } else {
       ABSL_ASSIGN_OR_RETURN(
           std::shared_ptr<TransferReceiveSession> recv_session,
@@ -681,7 +758,7 @@ absl::Status KVCacheManagerWithTransfer::RegisterActivePlan(
                                    &retired_pool_staging);
       }
       absl::Status inserted =
-          EmplaceRecvSessionLocked(uuid, req_id, recv_session);
+          EmplaceRecvSessionLocked(uuid, req_id, recv_session, root_uuid);
       if (!inserted.ok()) {
         return inserted;
       }
@@ -712,6 +789,10 @@ absl::Status KVCacheManagerWithTransfer::RegisterRecv(
   std::shared_ptr<TransferReceiveSession> recv_session;
   {
     absl::MutexLock lock(mu_);
+    if (PoolReshardRecvCancelledLocked(uuid)) {
+      return absl::CancelledError(
+          absl::StrCat("Receive for UUID ", uuid, " was cancelled"));
+    }
     ASSIGN_OR_RETURN(
         recv_session,
         TransferReceiveSession::Create(
@@ -739,10 +820,12 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardPush(
   });
   bool retired_push_progress = false;
   bool retired_pool_staging = false;
+  uint64_t root_uuid = 0;
   {
     absl::MutexLock lock(mu_);
+    root_uuid = ResolvePoolReshardRootUuidLocked(plan);
     // The cancel can arrive before a delayed start.
-    if (PoolReshardSendCancelledLocked(plan.uuid())) {
+    if (PoolReshardSendCancelledLocked(plan.uuid(), root_uuid)) {
       return absl::CancelledError(
           absl::StrCat("pool reshard send UUID was cancelled: ", plan.uuid()));
     }
@@ -754,7 +837,8 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardPush(
           absl::StrCat("pool reshard send UUID already active: ", plan.uuid()));
     }
     // A second start of this send must not run beside the first.
-    if (!pending_pool_reshard_sends_.insert(plan.uuid()).second) {
+    if (!pending_pool_reshard_sends_.try_emplace(plan.uuid(), root_uuid)
+             .second) {
       return absl::AlreadyExistsError(
           absl::StrCat("pool reshard send UUID already active: ", plan.uuid()));
     }
@@ -780,16 +864,17 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardPush(
                                plan));
   {
     absl::MutexLock lock(mu_);
+    root_uuid = ResolvePoolReshardRootUuidLocked(plan);
     // Cancelled while it was being set up.
-    if (PoolReshardSendCancelledLocked(plan.uuid())) {
+    if (PoolReshardSendCancelledLocked(plan.uuid(), root_uuid)) {
       return absl::CancelledError(
           "pool reshard send cancelled while it was being started");
     }
     pending_pool_reshard_sends_.erase(plan.uuid());
-    sessions_[plan.uuid()] =
-        SessionEntry{state, plan.req_id(), SessionRole::kPoolReshardSend};
+    sessions_[plan.uuid()] = SessionEntry{
+        state, plan.req_id(), SessionRole::kPoolReshardSend, root_uuid};
     NoteSubPlanRegisteredLocked(plan.req_id(), state, plan.sub_plan_index(),
-                                plan.sub_plan_count());
+                                plan.sub_plan_count(), root_uuid);
   }
   // The session owns the uuid now.
   std::move(clear_pending).Cancel();
@@ -806,10 +891,12 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardRegisterRecv(
   });
   bool retired_push_progress = false;
   bool retired_pool_staging = false;
+  uint64_t root_uuid = 0;
   {
     absl::MutexLock lock(mu_);
+    root_uuid = ResolvePoolReshardRootUuidLocked(plan);
     // The cancel can arrive before a delayed prepare.
-    if (PoolReshardRecvCancelledLocked(plan.uuid())) {
+    if (PoolReshardRecvCancelledLocked(plan.uuid(), root_uuid)) {
       return absl::CancelledError(
           absl::StrCat("pool reshard recv UUID was cancelled: ", plan.uuid()));
     }
@@ -820,7 +907,8 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardRegisterRecv(
       return absl::AlreadyExistsError(
           absl::StrCat("pool reshard recv UUID already active: ", plan.uuid()));
     }
-    if (!pending_pool_reshard_recvs_.insert(plan.uuid()).second) {
+    if (!pending_pool_reshard_recvs_.try_emplace(plan.uuid(), root_uuid)
+             .second) {
       return absl::AlreadyExistsError(
           absl::StrCat("pool reshard recv UUID already active: ", plan.uuid()));
     }
@@ -845,14 +933,16 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardRegisterRecv(
   bool cancelled = false;
   {
     absl::MutexLock lock(mu_);
-    cancelled = PoolReshardRecvCancelledLocked(plan.uuid());
+    root_uuid = ResolvePoolReshardRootUuidLocked(plan);
+    cancelled = PoolReshardRecvCancelledLocked(plan.uuid(), root_uuid);
     if (!cancelled) {
       pending_pool_reshard_recvs_.erase(plan.uuid());
-      sessions_[plan.uuid()] = SessionEntry{recv_session, plan.req_id(),
-                                            SessionRole::kPoolReshardReceive};
+      sessions_[plan.uuid()] =
+          SessionEntry{recv_session, plan.req_id(),
+                       SessionRole::kPoolReshardReceive, root_uuid};
       NoteSubPlanRegisteredLocked(plan.req_id(), recv_session,
-                                  plan.sub_plan_index(),
-                                  plan.sub_plan_count());
+                                  plan.sub_plan_index(), plan.sub_plan_count(),
+                                  root_uuid);
     }
   }
   if (cancelled) {
@@ -909,17 +999,248 @@ bool KVCacheManagerWithTransfer::CancelPoolReshardSend(uint64_t uuid) {
   return session->Done();
 }
 
-bool KVCacheManagerWithTransfer::PoolReshardRecvCancelledLocked(
+void KVCacheManagerWithTransfer::RecordCancelledRecvUuidLocked(uint64_t uuid) {
+  if (!cancelled_recv_uuids_.insert(uuid).second) return;
+  cancelled_recv_uuid_order_.push_back(uuid);
+  while (cancelled_recv_uuid_order_.size() > kMaxCancelledRecvUuids) {
+    cancelled_recv_uuids_.erase(cancelled_recv_uuid_order_.front());
+    cancelled_recv_uuid_order_.pop_front();
+  }
+}
+
+void KVCacheManagerWithTransfer::RecordCancelledSendUuidLocked(uint64_t uuid) {
+  if (!cancelled_send_uuids_.insert(uuid).second) return;
+  cancelled_send_uuid_order_.push_back(uuid);
+  while (cancelled_send_uuid_order_.size() > kMaxCancelledSendUuids) {
+    cancelled_send_uuids_.erase(cancelled_send_uuid_order_.front());
+    cancelled_send_uuid_order_.pop_front();
+  }
+}
+
+absl::StatusOr<bool> KVCacheManagerWithTransfer::CancelReceiveAndCheckSettled(
     uint64_t uuid) {
+  std::vector<std::pair<uint64_t, std::shared_ptr<TransferSession>>> sessions;
+  bool pending = false;
+  bool other_role_holds_uuid = false;
+  {
+    absl::MutexLock lock(mu_);
+    RecordCancelledRecvUuidLocked(uuid);
+    for (const auto& [pending_uuid, pending_root_uuid] :
+         pending_pool_reshard_recvs_) {
+      if (pending_uuid == uuid ||
+          (pending_root_uuid != 0 && pending_root_uuid == uuid)) {
+        pending = true;
+        break;
+      }
+    }
+    for (const auto& [session_uuid, entry] : sessions_) {
+      const bool matches_root = entry.root_uuid != 0 && entry.root_uuid == uuid;
+      if (session_uuid != uuid && !matches_root) {
+        continue;
+      }
+      if (IsReceiveSessionEntry(entry)) {
+        sessions.emplace_back(session_uuid, entry.session);
+      } else if (session_uuid == uuid) {
+        other_role_holds_uuid = true;
+      }
+    }
+  }
+  for (const auto& [session_uuid, session] : sessions) {
+    (void)session_uuid;
+    if (!session->Done()) {
+      session->Finish(absl::CancelledError("Receive cancelled by caller"));
+    }
+  }
+  bool all_done = true;
+  std::vector<uint64_t> retired_push_progress_uuids;
+  std::vector<uint64_t> retired_pool_staging_uuids;
+  if (!sessions.empty()) {
+    absl::MutexLock lock(mu_);
+    for (const auto& [session_uuid, session] : sessions) {
+      if (!session->Done()) {
+        all_done = false;
+        continue;
+      }
+      auto it = sessions_.find(session_uuid);
+      if (it == sessions_.end() || it->second.session != session) {
+        continue;
+      }
+      bool retired_push_progress = false;
+      bool retired_pool_staging = false;
+      if (RetireSettledSessionLocked(it, &retired_push_progress,
+                                     &retired_pool_staging)) {
+        if (retired_push_progress) {
+          retired_push_progress_uuids.push_back(session_uuid);
+        }
+        if (retired_pool_staging) {
+          retired_pool_staging_uuids.push_back(session_uuid);
+        }
+      }
+    }
+  }
+  if (auto* transport = base_->transport_server()) {
+    for (uint64_t session_uuid : retired_push_progress_uuids) {
+      transport->ForgetPushProgress(session_uuid);
+    }
+  }
+  for (uint64_t session_uuid : retired_pool_staging_uuids) {
+    base_->ReleasePoolStagingLeases(session_uuid);
+  }
+  if (!pending && all_done && sessions.empty() && !other_role_holds_uuid) {
+    base_->ReleasePoolStagingLeases(uuid);
+  }
+  return !pending && all_done;
+}
+
+bool KVCacheManagerWithTransfer::IsReceiveSettled(uint64_t uuid) const {
+  absl::MutexLock lock(mu_);
+  for (const auto& [pending_uuid, pending_root_uuid] :
+       pending_pool_reshard_recvs_) {
+    if (pending_uuid == uuid ||
+        (pending_root_uuid != 0 && pending_root_uuid == uuid)) {
+      return false;
+    }
+  }
+  for (const auto& [session_uuid, entry] : sessions_) {
+    const bool matches_root = entry.root_uuid != 0 && entry.root_uuid == uuid;
+    if (session_uuid != uuid && !matches_root) {
+      continue;
+    }
+    if (IsReceiveSessionEntry(entry) && !entry.session->Done()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+absl::StatusOr<bool> KVCacheManagerWithTransfer::CancelSendAndCheckSettled(
+    uint64_t uuid) {
+  std::vector<std::pair<uint64_t, std::shared_ptr<TransferSession>>> sessions;
+  bool pending = false;
+  bool other_role_holds_uuid = false;
+  {
+    absl::MutexLock lock(mu_);
+    RecordCancelledSendUuidLocked(uuid);
+    for (const auto& [pending_uuid, pending_root_uuid] :
+         pending_pool_reshard_sends_) {
+      if (pending_uuid == uuid ||
+          (pending_root_uuid != 0 && pending_root_uuid == uuid)) {
+        pending = true;
+        break;
+      }
+    }
+    for (const auto& [session_uuid, entry] : sessions_) {
+      const bool matches_root = entry.root_uuid != 0 && entry.root_uuid == uuid;
+      if (session_uuid != uuid && !matches_root) {
+        continue;
+      }
+      if (IsSendSessionEntry(entry)) {
+        sessions.emplace_back(session_uuid, entry.session);
+      } else if (session_uuid == uuid) {
+        other_role_holds_uuid = true;
+      }
+    }
+  }
+  for (const auto& [session_uuid, session] : sessions) {
+    (void)session_uuid;
+    if (!session->Done()) {
+      session->Finish(absl::CancelledError("Send cancelled by caller"));
+    }
+  }
+  bool all_done = true;
+  std::vector<uint64_t> retired_push_progress_uuids;
+  std::vector<uint64_t> retired_pool_staging_uuids;
+  if (!sessions.empty()) {
+    absl::MutexLock lock(mu_);
+    for (const auto& [session_uuid, session] : sessions) {
+      if (!session->Done()) {
+        all_done = false;
+        continue;
+      }
+      auto it = sessions_.find(session_uuid);
+      if (it == sessions_.end() || it->second.session != session) {
+        continue;
+      }
+      bool retired_push_progress = false;
+      bool retired_pool_staging = false;
+      if (RetireSettledSessionLocked(it, &retired_push_progress,
+                                     &retired_pool_staging)) {
+        if (retired_push_progress) {
+          retired_push_progress_uuids.push_back(session_uuid);
+        }
+        if (retired_pool_staging) {
+          retired_pool_staging_uuids.push_back(session_uuid);
+        }
+      }
+    }
+  }
+  if (auto* transport = base_->transport_server()) {
+    for (uint64_t session_uuid : retired_push_progress_uuids) {
+      transport->ForgetPushProgress(session_uuid);
+    }
+  }
+  for (uint64_t session_uuid : retired_pool_staging_uuids) {
+    base_->ReleasePoolStagingLeases(session_uuid);
+  }
+  if (!pending && all_done && sessions.empty() && !other_role_holds_uuid) {
+    base_->ReleasePoolStagingLeases(uuid);
+  }
+  return !pending && all_done;
+}
+
+bool KVCacheManagerWithTransfer::IsSendSettled(uint64_t uuid) const {
+  absl::MutexLock lock(mu_);
+  for (const auto& [pending_uuid, pending_root_uuid] :
+       pending_pool_reshard_sends_) {
+    if (pending_uuid == uuid ||
+        (pending_root_uuid != 0 && pending_root_uuid == uuid)) {
+      return false;
+    }
+  }
+  for (const auto& [session_uuid, entry] : sessions_) {
+    const bool matches_root = entry.root_uuid != 0 && entry.root_uuid == uuid;
+    if (session_uuid != uuid && !matches_root) {
+      continue;
+    }
+    if (IsSendSessionEntry(entry) && !entry.session->Done()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool KVCacheManagerWithTransfer::PoolReshardRecvCancelledLocked(
+    uint64_t uuid) const {
+  if (cancelled_recv_uuids_.contains(uuid)) {
+    return true;
+  }
   auto it = cancelled_pool_reshard_recvs_.find(uuid);
   return it != cancelled_pool_reshard_recvs_.end() &&
          std::chrono::steady_clock::now() < it->second;
 }
 
-bool KVCacheManagerWithTransfer::PoolReshardSendCancelledLocked(uint64_t uuid) {
+bool KVCacheManagerWithTransfer::PoolReshardRecvCancelledLocked(
+    uint64_t uuid, uint64_t root_uuid) const {
+  return PoolReshardRecvCancelledLocked(uuid) ||
+         (root_uuid != 0 && root_uuid != uuid &&
+          PoolReshardRecvCancelledLocked(root_uuid));
+}
+
+bool KVCacheManagerWithTransfer::PoolReshardSendCancelledLocked(
+    uint64_t uuid) const {
+  if (cancelled_send_uuids_.contains(uuid)) {
+    return true;
+  }
   auto it = cancelled_pool_reshard_sends_.find(uuid);
   return it != cancelled_pool_reshard_sends_.end() &&
          std::chrono::steady_clock::now() < it->second;
+}
+
+bool KVCacheManagerWithTransfer::PoolReshardSendCancelledLocked(
+    uint64_t uuid, uint64_t root_uuid) const {
+  return PoolReshardSendCancelledLocked(uuid) ||
+         (root_uuid != 0 && root_uuid != uuid &&
+          PoolReshardSendCancelledLocked(root_uuid));
 }
 
 absl::Status KVCacheManagerWithTransfer::UnregisterActivePlan(uint64_t uuid) {

@@ -192,11 +192,14 @@ tpu_sync::rpc::StartTransferRequest BuildStartTransferForTarget(
   // Python assigns transfer_plan.skip_d2h unconditionally, which marks the
   // optional field present even when false — mirror that for G1.
   start_req.set_skip_d2h(plan.skip_d2h);
-  // Sub-transfer chain position (both zero for a single-plan request, so
+  // Sub-transfer chain position (all zero for a single-plan request, so
   // the legacy wire bytes are unchanged).
   if (plan.sub_plan_count > 1) {
     start_req.set_sub_plan_index(plan.sub_plan_index);
     start_req.set_sub_plan_count(plan.sub_plan_count);
+    if (plan.root_uuid > 0) {
+      start_req.set_root_uuid(plan.root_uuid);
+    }
   }
   // Pool plans leave skip_tiling empty: absent map on the wire.
 
@@ -813,6 +816,7 @@ absl::Status ReshardCoordinator::RunSubPlan(
   if (chained) {
     plan.sub_plan_index = index;
     plan.sub_plan_count = ctx->chain.count;
+    plan.root_uuid = uuid;
   }
   const int64_t plan_build_end_ns = MonotonicNs();
 

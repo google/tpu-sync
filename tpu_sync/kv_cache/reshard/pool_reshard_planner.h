@@ -113,9 +113,11 @@ struct PoolReshardPlan {
                   RequestBlockRegistry::RaidenIdLess>
       receiver_addrs;
   // Position in the request's sub-transfer chain (StartTransferRequest
-  // sub_plan_index / sub_plan_count); both zero for a single-plan request.
+  // sub_plan_index / sub_plan_count / root_uuid); all zero for a single-plan
+  // request.
   int32_t sub_plan_index = 0;
   int32_t sub_plan_count = 0;
+  int64_t root_uuid = 0;
 };
 
 // Inputs to the plan build, mirroring _build_pool_reshard_plan's keyword

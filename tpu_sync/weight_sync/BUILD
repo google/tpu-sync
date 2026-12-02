@@ -433,6 +433,45 @@ py_test(
 )
 
 cc_library(
+    name = "weight_transfer_spec",
+    hdrs = ["weight_transfer_spec.h"],
+    features = ["-use_header_modules"],
+    deps = ["//tpu_sync/rpc:raiden_service_cc_proto"],
+)
+
+cc_library(
+    name = "weight_transfer_controller_client",
+    srcs = ["weight_transfer_controller_client.cc"],
+    hdrs = ["weight_transfer_controller_client.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "weight_transfer_controller_client_test",
+    srcs = ["weight_transfer_controller_client_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "weight_receive_session",
     srcs = ["weight_receive_session.cc"],
     hdrs = ["weight_receive_session.h"],

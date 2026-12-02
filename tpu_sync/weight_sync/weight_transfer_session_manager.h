@@ -1,0 +1,123 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_SESSION_MANAGER_H_
+#define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_SESSION_MANAGER_H_
+
+#include <chrono>  // NOLINT(build/c++11)
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <vector>
+
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/optional.h"
+#include "absl/types/span.h"
+#include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
+#include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
+#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
+
+namespace tpu_raiden::weight_sync {
+
+enum class WeightTransferSessionType {
+  kPushSend,
+  kPullSend,
+  kPushReceive,
+  kPullReceive,
+};
+
+// Creation options for WeightTransferSessionManager::CreateSession().
+// TODO(justinlu): Simplify WeightTransferSessionOptions instead of combining
+// send-only and receive-only fields in a single flat struct.
+struct WeightTransferSessionOptions {
+  std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::time_point::max();
+
+  // Send-only (kPushSend, kPullSend).
+  std::shared_ptr<const void> host_buffer_owner = nullptr;
+  std::function<tsl::Future<>(size_t major_dimension_idx)>
+      data_ready_future_provider = nullptr;
+
+  // Receive-only (kPushReceive, kPullReceive).
+  std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
+  // Required for kPullReceive; non-owning and must outlive the session.
+  WeightTransferControllerClient* controller_client = nullptr;
+};
+
+// Manages weight transfer sessions keyed by caller-provided session_id, while
+// transfer uuid (from WeightTransferSpec) identifies the overall transfer
+// across hops. Enforces at most one ongoing transfer (active_transfer_uuid_)
+// and at most one active receive session within it (to avoid host staging
+// buffer collisions), while allowing multiple concurrent send sessions for the
+// same transfer (supporting weight relay). Thread-safe.
+class WeightTransferSessionManager {
+ public:
+  using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
+      uint64_t buffer_id, uint32_t shard_id)>;
+
+  // |client| (required for push-send/pull-receive) and optional |delegate|
+  // (registers passive kPushReceive and kPullSend sessions by transfer uuid)
+  // are non-owning and must outlive this manager.
+  WeightTransferSessionManager(GrpcTransportClient* client,
+                               WeightGrpcTransportDelegate* delegate,
+                               HostBufferProvider host_buffer_provider);
+
+  // Cancels, drains, and unregisters all active sessions.
+  ~WeightTransferSessionManager();
+
+  WeightTransferSessionManager(const WeightTransferSessionManager&) = delete;
+  WeightTransferSessionManager& operator=(const WeightTransferSessionManager&) =
+      delete;
+
+  absl::Status CreateSession(uint64_t session_id,
+                             WeightTransferSessionType type,
+                             const std::vector<WeightTransferSpec>& specs,
+                             WeightTransferSessionOptions options = {});
+
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> GetSession(
+      uint64_t session_id) const;
+
+  absl::Status DeleteSession(uint64_t session_id,
+                             const absl::Status& status = absl::CancelledError(
+                                 "Session deleted by manager"));
+
+ private:
+  void GarbageCollectSessions() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+  GrpcTransportClient* const client_;
+  WeightGrpcTransportDelegate* const delegate_;
+  HostBufferProvider host_buffer_provider_;
+
+  mutable absl::Mutex mu_;
+  // Non-null while a transfer is ongoing; absl::nullopt means safe to start a
+  // new transfer.
+  absl::optional<uint64_t> active_transfer_uuid_ ABSL_GUARDED_BY(mu_);
+  // Non-null while a receive session is active; absl::nullopt means safe to
+  // start a new receive session.
+  absl::optional<uint64_t> active_receive_session_id_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<uint64_t, std::shared_ptr<::tpu_raiden::TransferSession>>
+      sessions_ ABSL_GUARDED_BY(mu_);
+};
+
+}  // namespace tpu_raiden::weight_sync
+
+#endif  // THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_SESSION_MANAGER_H_

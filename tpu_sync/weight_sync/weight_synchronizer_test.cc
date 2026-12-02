@@ -171,7 +171,7 @@ TEST_F(WeightSynchronizerTest, PushWeightsHeterogeneousCorrectness) {
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
 
-  std::string source_peer =
+  [[maybe_unused]] std::string source_peer =
       "localhost:" + std::to_string(*ws_source->local_port());
   std::string dest_peer = "localhost:" + std::to_string(*ws_dest->local_port());
 

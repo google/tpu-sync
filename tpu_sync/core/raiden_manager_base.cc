@@ -165,8 +165,22 @@ void RaidenManagerBase::StopTransportServer() {
   server.reset();
 }
 
-// Registers each unique allocated `layers_` buffer with Peregrine, rolling back
-// only newly registered buffers if any registration fails. Releases
+std::vector<std::pair<const uint8_t*, size_t>>
+RaidenManagerBase::GetStagingHostMemoryRegions() const {
+  std::vector<std::pair<const uint8_t*, size_t>> regions;
+  for (size_t l = 0; l < layers_.size(); ++l) {
+    for (const ShardBufferInfoBase& shard : layers_[l].shards) {
+      if (shard.host_ptr == nullptr || shard.host_size == 0) {
+        continue;
+      }
+      regions.emplace_back(shard.host_ptr, shard.host_size);
+    }
+  }
+  return regions;
+}
+
+// Registers each unique allocated host memory region with Peregrine, rolling
+// back only newly registered regions if any registration fails. Releases
 // `server_init_mu_` before calling into `server` so transport callbacks that
 // acquire `server_init_mu_` cannot ABBA deadlock.
 absl::Status RaidenManagerBase::RegisterStagingHostBuffers() {
@@ -182,28 +196,26 @@ absl::Status RaidenManagerBase::RegisterStagingHostBuffers() {
   if (server == nullptr || server->peregrine_local_port() == 0) {
     return absl::OkStatus();
   }
-  // Collect unique `(host_ptr, max_host_size)` pairs across `layers_` in
-  // deterministic layer/shard order before registering, so if multiple shards
-  // share a base pointer with different sizes the largest span is registered.
+  // Deduplicate by `host_ptr` (keeping the largest span if a base pointer
+  // appears more than once) so subclasses returning duplicate base addresses
+  // never trigger `AlreadyExistsError` in `RegisterMemory()`.
   std::vector<std::pair<const uint8_t*, size_t>> to_register;
-  for (size_t l = 0; l < layers_.size(); ++l) {
-    for (const ShardBufferInfoBase& shard : layers_[l].shards) {
-      if (shard.host_ptr == nullptr || shard.host_size == 0 ||
-          absl::c_linear_search(registered_host_buffers_, shard.host_ptr)) {
-        continue;
-      }
-      auto existing =
-          absl::c_find_if(to_register, [&](const auto& entry) {
-            return entry.first == shard.host_ptr;
-          });
-      if (existing != to_register.end()) {
-        existing->second = std::max(existing->second, shard.host_size);
-      } else {
-        to_register.emplace_back(shard.host_ptr, shard.host_size);
-      }
+  for (const auto& [host_ptr, host_size] : GetStagingHostMemoryRegions()) {
+    if (host_ptr == nullptr || host_size == 0 ||
+        absl::c_linear_search(registered_host_buffers_, host_ptr)) {
+      continue;
+    }
+    auto existing = absl::c_find_if(to_register, [&](const auto& entry) {
+      return entry.first == host_ptr;
+    });
+    if (existing != to_register.end()) {
+      existing->second = std::max(existing->second, host_size);
+    } else {
+      to_register.emplace_back(host_ptr, host_size);
     }
   }
   const size_t initial_count = registered_host_buffers_.size();
+  size_t registered_bytes = 0;
   for (const auto& [host_ptr, host_size] : to_register) {
     absl::Status status =
         server->RegisterMemory(const_cast<uint8_t*>(host_ptr), host_size);
@@ -221,6 +233,12 @@ absl::Status RaidenManagerBase::RegisterStagingHostBuffers() {
       return status;
     }
     registered_host_buffers_.push_back(host_ptr);
+    registered_bytes += host_size;
+  }
+  if (!to_register.empty()) {
+    LOG(INFO) << "Registered " << to_register.size()
+              << " staging host memory region(s) (" << registered_bytes
+              << " bytes) with Peregrine";
   }
   return absl::OkStatus();
 }
@@ -530,6 +548,7 @@ void RaidenManagerBase::SetExternalHostPointers(
       }
     }
   }
+  OnExternalHostPointersSet();
   CHECK_OK(RegisterStagingHostBuffers());
 }
 

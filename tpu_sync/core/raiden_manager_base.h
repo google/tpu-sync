@@ -265,6 +265,18 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   // rebind live DMA memory.
   absl::Status UnregisterStagingHostBuffers();
 
+  // Returns the `(ptr, size)` host memory regions to register with Peregrine
+  // (deduplicated by `RegisterStagingHostBuffers()`). Defaults to collecting
+  // all non-empty `(host_ptr, host_size)` pairs across `layers_`; subclasses
+  // backed by consolidated slabs override this to return one region per slab
+  // instead of one per `(layer, shard)`.
+  virtual std::vector<std::pair<const uint8_t*, size_t>>
+  GetStagingHostMemoryRegions() const;
+
+  // Hook invoked by SetExternalHostPointers() after `layers_` pointers have
+  // been replaced and before RegisterStagingHostBuffers() re-registers them.
+  virtual void OnExternalHostPointersSet() {}
+
   // Protects `server_` transitions in InitTransportServer() and
   // StopTransportServer() and the teardown-safe accessors below.
   //

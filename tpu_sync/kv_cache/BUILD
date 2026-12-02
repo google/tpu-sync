@@ -203,6 +203,48 @@ cc_test(
 )
 
 cc_library(
+    name = "host_slab_allocator",
+    srcs = ["host_slab_allocator.cc"],
+    hdrs = ["host_slab_allocator.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        "//tpu_sync/core:host_memory_allocator",
+        "//tpu_sync/core:staging_arena",
+        "//tpu_sync/core:xla_pjrt_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "host_slab_allocator_test",
+    size = "small",
+    srcs = ["host_slab_allocator_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":host_slab_allocator",
+        "//tpu_sync/core:host_memory_allocator",
+        "//tpu_sync/core:staging_arena",
+        "//tpu_sync/core:xla_pjrt_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "kv_cache_manager_base",
     srcs = [
         "kv_cache_manager_base.cc",
@@ -218,6 +260,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":host_meminfo",
+        ":host_slab_allocator",
         ":logical_block_manager",
         ":pool_layout",
         ":transfer_plan",

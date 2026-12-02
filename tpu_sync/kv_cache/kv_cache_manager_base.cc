@@ -73,6 +73,7 @@
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/core/xla_compat.h"
 #include "tpu_sync/kv_cache/host_meminfo.h"
+#include "tpu_sync/kv_cache/host_slab_allocator.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
@@ -889,6 +890,7 @@ KVCacheManagerBase::KVCacheManagerBase(
   layers_ = StagingArena(
       std::move(host_layers->layers),
       host_allocator_ ? host_allocator_ : MakeDefaultHostBufferAllocator());
+  host_slabs_ = std::move(host_layers->slabs);
   if (absl::Status reg_status = RegisterStagingHostBuffers();
       !reg_status.ok()) {
     throw std::runtime_error(std::string(reg_status.message()));
@@ -954,6 +956,7 @@ KVCacheManagerBase::KVCacheManagerBase(
   layers_ = StagingArena(
       std::move(host_layers->layers),
       host_allocator_ ? host_allocator_ : MakeDefaultHostBufferAllocator());
+  host_slabs_ = std::move(host_layers->slabs);
   if (absl::Status reg_status = RegisterStagingHostBuffers();
       !reg_status.ok()) {
     throw std::runtime_error(std::string(reg_status.message()));
@@ -999,77 +1002,37 @@ KVCacheManagerBase::AllocateHostLayers(
       }
     }
   }
-  HostLayers host_layers;
-  host_layers.layers.reserve(num_layers_to_allocate);
+  std::vector<HostSlabLayerSpec> layer_specs;
+  layer_specs.reserve(num_layers_to_allocate);
   for (size_t layer_idx = 0; layer_idx < num_layers_to_allocate; ++layer_idx) {
-    LayerInfoBase layer_info;
-    layer_info.shards.reserve(num_shards);
-
-    for (size_t shard_idx = 0; shard_idx < num_shards; ++shard_idx) {
-      ShardBufferInfoBase shard_info;
-      if (layer_idx < device_layers.size() &&
-          shard_idx < device_layers[layer_idx].holds.size()) {
-        const raiden::BufferHoldAndAlias& hold =
-            device_layers[layer_idx].holds[shard_idx];
-        shard_info.device = hold.device;
-        shard_info.device_size =
-            std::max(hold.GetOnDeviceSizeInBytes(), shared_device_size);
+    HostSlabLayerSpec spec;
+    spec.buffer_bytes =
+        num_host_blocks * (shared_buffers ? shared_row_bytes
+                                          : layer_block_byte_size(layer_idx));
+    if (layer_idx < device_layers.size()) {
+      spec.devices.resize(num_shards, nullptr);
+      spec.device_sizes.resize(num_shards, 0);
+      for (size_t shard_idx = 0; shard_idx < num_shards; ++shard_idx) {
+        if (shard_idx < device_layers[layer_idx].holds.size()) {
+          const raiden::BufferHoldAndAlias& hold =
+              device_layers[layer_idx].holds[shard_idx];
+          spec.devices[shard_idx] = hold.device;
+          spec.device_sizes[shard_idx] =
+              std::max(hold.GetOnDeviceSizeInBytes(), shared_device_size);
+        }
       }
-
-      // Allocate this layer's host buffer at its OWN row size, or at the
-      // widest row when the buffer may stage any layer.
-      size_t alloc_size =
-          num_host_blocks * (shared_buffers ? shared_row_bytes
-                                            : layer_block_byte_size(layer_idx));
-      if (host_allocator) {
-        absl::StatusOr<HostBufferAllocation> host_alloc =
-            host_allocator(alloc_size, shard_info.device);
-        if (!host_alloc.ok()) {
-          return absl::Status(
-              host_alloc.status().code(),
-              absl::StrCat("Host allocator failed for size: ", alloc_size,
-                           ", error: ", host_alloc.status().ToString()));
-        }
-        HostBufferAllocation allocation = *std::move(host_alloc);
-        if (alloc_size > 0 && allocation.ptr == nullptr) {
-          return absl::InternalError(absl::StrCat(
-              "Host allocator returned null buffer for size: ", alloc_size));
-        }
-        if (allocation.size < alloc_size) {
-          return absl::InternalError(absl::StrCat(
-              "Host allocator returned undersized buffer. Requested: ",
-              alloc_size, ", allocated: ", allocation.size));
-        }
-        shard_info.host_ptr = allocation.ptr;
-        shard_info.host_size = allocation.size;
-        shard_info.host_fd = allocation.fd;
-        shard_info.host_fd_offset = allocation.fd_offset;
-        shard_info.host_owner = std::move(allocation.owner);
-      } else {
-        void* ptr = nullptr;
-        if (alloc_size > 0) {
-          if (posix_memalign(&ptr, 64, alloc_size) != 0) {
-            return absl::ResourceExhaustedError(absl::StrCat(
-                "Failed to allocate host buffer of size: ", alloc_size));
-          }
-          std::memset(ptr, 0, alloc_size);
-        }
-        shard_info.owned_host_buffer =
-            std::unique_ptr<uint8_t[], void (*)(void*)>(
-                static_cast<uint8_t*>(ptr), [](void* p) { free(p); });
-        shard_info.host_ptr = shard_info.owned_host_buffer.get();
-        shard_info.host_size = alloc_size;
-        VLOG(1) << "KVCacheManagerBase: allocated host buffer for layer "
-                << layer_idx << ", shard " << shard_idx << " at "
-                << (void*)shard_info.host_ptr << ", size "
-                << shard_info.host_size;
-      }
-
-      host_layers.host_bytes += shard_info.host_size;
-      layer_info.shards.push_back(std::move(shard_info));
     }
-    host_layers.layers.push_back(std::move(layer_info));
+    layer_specs.push_back(std::move(spec));
   }
+
+  ABSL_ASSIGN_OR_RETURN(
+      HostSlabAllocationResult slab_result,
+      AllocateHostLayerSlabs(layer_specs, num_shards, host_allocator));
+
+  HostLayers host_layers;
+  host_layers.layers = std::move(slab_result.layers);
+  host_layers.slabs = std::move(slab_result.slabs);
+  host_layers.host_bytes = slab_result.total_buffer_bytes;
   return host_layers;
 }
 
@@ -2173,17 +2136,23 @@ void KVCacheManagerBase::EnsureImplicitPools() const {
   pools_ = std::move(pools);
 }
 
-absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
-                                                        int64_t needed_bytes) {
-  if (storage_idx >= layers_.size() || needed_bytes <= 0) {
+absl::Status KVCacheManagerBase::EnsureHostMirrorsCover(
+    absl::Span<const size_t> needed_bytes_per_layer) {
+  if (layers_.size() == 0 || needed_bytes_per_layer.empty()) {
     return absl::OkStatus();
   }
+  const size_t num_host_layers = layers_.size();
   bool needs_reallocation = false;
-  for (const auto& shard_info : layers_[storage_idx].shards) {
-    if (static_cast<int64_t>(shard_info.host_size) < needed_bytes) {
-      needs_reallocation = true;
-      break;
+  for (size_t l = 0; l < num_host_layers && l < needed_bytes_per_layer.size();
+       ++l) {
+    if (needed_bytes_per_layer[l] == 0) continue;
+    for (const auto& shard_info : layers_[l].shards) {
+      if (shard_info.host_size < needed_bytes_per_layer[l]) {
+        needs_reallocation = true;
+        break;
+      }
     }
+    if (needs_reallocation) break;
   }
   if (!needs_reallocation) {
     return absl::OkStatus();
@@ -2211,67 +2180,71 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
   // Unregister before freeing and reallocating host mirror buffers below; abort
   // if any MR still has an in-flight RDMA send so we never free live DMA RAM.
   ABSL_RETURN_IF_ERROR(UnregisterStagingHostBuffers());
-  size_t old_total = 0;
-  size_t new_total = 0;
-  auto update_bytes_on_exit = absl::MakeCleanup([this, &old_total, &new_total] {
-    if (old_total != new_total) {
-      absl::MutexLock lock(allocated_host_dram_bytes_mu_);
-      allocated_host_dram_bytes_ =
-          allocated_host_dram_bytes_ - old_total + new_total;
-    }
-  });
 
-  for (auto& shard_info : layers_[storage_idx].shards) {
-    if (static_cast<int64_t>(shard_info.host_size) >= needed_bytes) {
-      continue;
+  std::vector<HostSlabLayerSpec> layer_specs;
+  layer_specs.reserve(num_host_layers);
+  for (size_t l = 0; l < num_host_layers; ++l) {
+    HostSlabLayerSpec spec;
+    size_t target_bytes =
+        l < needed_bytes_per_layer.size() ? needed_bytes_per_layer[l] : 0;
+    spec.devices.reserve(num_shards_);
+    spec.device_sizes.reserve(num_shards_);
+    for (const ShardBufferInfoBase& shard_info : layers_[l].shards) {
+      target_bytes = std::max(target_bytes, shard_info.host_size);
+      spec.devices.push_back(shard_info.device);
+      spec.device_sizes.push_back(shard_info.device_size);
     }
-    const size_t alloc_size = static_cast<size_t>(needed_bytes);
-    const size_t prev_size = shard_info.host_size;
-    if (host_allocator_) {
-      ABSL_ASSIGN_OR_RETURN(HostBufferAllocation allocation,
-                            host_allocator_(alloc_size, shard_info.device));
-      if (allocation.ptr == nullptr || allocation.size < alloc_size) {
-        return absl::InternalError(absl::StrCat(
-            "host allocator returned undersized buffer for pool mirror: ",
-            "requested=", alloc_size));
+    spec.buffer_bytes = target_bytes;
+    layer_specs.push_back(std::move(spec));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      HostSlabAllocationResult rebuilt,
+      AllocateHostLayerSlabs(layer_specs, num_shards_, host_allocator_));
+
+  // Copy existing host buffer bytes into the rebuilt slabs and swap in-place.
+  for (size_t l = 0; l < num_host_layers; ++l) {
+    for (size_t sh = 0; sh < layers_[l].shards.size(); ++sh) {
+      ShardBufferInfoBase& existing_shard = layers_[l].shards[sh];
+      ShardBufferInfoBase& rebuilt_shard = rebuilt.layers[l].shards[sh];
+      if (existing_shard.host_ptr != nullptr && existing_shard.host_size > 0 &&
+          rebuilt_shard.host_ptr != nullptr) {
+        std::memcpy(const_cast<uint8_t*>(rebuilt_shard.host_ptr),
+                    existing_shard.host_ptr,
+                    std::min(existing_shard.host_size,
+                             rebuilt_shard.host_size));
       }
-      if (shard_info.host_ptr != nullptr && shard_info.host_size > 0) {
-        std::memcpy(allocation.ptr, shard_info.host_ptr, shard_info.host_size);
-      }
-      shard_info.host_ptr = allocation.ptr;
-      shard_info.host_size = allocation.size;
-      shard_info.host_fd = allocation.fd;
-      shard_info.host_fd_offset = allocation.fd_offset;
-      shard_info.host_owner = std::move(allocation.owner);
-      shard_info.owned_host_buffer = {nullptr, [](void*) {}};
-      old_total += prev_size;
-      new_total += allocation.size;
-    } else {
-      void* ptr = nullptr;
-      if (posix_memalign(&ptr, 64, alloc_size) != 0) {
-        return absl::InternalError(absl::StrCat(
-            "failed to allocate pool host mirror of size ", alloc_size));
-      }
-      std::memset(ptr, 0, alloc_size);
-      if (shard_info.host_ptr != nullptr && shard_info.host_size > 0) {
-        std::memcpy(ptr, shard_info.host_ptr, shard_info.host_size);
-      }
-      shard_info.owned_host_buffer =
-          std::unique_ptr<uint8_t[], void (*)(void*)>(
-              static_cast<uint8_t*>(ptr), [](void* p) { free(p); });
-      shard_info.host_ptr = shard_info.owned_host_buffer.get();
-      shard_info.host_size = alloc_size;
-      shard_info.host_fd = -1;
-      shard_info.host_fd_offset = 0;
-      shard_info.host_owner.reset();
-      old_total += prev_size;
-      new_total += alloc_size;
+      existing_shard.host_ptr = rebuilt_shard.host_ptr;
+      existing_shard.host_size = rebuilt_shard.host_size;
+      existing_shard.host_fd = rebuilt_shard.host_fd;
+      existing_shard.host_fd_offset = rebuilt_shard.host_fd_offset;
+      existing_shard.host_owner = std::move(rebuilt_shard.host_owner);
+      existing_shard.owned_host_buffer = {nullptr, [](void*) {}};
     }
   }
-  // Re-register all staging buffers (both the newly reallocated mirror slabs
-  // above and the unchanged layers unregistered before reallocation).
+  host_slabs_ = std::move(rebuilt.slabs);
+  {
+    absl::MutexLock lock(allocated_host_dram_bytes_mu_);
+    allocated_host_dram_bytes_ = rebuilt.total_buffer_bytes;
+  }
+  // Re-register all staging slabs (old slabs were unregistered before
+  // reallocation above).
   std::move(reregister_on_early_exit).Cancel();
   return RegisterStagingHostBuffers();
+}
+
+std::vector<std::pair<const uint8_t*, size_t>>
+KVCacheManagerBase::GetStagingHostMemoryRegions() const {
+  if (host_slabs_.empty()) {
+    return RaidenManagerBase::GetStagingHostMemoryRegions();
+  }
+  std::vector<std::pair<const uint8_t*, size_t>> regions;
+  regions.reserve(host_slabs_.size());
+  for (const HostSlab& slab : host_slabs_) {
+    if (slab.ptr == nullptr || slab.size == 0) continue;
+    regions.emplace_back(static_cast<const uint8_t*>(slab.ptr), slab.size);
+  }
+  return regions;
 }
 
 // ---- Bounded pool staging ------------------------------------------------
@@ -2319,6 +2292,7 @@ absl::Status KVCacheManagerBase::ConfigurePoolStaging(
   size_t bounded_bytes = 0;
   size_t full_bytes = 0;
   int64_t max_arena_bytes = 0;
+  std::vector<size_t> target_layer_bytes(layers_.size(), 0);
   for (size_t s = 0; s < num_layers_; ++s) {
     const StorageAgg& agg = aggs[s];
     if (!agg.seen || !agg.device_backed) {
@@ -2347,9 +2321,9 @@ absl::Status KVCacheManagerBase::ConfigurePoolStaging(
             absl::StrCat("storage ", s, ": staging arena bytes overflow"));
       }
       const int64_t arena_bytes = slots * agg.stride;
-      absl::Status status = EnsureHostMirrorCovers(s, arena_bytes);
-      if (!status.ok()) {
-        return status;
+      if (s < target_layer_bytes.size() && arena_bytes > 0) {
+        target_layer_bytes[s] =
+            std::max(target_layer_bytes[s], static_cast<size_t>(arena_bytes));
       }
       max_arena_bytes = std::max(max_arena_bytes, arena_bytes);
       PoolStagingStorage& st = staging[s];
@@ -2367,9 +2341,9 @@ absl::Status KVCacheManagerBase::ConfigurePoolStaging(
     } else {
       // Full mirror: grow this storage's host buffer so pool refs and D2H/H2D
       // can address the last declared live region at storage offsets.
-      absl::Status status = EnsureHostMirrorCovers(s, agg.extent_end);
-      if (!status.ok()) {
-        return status;
+      if (s < target_layer_bytes.size() && agg.extent_end > 0) {
+        target_layer_bytes[s] = std::max(target_layer_bytes[s],
+                                         static_cast<size_t>(agg.extent_end));
       }
       max_arena_bytes = std::max(max_arena_bytes, agg.extent_end);
       ++full_storages;
@@ -2380,10 +2354,12 @@ absl::Status KVCacheManagerBase::ConfigurePoolStaging(
   // stage any storage, so grow each to cover the largest arena or extent.
   // On a full host mirror, every storage stages in place and was sized above.
   if (layers_.size() < num_layers_ && max_arena_bytes > 0) {
-    for (size_t h = 0; h < layers_.size(); ++h) {
-      ABSL_RETURN_IF_ERROR(EnsureHostMirrorCovers(h, max_arena_bytes));
+    for (size_t h = 0; h < target_layer_bytes.size(); ++h) {
+      target_layer_bytes[h] =
+          std::max(target_layer_bytes[h], static_cast<size_t>(max_arena_bytes));
     }
   }
+  ABSL_RETURN_IF_ERROR(EnsureHostMirrorsCover(target_layer_bytes));
   {
     absl::MutexLock l(staging_mu_);
     pool_staging_ = std::move(staging);

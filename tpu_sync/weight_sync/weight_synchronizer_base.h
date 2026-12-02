@@ -30,6 +30,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -42,6 +43,7 @@
 #include "xla/future.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
@@ -50,6 +52,8 @@
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 namespace tpu_sync {
 namespace rpc {
@@ -109,6 +113,26 @@ struct WeightSyncMetrics {
 };
 
 class WeightSynchronizerListener;
+
+// Settings for one versioned weight receive. Repeated prepares for the same
+// transfer ID must agree on these fields.
+struct VersionedReceiveSpec {
+  WeightVersion version;
+  tpu_sync::rpc::HostTilingMode host_tiling_mode =
+      tpu_sync::rpc::HOST_TILING_MODE_DEFERRED;
+  std::vector<bool> skip_tiling;
+  std::vector<size_t> expected_layer_chunks;
+
+  bool operator==(const VersionedReceiveSpec&) const = default;
+};
+
+struct VersionedReceiveOptions {
+  WeightVersion version;
+  // Max transfer duration (0 or infinite means no limit; negative fails).
+  absl::Duration receive_timeout = absl::ZeroDuration();
+  // Max wait for active read pins and earlier receive sessions to finish.
+  absl::Duration drain_timeout = absl::Seconds(30);
+};
 
 class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
  public:
@@ -424,6 +448,35 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       ABSL_LOCKS_EXCLUDED(device_buffer_resolver_mu_);
 
   void ForgetPushProgress(uint64_t uuid) override;
+
+  // Prepares the shared host staging buffer to receive `request.uuid()`, or
+  // joins an active receive for the same `uuid` with matching settings.
+  // Unstages any prior version and supersedes any earlier active receive. When
+  // staging is free, registers and starts the session atomically; otherwise
+  // registers an unstarted session (so early pushes are refused) and waits
+  // until active read pins and earlier receive sessions drain before calling
+  // Start(). Returns once the session is ready to accept pushes (does not wait
+  // for transfer data to arrive).
+  //
+  // A synchronizer runs either V1 legacy transfers or versioned receives: do
+  // not mix legacy host-staging writers (D2H, legacy pushes, TileLayer, direct
+  // GetHostBuffer writes) with PrepareVersionedReceive().
+  absl::Status PrepareVersionedReceive(
+      const tpu_sync::rpc::StartTransferRequest& request,
+      const VersionedReceiveOptions& options)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Fails the active receive for `uuid` with non-OK `status` and cleans up
+  // unlocked. No-op if unknown or inactive.
+  void FailVersionedReceive(uint64_t uuid, absl::Status status)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Returns the receive session for `uuid` while ready, NotFound when `uuid`
+  // is unknown (so RawBufferTransport takes the legacy path), and a
+  // non-NotFound error while pending (FailedPrecondition) or failed (Aborted)
+  // so transports refuse the push instead of falling back to the legacy path.
+  absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
+      uint64_t uuid) const override ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
  protected:
   // Two-phase construction for Create() and subclasses: the constructors only
@@ -831,6 +884,181 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   std::optional<size_t> pipeline_group_size_override_;
   void UpdateAllocatedOccupancyMetric(size_t delta = 0);
   std::atomic<size_t> allocated_host_dram_bytes_{0};
+
+  enum class ReceivePhase { kPending, kReady, kFailed };
+  struct ReceiveEntry {
+    uint64_t uuid = 0;
+    VersionedReceiveSpec spec;
+    std::shared_ptr<TransferSession> session;
+    ReceivePhase phase = ReceivePhase::kPending;
+    bool done_watcher_attached = false;
+    absl::Time drain_deadline = absl::InfiniteFuture();
+    absl::Status outcome;
+    bool IsActive() const {
+      return phase == ReceivePhase::kPending || phase == ReceivePhase::kReady;
+    }
+  };
+  struct RetiredSession {
+    uint64_t uuid = 0;
+    std::shared_ptr<TransferSession> session;
+  };
+  // Wakes WaitForStagingDrainAndStart() when a read pin releases, a receive
+  // changes state, or a TransferSession's done future fires. Kept as a
+  // separate shared_ptr object with its own leaf mutex (lock order:
+  // receive_state_mu_ -> mu) rather than a plain CondVar on receive_state_mu_
+  // so synchronous OnReady() callbacks cannot deadlock on receive_state_mu_ or
+  // touch a destroyed WeightSynchronizerBase.
+  struct ReceiveEventSignal {
+    void Notify() {
+      absl::MutexLock lock(mu);
+      ++counter;
+    }
+    uint64_t Counter() {
+      absl::MutexLock lock(mu);
+      return counter;
+    }
+    void WaitUntilCounterChanges(uint64_t observed_counter,
+                                 absl::Time deadline) {
+      absl::MutexLock lock(mu);
+      const auto changed = [this, observed_counter]()
+                               ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+                                 return counter != observed_counter;
+                               };
+      mu.AwaitWithDeadline(absl::Condition(&changed), deadline);
+    }
+
+    absl::Mutex mu;
+    uint64_t counter ABSL_GUARDED_BY(mu) = 0;
+  };
+  // Move-only RAII pin keeping staged host buffers protected from new versioned
+  // receives while a reader copies from them. Must not outlive its
+  // WeightSynchronizerBase.
+  class StagingReadPin {
+   public:
+    static absl::StatusOr<StagingReadPin> Acquire(WeightSynchronizerBase& owner,
+                                                  const WeightVersion& version);
+
+    StagingReadPin() = default;
+    StagingReadPin(StagingReadPin&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)),
+          version_(std::move(other.version_)) {}
+    StagingReadPin& operator=(StagingReadPin&& other) noexcept {
+      if (this != &other) {
+        Release();
+        owner_ = std::exchange(other.owner_, nullptr);
+        version_ = std::move(other.version_);
+      }
+      return *this;
+    }
+    ~StagingReadPin() { Release(); }
+    StagingReadPin(const StagingReadPin&) = delete;
+    StagingReadPin& operator=(const StagingReadPin&) = delete;
+
+    const WeightVersion& version() const {
+      DCHECK(owner_ != nullptr);
+      return version_;
+    }
+
+   private:
+    StagingReadPin(WeightSynchronizerBase* owner, WeightVersion version)
+        : owner_(owner), version_(std::move(version)) {}
+    void Release();
+
+    WeightSynchronizerBase* owner_ = nullptr;
+    WeightVersion version_;
+  };
+
+  // If `e` is inactive and its session is settled, detaches the session into
+  // `retired` for unlocked cleanup and removes `e.uuid` from live tracking.
+  void DetachIfDoneLocked(ReceiveEntry& e, std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Detaches settled inactive sessions into `retired` and returns sorted UUIDs
+  // of other sessions still draining. Optionally collects unsettled futures to
+  // watch once outside `receive_state_mu_`.
+  std::vector<uint64_t> CollectUndrainedSessionsLocked(
+      uint64_t self_uuid, std::vector<RetiredSession>& retired,
+      std::vector<tsl::Future<>>* absl_nullable futures_to_watch = nullptr)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Forgets push progress and destroys detached sessions in `retired` without
+  // holding `receive_state_mu_`.
+  void RetireUnlocked(std::vector<RetiredSession>& retired)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Registers OnReady callbacks on `futures_to_watch` to notify
+  // `receive_event_signal_` when those sessions settle.
+  void AttachSessionDoneWatchersUnlocked(
+      absl::Span<tsl::Future<>> futures_to_watch)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Finishes active receive `e` with `status`, marks it failed, notifies
+  // waiters, and detaches its session into `retired` if already settled.
+  void FailActiveLocked(ReceiveEntry& e, const absl::Status& status,
+                        std::vector<RetiredSession>* absl_nullable retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Validates that `e` is active and healthy, failing `e` if its session
+  // failed. If `expected_spec` is non-null, verifies `e.spec` matches first.
+  // Returns `e.phase` (kReady or kPending) on success.
+  absl::StatusOr<ReceivePhase> CheckActiveReceiveLocked(
+      ReceiveEntry& e, const VersionedReceiveSpec* absl_nullable expected_spec,
+      std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Calls Start() on pending receive `e`, marking it ready and notifying
+  // waiters on success or failing it via FailActiveLocked() on error.
+  absl::Status StartOrFailPendingReceiveLocked(
+      ReceiveEntry& e, std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Builds a DeadlineExceeded error listing active read pins and undrained
+  // earlier sessions blocking `uuid`.
+  absl::Status FormatDrainTimeoutErrorLocked(
+      uint64_t uuid, absl::Span<const uint64_t> undrained) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Registers a new receive or joins an existing one. Starts atomically and
+  // returns kReady when staging is free; otherwise returns kPending for
+  // WaitForStagingDrainAndStart().
+  absl::StatusOr<ReceivePhase> RegisterOrJoinReceive(
+      uint64_t uuid, VersionedReceiveSpec spec, absl::Time caller_deadline,
+      std::shared_ptr<TransferSession> candidate_session)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Waits on `receive_event_signal_` until active read pins and earlier
+  // sessions drain, then starts `uuid` or fails it once `caller_deadline`
+  // (capped by the entry's `drain_deadline`) expires.
+  absl::Status WaitForStagingDrainAndStart(uint64_t uuid,
+                                           absl::Time caller_deadline)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
+  // Only one receive uses the staging buffer at a time. Never hold this mutex
+  // while blocking on external I/O, waiting on receive_event_signal_, calling
+  // ForgetPushProgress(), attaching OnReady callbacks, or destroying a session.
+  mutable absl::Mutex receive_state_mu_;
+  const std::shared_ptr<ReceiveEventSignal> receive_event_signal_ =
+      std::make_shared<ReceiveEventSignal>();
+  // Failed entries stay in `receives_` to reject late prepares; a follow-up
+  // adds history expiry and a size cap.
+  absl::flat_hash_map<uint64_t, ReceiveEntry> receives_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  absl::flat_hash_set<uint64_t> live_receive_uuids_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  uint64_t active_receive_uuid_ ABSL_GUARDED_BY(receive_state_mu_) = 0;
+  // Currently staged version available to new readers. Cleared immediately when
+  // a new PrepareVersionedReceive claims the buffer.
+  std::optional<WeightVersion> staged_version_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  // Count of live StagingReadPins reading host staging (a refcount rather than
+  // a bool because concurrent async H2d calls can read the same staged
+  // version). New receives wait for this to reach 0 before calling Start().
+  int64_t active_read_pins_ ABSL_GUARDED_BY(receive_state_mu_) = 0;
+  // Copy of the staged version held by active_read_pins_ (engaged iff
+  // active_read_pins_ > 0). Kept for drain-timeout error diagnostics after
+  // staged_version_ has been cleared by a waiting PrepareVersionedReceive.
+  std::optional<WeightVersion> pinned_version_
+      ABSL_GUARDED_BY(receive_state_mu_);
 };
 
 }  // namespace weight_sync

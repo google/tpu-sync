@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +33,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/flags/declare.h"
 #include "absl/flags/flag.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
@@ -62,7 +65,9 @@
 #include "tpu_sync/telemetry/metrics_api.h"
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
+#include "tpu_sync/weight_sync/weight_version.h"
 
 ABSL_DECLARE_FLAG(size_t, raiden_weight_sync_host_buffer_scratchpad_size);
 
@@ -4895,6 +4900,424 @@ TEST_F(WeightSynchronizerTest,
     EXPECT_EQ(dst0[0], v0);
     EXPECT_EQ(dst1[0], v1);
   }
+}
+
+}  // namespace
+
+class WeightSynchronizerBaseTestPeer {
+ public:
+  using ReadPin = WeightSynchronizerBase::StagingReadPin;
+
+  static bool IsActive(const WeightSynchronizerBase& ws, uint64_t id) {
+    absl::MutexLock l(ws.receive_state_mu_);
+    return ws.active_receive_uuid_ == id;
+  }
+  static bool HasLiveSession(const WeightSynchronizerBase& ws, uint64_t id) {
+    absl::MutexLock l(ws.receive_state_mu_);
+    return ws.live_receive_uuids_.contains(id);
+  }
+  static std::shared_ptr<TransferSession> AnySession(
+      const WeightSynchronizerBase& ws, uint64_t id) {
+    absl::MutexLock l(ws.receive_state_mu_);
+    auto it = ws.receives_.find(id);
+    return it != ws.receives_.end() ? it->second.session : nullptr;
+  }
+  static bool HasSkipTiling(const WeightSynchronizerBase& ws, uint64_t id) {
+    absl::MutexLock l(ws.skip_tiling_mu_);
+    return ws.uuid_to_skip_tiling_.contains(id);
+  }
+  static std::optional<WeightVersion> StagedVersion(
+      const WeightSynchronizerBase& ws) {
+    absl::MutexLock l(ws.receive_state_mu_);
+    return ws.staged_version_;
+  }
+  static absl::StatusOr<WeightSynchronizerBase::StagingReadPin> AcquireReadPin(
+      WeightSynchronizerBase& ws, const WeightVersion& version) {
+    return WeightSynchronizerBase::StagingReadPin::Acquire(ws, version);
+  }
+  static void StageForTest(WeightSynchronizerBase& ws,
+                           const WeightVersion& version) {
+    absl::MutexLock l(ws.receive_state_mu_);
+    DCHECK_EQ(ws.active_receive_uuid_, uint64_t{0});
+    DCHECK_EQ(ws.active_read_pins_, 0);
+    ws.staged_version_ = version;
+  }
+  static absl::StatusOr<WeightSynchronizerBase::StagingReadPin>
+  StageAndPinForTest(WeightSynchronizerBase& ws,
+                     const WeightVersion& version = WeightVersion::Default()) {
+    StageForTest(ws, version);
+    return WeightSynchronizerBase::StagingReadPin::Acquire(ws, version);
+  }
+};
+
+namespace {
+using ::absl::StatusCode;
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+using Peer = WeightSynchronizerBaseTestPeer;
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred) {
+  for (absl::Time end = absl::Now() + absl::Seconds(5); !pred();) {
+    if (absl::Now() >= end) return false;
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  return true;
+}
+
+tpu_sync::rpc::StartTransferRequest MakeRecvReq(
+    int64_t uuid,
+    std::initializer_list<std::pair<int32_t, int64_t>> chunks = {{0, 1}}) {
+  tpu_sync::rpc::StartTransferRequest req;
+  req.set_uuid(uuid);
+  for (auto [l, c] : chunks)
+    (*req.mutable_expected_layer_chunk_counts())[l] = c;
+  return req;
+}
+
+constexpr absl::Duration kWait = absl::Seconds(5);
+constexpr absl::Duration kShort = absl::Milliseconds(20);
+
+std::future<absl::Status> PrepareAsync(
+    WeightSynchronizerBase& ws, tpu_sync::rpc::StartTransferRequest req) {
+  return std::async(std::launch::async, [&ws, req = std::move(req)] {
+    return ws.PrepareVersionedReceive(req, {.drain_timeout = kWait});
+  });
+}
+
+// Delivers one received chunk of `layer` (shard 0) to the session that
+// `transport_delegate` returns for `uuid`, as RawBufferTransport does once the
+// chunk's bytes are in host memory. Does not bracket the call with
+// TryBeginOp()/EndOp(); tests that need an op in flight call TryBeginOp()
+// themselves.
+absl::Status DeliverChunk(
+    const transport::BlockTransportDelegate& transport_delegate, uint64_t uuid,
+    size_t layer) {
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<TransferSession> session,
+                        transport_delegate.GetSession(uuid));
+  const int shard = 0;
+  return session->OnDataReceived(layer, /*minor_dimension_indices=*/{},
+                                 absl::MakeConstSpan(&shard, 1));
+}
+
+TEST_F(WeightSynchronizerTest,
+       VersionedReceivePrepareGetSessionAndDeliverChunks) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(2, 4096));
+  TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::StageAndPinForTest(*ws));
+  auto prep = PrepareAsync(*ws, MakeRecvReq(101, {{0, 1}, {1, 1}}));
+  ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 101); }));
+  EXPECT_EQ(Peer::StagedVersion(*ws), std::nullopt);
+  EXPECT_THAT(ws->GetSession(999999), StatusIs(StatusCode::kNotFound));
+  EXPECT_THAT(ws->GetSession(101), StatusIs(StatusCode::kFailedPrecondition));
+  auto pending = Peer::AnySession(*ws, 101);
+  ASSERT_NE(pending, nullptr);
+  EXPECT_FALSE(pending->TryBeginOp());
+  pin = {};
+  ABSL_ASSERT_OK(prep.get());
+  TF_ASSERT_OK_AND_ASSIGN(auto s, ws->GetSession(101));
+  EXPECT_EQ(s, pending);
+  ASSERT_TRUE(s->TryBeginOp());
+  s->EndOp();
+  EXPECT_FALSE(s->GetDoneFuture().IsReady());
+  ABSL_ASSERT_OK(DeliverChunk(*ws, 101, 0));
+  EXPECT_FALSE(s->GetDoneFuture().IsReady());
+  ABSL_ASSERT_OK(DeliverChunk(*ws, 101, 1));
+  EXPECT_TRUE(s->GetDoneFuture().IsReady());
+  ABSL_EXPECT_OK(s->GetStatus());
+}
+
+TEST_F(WeightSynchronizerTest, VersionedReceiveInputValidationAndSpecMatching) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(2, 4096));
+  auto bad_req = [&](const char* name, auto mutate) {
+    auto r = MakeRecvReq(200);
+    VersionedReceiveOptions o;
+    mutate(r, o);
+    EXPECT_THAT(ws->PrepareVersionedReceive(r, o),
+                StatusIs(StatusCode::kInvalidArgument))
+        << name;
+  };
+  auto bad_chunk = [&](const char* n, int l, int c) {
+    bad_req(n, [l, c](auto& r, auto&) {
+      (*r.mutable_expected_layer_chunk_counts())[l] = c;
+    });
+  };
+  using Mode = tpu_sync::rpc::HostTilingMode;
+  bad_req("zero_uuid", [](auto& r, auto&) { r.set_uuid(0); });
+  bad_req("neg_uuid", [](auto& r, auto&) { r.set_uuid(-5); });
+  bad_req("is_sender", [](auto& r, auto&) { r.set_is_sender(true); });
+  bad_req("bad_tiling", [](auto& r, auto&) {
+    r.set_host_tiling_mode(static_cast<Mode>(99));
+  });
+  bad_req("neg_skip",
+          [](auto& r, auto&) { (*r.mutable_skip_tiling())[-1] = 1; });
+  bad_req("oob_skip",
+          [](auto& r, auto&) { (*r.mutable_skip_tiling())[2] = 1; });
+  bad_chunk("neg_layer", -1, 1);
+  bad_chunk("oob_zero", 999, 0);
+  bad_chunk("neg_count", 0, -1);
+  bad_req("neg_drain", [](auto&, auto& o) { o.drain_timeout = -kShort; });
+  bad_req("neg_recv", [](auto&, auto& o) { o.receive_timeout = -kShort; });
+
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v2, WeightVersion::FromBytes("v2", "version"));
+  auto base = MakeRecvReq(201, {{0, 2}});
+  base.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_UNSPECIFIED);
+  (*base.mutable_skip_tiling())[0] = true;
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(base, {.version = v1}));
+  TF_ASSERT_OK_AND_ASSIGN(auto s, ws->GetSession(201));
+  auto eq = base;
+  eq.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_DEFERRED);
+  (*eq.mutable_skip_tiling())[1] = false;
+  (*eq.mutable_expected_layer_chunk_counts())[1] = 0;
+  ABSL_EXPECT_OK(ws->PrepareVersionedReceive(eq, {.version = v1}));
+  EXPECT_THAT(ws->GetSession(201), IsOkAndHolds(s));
+
+  auto bad_join = [&](auto mutate, const char* sub) {
+    auto r = base;
+    VersionedReceiveOptions o{.version = v1};
+    mutate(r, o);
+    EXPECT_THAT(ws->PrepareVersionedReceive(r, o),
+                StatusIs(StatusCode::kInvalidArgument, HasSubstr(sub)));
+  };
+  bad_join([&](auto&, auto& o) { o.version = v2; }, "version");
+  bad_join(
+      [](auto& r, auto&) {
+        r.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+      },
+      "host_tiling_mode");
+  bad_join([](auto& r, auto&) { (*r.mutable_skip_tiling())[0] = false; },
+           "skip_tiling");
+  bad_join(
+      [](auto& r, auto&) { (*r.mutable_expected_layer_chunk_counts())[0] = 3; },
+      "expected_layer_chunks");
+  EXPECT_THAT(ws->GetSession(201), IsOkAndHolds(s));
+}
+
+TEST_F(WeightSynchronizerTest, VersionedReceiveConcurrentJoinersAndTimeout) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  Peer::StageForTest(*ws, v1);
+  TF_ASSERT_OK_AND_ASSIGN(auto pin1, Peer::AcquireReadPin(*ws, v1));
+  TF_ASSERT_OK_AND_ASSIGN(auto pin2, Peer::AcquireReadPin(*ws, v1));
+  EXPECT_EQ(pin1.version(), v1);
+  auto req = MakeRecvReq(301);
+  auto creator = PrepareAsync(*ws, req);
+  ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 301); }));
+  EXPECT_EQ(Peer::StagedVersion(*ws), std::nullopt);
+  EXPECT_THAT(ws->PrepareVersionedReceive(req, {.drain_timeout = kShort}),
+              StatusIs(StatusCode::kDeadlineExceeded,
+                       HasSubstr(absl::StrCat("active read pins: 2 of ", v1))));
+  EXPECT_TRUE(Peer::IsActive(*ws, 301));
+  auto joiner = PrepareAsync(*ws, req);
+  // Releasing one of two pins keeps creator and joiner blocked.
+  pin1 = {};
+  EXPECT_EQ(creator.wait_for(std::chrono::milliseconds(15)),
+            std::future_status::timeout);
+  EXPECT_EQ(joiner.wait_for(std::chrono::milliseconds(15)),
+            std::future_status::timeout);
+  EXPECT_THAT(ws->PrepareVersionedReceive(req, {.drain_timeout = kShort}),
+              StatusIs(StatusCode::kDeadlineExceeded,
+                       HasSubstr(absl::StrCat("active read pins: 1 of ", v1))));
+  pin2 = {};
+  ASSERT_EQ(creator.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  ASSERT_EQ(joiner.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  ABSL_ASSERT_OK(creator.get());
+  ABSL_ASSERT_OK(joiner.get());
+  TF_ASSERT_OK_AND_ASSIGN(auto s, ws->GetSession(301));
+  EXPECT_FALSE(s->GetDoneFuture().IsReady());
+}
+
+TEST_F(WeightSynchronizerTest,
+       VersionedReceiveReplaceActiveDrainAndCreatorTimeout) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(MakeRecvReq(401), {}));
+  TF_ASSERT_OK_AND_ASSIGN(auto s1, ws->GetSession(401));
+  ASSERT_TRUE(s1->TryBeginOp());
+  auto prep2 = PrepareAsync(*ws, MakeRecvReq(402));
+  ASSERT_TRUE(WaitUntil([&] { return s1->IsDraining(); }));
+  EXPECT_THAT(ws->GetSession(401),
+              StatusIs(StatusCode::kAborted,
+                       HasSubstr("Replaced by newer receive")));
+  EXPECT_THAT(ws->GetSession(402), StatusIs(StatusCode::kFailedPrecondition));
+  EXPECT_EQ(prep2.wait_for(std::chrono::milliseconds(15)),
+            std::future_status::timeout);
+  s1->EndOp();
+  ABSL_ASSERT_OK(prep2.get());
+  EXPECT_FALSE(Peer::HasLiveSession(*ws, 401));
+  TF_ASSERT_OK_AND_ASSIGN(auto s2, ws->GetSession(402));
+  ASSERT_TRUE(s2->TryBeginOp());
+  EXPECT_THAT(
+      ws->PrepareVersionedReceive(MakeRecvReq(403), {.drain_timeout = kShort}),
+      StatusIs(StatusCode::kDeadlineExceeded,
+               HasSubstr("earlier sessions still running: [402]")));
+  EXPECT_THAT(ws->GetSession(403), StatusIs(StatusCode::kAborted));
+  EXPECT_THAT(ws->PrepareVersionedReceive(MakeRecvReq(403), {}),
+              StatusIs(StatusCode::kAborted));
+  // Destroying the synchronizer before an earlier watched session drains must
+  // remain safe when its GetDoneFuture().OnReady() callback fires later.
+  ws.reset();
+  s2->EndOp();
+  EXPECT_TRUE(s2->GetDoneFuture().IsReady());
+}
+
+TEST_F(WeightSynchronizerTest,
+       VersionedReceiveFailRefusalDetachAndReceiveTimeout) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  ws->FailVersionedReceive(999, absl::CancelledError("unknown"));  // No-op.
+  auto req501 = MakeRecvReq(501);
+  ABSL_ASSERT_OK(
+      ws->PrepareVersionedReceive(req501, {.receive_timeout = kWait}));
+  TF_ASSERT_OK_AND_ASSIGN(auto s501, ws->GetSession(501));
+  EXPECT_LT(s501->deadline(), std::chrono::steady_clock::time_point::max());
+  ws->StoreSkipTiling(501, req501);
+  ASSERT_TRUE(Peer::HasSkipTiling(*ws, 501));
+  ws->FailVersionedReceive(501, absl::DataLossError("boom"));
+  EXPECT_THAT(ws->GetSession(501),
+              StatusIs(StatusCode::kAborted, HasSubstr("boom")));
+  EXPECT_FALSE(Peer::HasLiveSession(*ws, 501));
+  EXPECT_FALSE(Peer::HasSkipTiling(*ws, 501));
+  ws->FailVersionedReceive(501, absl::InternalError("ignored"));  // No-op.
+  EXPECT_THAT(ws->PrepareVersionedReceive(req501, {}),
+              StatusIs(StatusCode::kAborted, HasSubstr("boom")));
+  // Shorter receive_timeout caps drain_timeout while staging buffer is pinned.
+  TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::StageAndPinForTest(*ws));
+  EXPECT_THAT(
+      ws->PrepareVersionedReceive(MakeRecvReq(502), {.receive_timeout = kShort,
+                                                     .drain_timeout = kWait}),
+      StatusIs(StatusCode::kDeadlineExceeded));
+  pin = {};
+  EXPECT_THAT(ws->PrepareVersionedReceive(MakeRecvReq(502), {}),
+              StatusIs(StatusCode::kAborted));
+}
+
+TEST_F(WeightSynchronizerTest, VersionedReceiveExternalFailureAndEmptyChunks) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(2, 4096));
+  auto req601 = MakeRecvReq(601);
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(req601, {}));
+  TF_ASSERT_OK_AND_ASSIGN(auto s601, ws->GetSession(601));
+  s601->Finish(absl::ResourceExhaustedError("peer reset"));
+  EXPECT_THAT(
+      ws->PrepareVersionedReceive(req601, {}),
+      StatusIs(StatusCode::kResourceExhausted, HasSubstr("peer reset")));
+  EXPECT_THAT(ws->GetSession(601),
+              StatusIs(StatusCode::kAborted, HasSubstr("peer reset")));
+
+  TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::StageAndPinForTest(*ws));
+  auto prep602 = PrepareAsync(*ws, MakeRecvReq(602));
+  ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 602); }));
+  auto s602 = Peer::AnySession(*ws, 602);
+  ASSERT_NE(s602, nullptr);
+  s602->Finish(absl::InternalError("transport died"));
+  // External session failure wakes and fails prep602 even while pinned.
+  ASSERT_EQ(prep602.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  EXPECT_THAT(prep602.get(),
+              StatusIs(StatusCode::kInternal, HasSubstr("transport died")));
+  EXPECT_THAT(ws->GetSession(602),
+              StatusIs(StatusCode::kAborted, HasSubstr("transport died")));
+  pin = {};
+
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(MakeRecvReq(603), {}));
+  ABSL_EXPECT_OK(ws->GetSession(603));
+  ws->FailVersionedReceive(603, absl::CancelledError("done"));
+
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(MakeRecvReq(604, {}), {}));
+  TF_ASSERT_OK_AND_ASSIGN(auto s604, ws->GetSession(604));
+  EXPECT_TRUE(s604->GetDoneFuture().IsReady());
+  ABSL_EXPECT_OK(s604->GetStatus());
+}
+
+TEST_F(WeightSynchronizerTest,
+       VersionedReceivePendingDrainWakesOnFailAndSupersede) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::StageAndPinForTest(*ws));
+
+  auto req1 = MakeRecvReq(651);
+  auto creator1 = PrepareAsync(*ws, req1);
+  ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 651); }));
+  auto joiner1 = PrepareAsync(*ws, req1);
+  absl::SleepFor(absl::Milliseconds(15));
+  ws->FailVersionedReceive(651, absl::CancelledError("aborted by caller"));
+  ASSERT_EQ(creator1.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  ASSERT_EQ(joiner1.wait_for(std::chrono::seconds(2)),
+            std::future_status::ready);
+  EXPECT_THAT(creator1.get(),
+              StatusIs(StatusCode::kAborted, HasSubstr("aborted by caller")));
+  EXPECT_THAT(joiner1.get(),
+              StatusIs(StatusCode::kAborted, HasSubstr("aborted by caller")));
+  EXPECT_FALSE(Peer::HasLiveSession(*ws, 651));
+
+  auto prep2 = PrepareAsync(*ws, MakeRecvReq(652));
+  ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 652); }));
+  auto prep3 = PrepareAsync(*ws, MakeRecvReq(653));
+  ASSERT_EQ(prep2.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_THAT(prep2.get(), StatusIs(StatusCode::kAborted,
+                                    HasSubstr("Replaced by newer receive")));
+  EXPECT_TRUE(Peer::IsActive(*ws, 653));
+  EXPECT_EQ(prep3.wait_for(std::chrono::milliseconds(15)),
+            std::future_status::timeout);
+  pin = {};
+  ASSERT_EQ(prep3.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ABSL_ASSERT_OK(prep3.get());
+  EXPECT_FALSE(Peer::HasLiveSession(*ws, 652));
+  ABSL_EXPECT_OK(ws->GetSession(653));
+}
+
+TEST_F(WeightSynchronizerTest,
+       VersionedReceiveZeroDrainTimeoutAndReadPinErrors) {
+  TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v2, WeightVersion::FromBytes("v2", "version"));
+
+  EXPECT_THAT(
+      Peer::AcquireReadPin(*ws, v1),
+      StatusIs(StatusCode::kNotFound,
+               HasSubstr(absl::StrCat("staged version ", v1,
+                                      " is not held: staging buffer holds no "
+                                      "version"))));
+
+  // Zero drain_timeout succeeds on an unblocked buffer.
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(
+      MakeRecvReq(661), {.drain_timeout = absl::ZeroDuration()}));
+  ws->FailVersionedReceive(661, absl::CancelledError("stopped"));
+  EXPECT_THAT(ws->PrepareVersionedReceive(
+                  MakeRecvReq(661), {.drain_timeout = absl::ZeroDuration()}),
+              StatusIs(StatusCode::kAborted, HasSubstr("stopped")));
+
+  Peer::StageForTest(*ws, v1);
+  EXPECT_THAT(Peer::AcquireReadPin(*ws, v2),
+              StatusIs(StatusCode::kNotFound,
+                       HasSubstr(absl::StrCat(
+                           "staged version ", v2,
+                           " is not held: staging buffer holds ", v1))));
+  Peer::ReadPin assigned_pin;
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::AcquireReadPin(*ws, v1));
+    auto moved_pin = std::move(pin);
+    assigned_pin = std::move(moved_pin);
+  }  // Destroying both moved-from pins must not release the active read pin.
+  EXPECT_EQ(assigned_pin.version(), v1);
+
+  EXPECT_THAT(ws->PrepareVersionedReceive(
+                  MakeRecvReq(662), {.drain_timeout = absl::ZeroDuration()}),
+              StatusIs(StatusCode::kDeadlineExceeded,
+                       HasSubstr(absl::StrCat("active read pins: 1 of ", v1))));
+  EXPECT_EQ(Peer::StagedVersion(*ws), std::nullopt);
+  EXPECT_THAT(Peer::AcquireReadPin(*ws, v1),
+              StatusIs(StatusCode::kNotFound,
+                       HasSubstr("staging buffer holds no version")));
+  EXPECT_THAT(ws->PrepareVersionedReceive(
+                  MakeRecvReq(662), {.drain_timeout = absl::ZeroDuration()}),
+              StatusIs(StatusCode::kAborted));
+
+  assigned_pin = {};
+  assigned_pin = {};  // Idempotent.
+  ABSL_ASSERT_OK(ws->PrepareVersionedReceive(
+      MakeRecvReq(663), {.drain_timeout = absl::ZeroDuration()}));
 }
 
 }  // namespace

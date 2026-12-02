@@ -150,6 +150,7 @@ cc_library(
         ":shard_push_entry",
         ":tiling_utils",
         ":weight_receive_session",
+        ":weight_transfer_spec",
         ":weight_version",
         "//tpu_sync/common:trace",
         "//tpu_sync/common/control_pipe",
@@ -433,11 +434,52 @@ py_test(
 )
 
 cc_library(
+    name = "weight_transfer_spec",
+    hdrs = ["weight_transfer_spec.h"],
+    features = ["-use_header_modules"],
+    deps = ["//tpu_sync/rpc:raiden_service_cc_proto"],
+)
+
+cc_library(
+    name = "weight_transfer_controller_client",
+    srcs = ["weight_transfer_controller_client.cc"],
+    hdrs = ["weight_transfer_controller_client.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "weight_transfer_controller_client_test",
+    srcs = ["weight_transfer_controller_client_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "weight_receive_session",
     srcs = ["weight_receive_session.cc"],
     hdrs = ["weight_receive_session.h"],
     features = ["-use_header_modules"],
     deps = [
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -464,6 +506,8 @@ cc_test(
     features = ["-use_header_modules"],
     deps = [
         ":weight_receive_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -518,6 +562,8 @@ cc_test(
     deps = [
         ":weight_receive_session",
         ":weight_send_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -568,6 +614,8 @@ cc_test(
         ":weight_grpc_transport_delegate",
         ":weight_receive_session",
         ":weight_send_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",

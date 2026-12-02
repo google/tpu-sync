@@ -192,7 +192,7 @@ class TestManager : private TestManagerH2hState,
   bool has_send(uint64_t uuid) {
     absl::MutexLock lock(mu_);
     auto session = FindSessionLocked<TransferSendSession>(uuid);
-    return session != nullptr && !session->Done();
+    return session != nullptr && !session->GetDoneFuture().IsReady();
   }
 
   bool send_draining(uint64_t uuid) {
@@ -254,7 +254,7 @@ class TestManager : private TestManagerH2hState,
       absl::MutexLock lock(mu_);
       session = FindSessionLocked<TransferSendSession>(uuid);
     }
-    return session->AwaitForDone();
+    return session->GetDoneFuture().Await();
   }
 
   bool WaitForSendDraining(uint64_t uuid, absl::Duration timeout) {
@@ -414,7 +414,7 @@ class RecvTestManager : public KVCacheManagerWithTransfer {
   bool has_recv(uint64_t uuid) {
     absl::MutexLock lock(mu_);
     auto session = FindSessionLocked<TransferReceiveSession>(uuid);
-    return session != nullptr && !session->Done();
+    return session != nullptr && !session->GetDoneFuture().IsReady();
   }
 
   void FailRecv(uint64_t uuid, absl::Status status) {
@@ -673,13 +673,13 @@ class LoopbackManager : private LoopbackState,
   bool has_send(uint64_t uuid) {
     absl::MutexLock lock(mu_);
     auto session = FindSessionLocked<TransferSendSession>(uuid);
-    return session != nullptr && !session->Done();
+    return session != nullptr && !session->GetDoneFuture().IsReady();
   }
 
   bool has_recv(uint64_t uuid) {
     absl::MutexLock lock(mu_);
     auto session = FindSessionLocked<TransferReceiveSession>(uuid);
-    return session != nullptr && !session->Done();
+    return session != nullptr && !session->GetDoneFuture().IsReady();
   }
 
  private:
@@ -1420,7 +1420,7 @@ TEST(RecvLifecycleTest, RegisterRecvFinishesAReadyIncumbentBeforeReplacingIt) {
 
   ABSL_EXPECT_OK(consumer.RegisterRecv(/*uuid=*/31, "retry",
                                        /*expected_block_count=*/1));
-  EXPECT_TRUE(recv->Done());
+  EXPECT_TRUE(recv->GetDoneFuture().IsReady());
   TF_ASSERT_OK_AND_ASSIGN(auto replacement, consumer.GetSession(/*uuid=*/31));
   EXPECT_NE(replacement, incumbent);
   EXPECT_TRUE(consumer.has_recv(31));
@@ -1569,7 +1569,7 @@ TEST(RecvLifecycleTest,
   EXPECT_FALSE(session->TryBeginOp());
 
   session->EndOp();
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(),
               ::absl_testing::StatusIs(absl::StatusCode::kInternal));
   EXPECT_EQ(consumer.free_slots(), kSlots);
@@ -1603,7 +1603,7 @@ TEST(RecvLifecycleTest, FirstAdmittedPushRecordsFirstPacketOnce) {
                                          /*minor_dimension_indices=*/{0},
                                          /*shard_ids=*/{0}));
   session->EndOp();
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(metrics->DumpMetricsToString(), after_first_admission);
   session->Finish();
 }
@@ -1629,7 +1629,7 @@ TEST(RecvLifecycleTest, AdmissionRejectedByDoneSessionRecordsNoFirstPacket) {
                            /*uuid=*/95, /*total_blocks=*/1, deadline,
                            /*acquire_staging=*/true, metrics));
   done_session->Finish(absl::CancelledError("receive cancelled"));
-  ASSERT_TRUE(done_session->Done());
+  ASSERT_TRUE(done_session->GetDoneFuture().IsReady());
   const std::string before_admission = metrics->DumpMetricsToString();
 
   EXPECT_FALSE(done_session->TryBeginOp());
@@ -1670,7 +1670,7 @@ TEST(RecvLifecycleTest,
   ASSERT_EQ(consumer.copies_issued(), 1);
   draining_session->Finish(absl::CancelledError("receive cancelled"));
   ASSERT_TRUE(draining_session->IsDraining());
-  ASSERT_FALSE(draining_session->Done());
+  ASSERT_FALSE(draining_session->GetDoneFuture().IsReady());
   const std::string before_admission = metrics->DumpMetricsToString();
 
   EXPECT_FALSE(draining_session->TryBeginOp());
@@ -1682,7 +1682,7 @@ TEST(RecvLifecycleTest,
   live_session->EndOp();
   live_session->Finish();
   consumer.FinishCopy(0, absl::OkStatus());
-  EXPECT_TRUE(draining_session->Done());
+  EXPECT_TRUE(draining_session->GetDoneFuture().IsReady());
 }
 
 // Returns the "network_transit_us" field (last-packet minus first-packet time)
@@ -1733,13 +1733,13 @@ TEST(RecvLifecycleTest,
   const int64_t transit_us = NetworkTransitUs(*metrics);
   EXPECT_GE(transit_us, 0);
   ASSERT_EQ(consumer.copies_issued(), 2);
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   absl::SleepFor(absl::Milliseconds(2));
   consumer.FinishCopy(0, absl::OkStatus());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   consumer.FinishCopy(1, absl::OkStatus());
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   ABSL_EXPECT_OK(session->GetStatus());
   EXPECT_EQ(NetworkTransitUs(*metrics), transit_us);
 }
@@ -1783,11 +1783,11 @@ TEST(RecvLifecycleTest,
                                          /*shard_ids=*/{0}));
   session->EndOp();
   EXPECT_EQ(NetworkTransitUs(*metrics), transit_us);
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   consumer.FinishCopy(0, absl::OkStatus());
   consumer.FinishCopy(1, absl::OkStatus());
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   ABSL_EXPECT_OK(session->GetStatus());
   EXPECT_EQ(NetworkTransitUs(*metrics), transit_us);
 }
@@ -1826,14 +1826,14 @@ TEST(RecvLifecycleTest,
   consumer.FinishCopy(0, absl::OkStatus());
   consumer.FinishCopy(1, absl::OkStatus());
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   absl::SleepFor(absl::Milliseconds(2));
   ABSL_ASSERT_OK(session->OnDataReceived(/*major_dimension_idx=*/0,
                                          /*minor_dimension_indices=*/{0},
                                          /*shard_ids=*/{0}));
   session->EndOp();
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   ABSL_EXPECT_OK(session->GetStatus());
   EXPECT_EQ(NetworkTransitUs(*metrics), transit_us);
 }
@@ -1873,7 +1873,7 @@ TEST(RecvLifecycleTest, RedeliveredLayerDoesNotCompleteNetworkPhase) {
   consumer.FinishCopy(0, absl::OkStatus());
   consumer.FinishCopy(1, absl::OkStatus());
   consumer.FinishCopy(2, absl::OkStatus());
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
 }
 
 TEST(RecvLifecycleTest,
@@ -1898,7 +1898,7 @@ TEST(RecvLifecycleTest,
   EXPECT_EQ(consumer.free_slots(), kSlots - 1);
 
   session->EndOp();
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   ABSL_EXPECT_OK(session->GetStatus());
   EXPECT_EQ(consumer.free_slots(), kSlots);
   Reports reports = consumer.CompleteReadRaw();
@@ -1921,7 +1921,7 @@ TEST(
   // without waiting for the 120s deadline.
   session->Finish(absl::DeadlineExceededError("Socket read timed out"));
   session->EndOp();
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(),
               ::absl_testing::StatusIs(absl::StatusCode::kDeadlineExceeded));
   EXPECT_EQ(consumer.free_slots(), kSlots);
@@ -2168,7 +2168,7 @@ TEST(RecvLifecycleTest,
   // Still pinned while the incoming push is in flight.
   EXPECT_EQ(consumer.free_slots(), kSlots - 1);
   session202->EndOp();
-  EXPECT_TRUE(session202->Done());
+  EXPECT_TRUE(session202->GetDoneFuture().IsReady());
   EXPECT_THAT(session202->GetStatus(),
               StatusIs(absl::StatusCode::kUnavailable));
   EXPECT_EQ(consumer.free_slots(), kSlots);
@@ -2473,7 +2473,7 @@ TEST(SendLifecycleTest,
       producer.GetSession(/*uuid=*/501);
   ABSL_ASSERT_OK(session);
   ASSERT_NE(*session, nullptr);
-  EXPECT_FALSE((*session)->Done());
+  EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
   EXPECT_THAT(producer.base()->GetSession(/*uuid=*/501),
               IsOkAndHolds(*session));
 
@@ -2500,7 +2500,7 @@ TEST(RecvLifecycleTest,
       consumer.GetSession(/*uuid=*/502);
   ABSL_ASSERT_OK(session);
   ASSERT_NE(*session, nullptr);
-  EXPECT_FALSE((*session)->Done());
+  EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
   EXPECT_THAT(consumer.base()->GetSession(/*uuid=*/502),
               IsOkAndHolds(*session));
 

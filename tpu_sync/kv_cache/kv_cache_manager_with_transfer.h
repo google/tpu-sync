@@ -333,11 +333,11 @@ class KVCacheManagerWithTransfer {
     return std::dynamic_pointer_cast<SessionT>(it->second.session);
   }
 
-  // If |it|'s session is already Done(), records its terminal completion into
-  // |done_sending_| / |done_recving_| / |failed_recving_| /
-  // |transfer_details_|, erases |it| from |sessions_|, and returns true.
-  // Otherwise returns false. Never calls Finish(): a caller that wants a
-  // ready-to-complete session retired must finish it first.
+  // If |it|'s session is already done (`GetDoneFuture().IsReady()`), records
+  // its terminal completion into |done_sending_| / |done_recving_| /
+  // |failed_recving_| / |transfer_details_|, erases |it| from |sessions_|, and
+  // returns true. Otherwise returns false. Never calls Finish(): a caller that
+  // wants a ready-to-complete session retired must finish it first.
   bool RetireSettledSessionLocked(
       absl::flat_hash_map<uint64_t, SessionEntry>::iterator it,
       bool* retired_push_progress = nullptr,

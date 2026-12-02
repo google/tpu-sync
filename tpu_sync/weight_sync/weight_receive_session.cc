@@ -235,21 +235,32 @@ WeightReceiveSession::WeightReceiveSession(
       deadline_(deadline),
       on_layer_received_(std::move(on_layer_received)),
       remaining_per_layer_(std::move(expected_per_layer)),
-      total_remaining_(total_expected_batches) {}
+      total_remaining_(total_expected_batches) {
+  auto [promise, future] = tsl::MakePromise<>();
+  done_promise_ = std::move(promise);
+  done_future_ = std::move(future);
+}
 
-bool WeightReceiveSession::Done() const {
-  absl::MutexLock lock(mu_);
-  return done_;
+tsl::Future<> WeightReceiveSession::GetDoneFuture() const {
+  return done_future_;
 }
 
 void WeightReceiveSession::Finish(const absl::Status& status) {
-  absl::MutexLock lock(mu_);
-  if (!status.ok() && status_.ok()) {
-    status_ = status;
+  tsl::Promise<> promise_to_set;
+  absl::Status terminal_status;
+  {
+    absl::MutexLock lock(mu_);
+    if (!status.ok() && status_.ok()) {
+      status_ = status;
+    }
+    draining_ = true;
+    if (in_flight_ == 0 && done_promise_) {
+      promise_to_set = std::move(done_promise_);
+      terminal_status = status_;
+    }
   }
-  draining_ = true;
-  if (in_flight_ == 0) {
-    done_ = true;
+  if (promise_to_set) {
+    promise_to_set.Set(std::move(terminal_status));
   }
 }
 
@@ -259,34 +270,36 @@ void WeightReceiveSession::EndOp() { EndInternalOp(); }
 
 absl::Status WeightReceiveSession::TryBeginInternalOp() {
   absl::MutexLock lock(mu_);
-  if (!started_ || draining_ || done_) {
+  if (!started_ || draining_) {
     ABSL_RETURN_IF_ERROR(status_);
-    return absl::FailedPreconditionError(absl::StrCat(
-        "WeightReceiveSession(uuid=", uuid_,
-        (draining_ || done_) ? ") is draining or done" : ") is not started"));
+    return absl::FailedPreconditionError(
+        absl::StrCat("WeightReceiveSession(uuid=", uuid_,
+                     draining_ ? ") is draining or done" : ") is not started"));
   }
   ++in_flight_;
   return absl::OkStatus();
 }
 
 void WeightReceiveSession::EndInternalOp() {
-  absl::MutexLock lock(mu_);
-  if (in_flight_ > 0) {
-    --in_flight_;
+  tsl::Promise<> promise_to_set;
+  absl::Status terminal_status;
+  {
+    absl::MutexLock lock(mu_);
+    if (in_flight_ > 0) {
+      --in_flight_;
+    }
+    if (draining_ && in_flight_ == 0 && done_promise_) {
+      promise_to_set = std::move(done_promise_);
+      terminal_status = status_;
+    }
   }
-  if (draining_ && in_flight_ == 0) {
-    done_ = true;
+  if (promise_to_set) {
+    promise_to_set.Set(std::move(terminal_status));
   }
 }
 
 absl::Status WeightReceiveSession::GetStatus() const {
   absl::MutexLock lock(mu_);
-  return status_;
-}
-
-absl::Status WeightReceiveSession::AwaitForDone() {
-  absl::MutexLock lock(mu_);
-  mu_.Await(absl::Condition(&done_));
   return status_;
 }
 
@@ -353,19 +366,28 @@ std::chrono::steady_clock::time_point WeightReceiveSession::deadline() const {
 }
 
 absl::Status WeightReceiveSession::MarkStarted(bool complete_immediately) {
-  absl::MutexLock lock(mu_);
-  if (started_) {
-    return absl::FailedPreconditionError(absl::StrCat(
-        "WeightReceiveSession(uuid=", uuid_, ")::Start() already called"));
+  tsl::Promise<> promise_to_set;
+  absl::Status terminal_status;
+  {
+    absl::MutexLock lock(mu_);
+    if (started_) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "WeightReceiveSession(uuid=", uuid_, ")::Start() already called"));
+    }
+    if (draining_) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("WeightReceiveSession(uuid=", uuid_,
+                       ") is already draining or done"));
+    }
+    started_ = true;
+    if (complete_immediately) {
+      draining_ = true;
+      promise_to_set = std::move(done_promise_);
+      terminal_status = status_;
+    }
   }
-  if (draining_ || done_) {
-    return absl::FailedPreconditionError(absl::StrCat(
-        "WeightReceiveSession(uuid=", uuid_, ") is already draining or done"));
-  }
-  started_ = true;
-  if (complete_immediately) {
-    draining_ = true;
-    done_ = true;
+  if (promise_to_set) {
+    promise_to_set.Set(std::move(terminal_status));
   }
   return absl::OkStatus();
 }

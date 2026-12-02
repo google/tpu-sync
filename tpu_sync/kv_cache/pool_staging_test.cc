@@ -758,13 +758,16 @@ TEST(PoolStagingTest, BoundedHostLayersPoolStaging) {
    public:
     absl::Status Start() override { return absl::OkStatus(); }
     explicit StubPoolTransferSession(std::shared_ptr<const TransferPlan> plan)
-        : plan_(std::move(plan)) {}
-    bool Done() const override { return false; }
+        : plan_(std::move(plan)) {
+      auto [promise, future] = tsl::MakePromise<>();
+      done_promise_ = std::move(promise);
+      done_future_ = std::move(future);
+    }
     void Finish(const absl::Status& status) override {}
     bool TryBeginOp() override { return true; }
     void EndOp() override {}
     absl::Status GetStatus() const override { return absl::OkStatus(); }
-    absl::Status AwaitForDone() override { return absl::OkStatus(); }
+    tsl::Future<> GetDoneFuture() const override { return done_future_; }
     bool IsDraining() const override { return false; }
     absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
       return unit % 2;
@@ -786,6 +789,8 @@ TEST(PoolStagingTest, BoundedHostLayersPoolStaging) {
 
    private:
     std::shared_ptr<const TransferPlan> plan_;
+    tsl::Promise<> done_promise_;
+    tsl::Future<> done_future_;
   };
   auto session = std::make_shared<StubPoolTransferSession>(
       std::make_shared<const TransferPlan>(*std::move(plan)));
@@ -856,13 +861,17 @@ TEST(PoolStagingTest, BoundedHostLayersUnboundedPoolBlocksHostPointerAndSize) {
 
   class StubPoolTransferSession : public TransferSession {
    public:
+    StubPoolTransferSession() {
+      auto [promise, future] = tsl::MakePromise<>();
+      done_promise_ = std::move(promise);
+      done_future_ = std::move(future);
+    }
     absl::Status Start() override { return absl::OkStatus(); }
-    bool Done() const override { return false; }
     void Finish(const absl::Status& status) override {}
     bool TryBeginOp() override { return true; }
     void EndOp() override {}
     absl::Status GetStatus() const override { return absl::OkStatus(); }
-    absl::Status AwaitForDone() override { return absl::OkStatus(); }
+    tsl::Future<> GetDoneFuture() const override { return done_future_; }
     bool IsDraining() const override { return false; }
     absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
       return unit % 2;
@@ -881,6 +890,10 @@ TEST(PoolStagingTest, BoundedHostLayersUnboundedPoolBlocksHostPointerAndSize) {
     std::chrono::steady_clock::time_point deadline() const override {
       return std::chrono::steady_clock::time_point::max();
     }
+
+   private:
+    tsl::Promise<> done_promise_;
+    tsl::Future<> done_future_;
   };
   auto session = std::make_shared<StubPoolTransferSession>();
   KVCacheManagerBase::TransferEventHooks hooks;

@@ -160,7 +160,7 @@ void KVCacheManagerWithTransfer::NoteSubPlanRegisteredLocked(
     if (!inserted && !progress.failed && !progress.completed) {
       size_t settled_count = 0;
       for (const auto& sub_session : progress.sub_sessions) {
-        if (sub_session != nullptr && sub_session->Done()) {
+        if (sub_session != nullptr && sub_session->GetDoneFuture().IsReady()) {
           ++settled_count;
         }
       }
@@ -235,7 +235,7 @@ void KVCacheManagerWithTransfer::RecordPoolReshardTerminalLocked(
   }
   size_t settled_count = 0;
   for (const auto& sub_session : progress.sub_sessions) {
-    if (sub_session != nullptr && sub_session->Done() &&
+    if (sub_session != nullptr && sub_session->GetDoneFuture().IsReady() &&
         sub_session->GetStatus().ok()) {
       ++settled_count;
     }
@@ -276,7 +276,7 @@ void KVCacheManagerWithTransfer::SweepSubPlanChainsLocked(
     size_t settled_count = 0;
     for (const auto& sub_session : progress.sub_sessions) {
       if (sub_session == nullptr) continue;
-      if (!sub_session->Done()) {
+      if (!sub_session->GetDoneFuture().IsReady()) {
         active = true;
       } else {
         ++settled_count;
@@ -411,7 +411,7 @@ KVCacheManagerWithTransfer::~KVCacheManagerWithTransfer() {
         +[](int* active) { return *active == 0; }, &active_pull_workers_));
   }
   for (const auto& session : sessions_to_wait) {
-    session->AwaitForDone().IgnoreError();
+    session->GetDoneFuture().Await().IgnoreError();
   }
   if (base_) {
     base_->StopTransportServer();
@@ -475,7 +475,7 @@ bool KVCacheManagerWithTransfer::RetireSettledSessionLocked(
   const std::string& req_id = it->second.req_id;
   if (auto recv = std::dynamic_pointer_cast<TransferReceiveSession>(
           it->second.session)) {
-    if (!recv->Done()) {
+    if (!recv->GetDoneFuture().IsReady()) {
       return false;
     }
     if (recv->tracks_completion()) {
@@ -492,7 +492,7 @@ bool KVCacheManagerWithTransfer::RetireSettledSessionLocked(
   if (it->second.role == SessionRole::kPoolReshardSend ||
       it->second.role == SessionRole::kPoolReshardReceive) {
     const std::shared_ptr<TransferSession>& reshard = it->second.session;
-    if (!reshard->Done()) {
+    if (!reshard->GetDoneFuture().IsReady()) {
       return false;
     }
     const bool is_recv = it->second.role == SessionRole::kPoolReshardReceive;
@@ -513,7 +513,7 @@ bool KVCacheManagerWithTransfer::RetireSettledSessionLocked(
   }
   if (auto send =
           std::dynamic_pointer_cast<TransferSendSession>(it->second.session)) {
-    if (!send->Done()) {
+    if (!send->GetDoneFuture().IsReady()) {
       return false;
     }
     const bool failed = !send->GetStatus().ok();
@@ -646,7 +646,7 @@ absl::Status KVCacheManagerWithTransfer::RegisterActivePlan(
           recv != nullptr && !recv->IsDraining() && recv->IsReadyToComplete()) {
         recv->Finish();
       }
-      if (!existing->second.session->Done()) {
+      if (!existing->second.session->GetDoneFuture().IsReady()) {
         return absl::AlreadyExistsError(
             absl::StrCat(is_sender ? "Send" : "Receive", " with UUID ", uuid,
                          " is already registered"));
@@ -885,7 +885,7 @@ bool KVCacheManagerWithTransfer::CancelPoolReshardRecv(uint64_t uuid) {
   }
   session->Finish(absl::CancelledError(
       "pool reshard receive cancelled by the coordinator"));
-  return session->Done();
+  return session->GetDoneFuture().IsReady();
 }
 
 bool KVCacheManagerWithTransfer::CancelPoolReshardSend(uint64_t uuid) {
@@ -906,7 +906,7 @@ bool KVCacheManagerWithTransfer::CancelPoolReshardSend(uint64_t uuid) {
   }
   session->Finish(
       absl::CancelledError("pool reshard send cancelled by the coordinator"));
-  return session->Done();
+  return session->GetDoneFuture().IsReady();
 }
 
 bool KVCacheManagerWithTransfer::PoolReshardRecvCancelledLocked(
@@ -946,15 +946,15 @@ absl::Status KVCacheManagerWithTransfer::UnregisterActivePlan(uint64_t uuid) {
     }
   }
   if (send != nullptr || is_pool_reshard_send) {
-    if (!session->Done()) {
+    if (!session->GetDoneFuture().IsReady()) {
       session->Finish(absl::CancelledError("send plan unregistered"));
     }
     return absl::OkStatus();
   }
-  if (!session->Done()) {
+  if (!session->GetDoneFuture().IsReady()) {
     session->Finish(absl::CancelledError("receive plan unregistered"));
   }
-  if (!session->Done()) {
+  if (!session->GetDoneFuture().IsReady()) {
     return absl::OkStatus();
   }
   if (recv != nullptr && !recv->tracks_completion()) {
@@ -1533,7 +1533,7 @@ absl::Status KVCacheManagerWithTransfer::WaitForPendingWork() {
             pending = true;
             break;
           }
-        } else if (!entry.session->Done()) {
+        } else if (!entry.session->GetDoneFuture().IsReady()) {
           pending = true;
           break;
         }

@@ -348,13 +348,17 @@ TEST(BlockTransportServerPushSessionTest,
      PeregrineBlockMajorWithSessionReportsBlockShardsOnly) {
   class StubTransferSession final : public TransferSession {
    public:
+    StubTransferSession() {
+      auto [promise, future] = tsl::MakePromise<>();
+      done_promise_ = std::move(promise);
+      done_future_ = std::move(future);
+    }
     absl::Status Start() override { return absl::OkStatus(); }
-    bool Done() const override { return false; }
     void Finish(const absl::Status& status) override { status_ = status; }
     bool TryBeginOp() override { return true; }
     void EndOp() override {}
     absl::Status GetStatus() const override { return status_; }
-    absl::Status AwaitForDone() override { return status_; }
+    tsl::Future<> GetDoneFuture() const override { return done_future_; }
     bool IsDraining() const override { return false; }
     absl::StatusOr<size_t> ResolveStagingSlot(size_t) override {
       return absl::NotFoundError("no staging");
@@ -377,6 +381,8 @@ TEST(BlockTransportServerPushSessionTest,
 
     int unit_completed_calls = 0;
     absl::Status status_;
+    tsl::Promise<> done_promise_;
+    tsl::Future<> done_future_;
   };
 
   constexpr uint64_t kUuid = 99;

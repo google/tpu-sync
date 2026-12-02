@@ -233,7 +233,8 @@ class GrpcTransportServer::GrpcTransportServiceImpl final
 
     absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
         delegate_->GetSession(pull_req.uuid);
-    if (session.ok() && *session != nullptr && !(*session)->Done()) {
+    if (session.ok() && *session != nullptr &&
+        !(*session)->GetDoneFuture().IsReady()) {
       return new PullChunksReactor(delegate_, *std::move(session), pull_req);
     }
     if (!session.ok() && !absl::IsNotFound(session.status())) {

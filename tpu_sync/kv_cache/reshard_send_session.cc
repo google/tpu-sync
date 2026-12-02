@@ -93,11 +93,6 @@ class ReshardSendSession final
   // settled); a settled session has already released them.
   ~ReshardSendSession() override;
 
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
-  }
-
   void Finish(const absl::Status& status = absl::OkStatus()) override;
 
   bool TryBeginOp() override { return false; }
@@ -112,7 +107,7 @@ class ReshardSendSession final
     return status_;
   }
 
-  absl::Status AwaitForDone() override;
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
 
   bool IsDraining() const override {
     absl::MutexLock lock(mu_);
@@ -128,7 +123,7 @@ class ReshardSendSession final
   // async H2H peer pushes upon D2H completion. Non-blocking preconditions
   // (manager, transport, host staging layers, pool indices) are checked
   // synchronously and returned; the staging waits, copies and pushes run on a
-  // pipeline thread and report through GetStatus() / Done().
+  // pipeline thread and report through GetStatus() / GetDoneFuture().
   absl::Status Start() override;
 
   // Returns the buffer the device-to-host copy leased to |pool_idx|.
@@ -148,7 +143,7 @@ class ReshardSendSession final
   }
 
   absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    if (transfer_plan_ == nullptr || Done()) {
+    if (transfer_plan_ == nullptr || done_future_.IsReady()) {
       return absl::nullopt;
     }
     return transfer_plan_;
@@ -197,11 +192,27 @@ class ReshardSendSession final
   }
   uint64_t uuid() const { return request().uuid(); }
 
+  // RAII helper that resolves |done_promise_| after |mu_| is released.
+  // Declare before `absl::MutexLock lock(mu_)` so destruction runs unlocked.
+  struct DoneSettlement {
+    tsl::Promise<> promise;
+    absl::Status status;
+    DoneSettlement() = default;
+    DoneSettlement(const DoneSettlement&) = delete;
+    DoneSettlement& operator=(const DoneSettlement&) = delete;
+    ~DoneSettlement() {
+      if (promise) {
+        promise.Set(std::move(status));
+      }
+    }
+  };
+
   // Records completion or failure of one (pool, peer) push operation and
   // releases staging resources once all scheduled pushes settle.
   void RecordPushCompletion(const absl::Status& status);
   void StartPoolPush(size_t pool_idx);
-  void SettleLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void SettleLocked(DoneSettlement* settlement)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void ReleaseLeasesLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   kv_cache::KVCacheManagerBase* const base_ = nullptr;
@@ -220,7 +231,9 @@ class ReshardSendSession final
   int in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
   bool finalizing_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
   std::vector<raiden::PjRtCopyFuture> d2h_futures_ ABSL_GUARDED_BY(mu_);
   bool leases_released_ ABSL_GUARDED_BY(mu_) = false;
   // The last op already closed the idle data connections (kPerTransfer).
@@ -356,7 +369,11 @@ ReshardSendSession::ReshardSendSession(
           std::make_shared<const TransferPlan>(std::move(transfer_plan))),
       remaining_pool_peer_pushes_(remaining_pool_peer_pushes),
       staging_layer_manager_(HostLayersBounded() ? base->num_host_layers()
-                                                 : 0) {}
+                                                 : 0) {
+  auto [done_promise, done_future] = tsl::MakePromise<>();
+  done_promise_ = std::move(done_promise);
+  done_future_ = std::move(done_future);
+}
 
 ReshardSendSession::~ReshardSendSession() {
   absl::MutexLock lock(mu_);
@@ -372,7 +389,7 @@ absl::StatusOr<size_t> ReshardSendSession::AcquireStagingSlot(size_t pool_idx) {
   }
   {
     absl::MutexLock lock(mu_);
-    if (done_ || finalizing_) {
+    if (finalizing_) {
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
     }
@@ -384,7 +401,7 @@ absl::StatusOr<size_t> ReshardSendSession::AcquireStagingSlot(size_t pool_idx) {
   }
   {
     absl::MutexLock lock(mu_);
-    if (done_ || finalizing_) {
+    if (finalizing_) {
       staging_layer_manager_.Release(pool_idx);
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
@@ -407,7 +424,7 @@ absl::StatusOr<size_t> ReshardSendSession::LookupStagingSlot(
   }
   {
     absl::MutexLock lock(mu_);
-    if (done_ || finalizing_) {
+    if (finalizing_) {
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
     }
@@ -437,7 +454,7 @@ absl::Status ReshardSendSession::ValidatePushPreconditions() const {
 absl::Status ReshardSendSession::Start() {
   {
     absl::MutexLock lock(mu_);
-    if (done_ || finalizing_) {
+    if (finalizing_) {
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
     }
@@ -542,7 +559,7 @@ void ReshardSendSession::ExecutePushPipeline(
     }
     {
       absl::MutexLock lock(mu_);
-      if (done_ || finalizing_) {
+      if (finalizing_) {
         staging_layer_manager_.Release(pool_idx);
         return;
       }
@@ -595,7 +612,7 @@ void ReshardSendSession::StartPoolPush(size_t pool_idx) {
   });
   {
     absl::MutexLock lock(mu_);
-    if (done_ || finalizing_) {
+    if (finalizing_) {
       staging_layer_manager_.Release(pool_idx);
       return;
     }
@@ -648,7 +665,7 @@ void ReshardSendSession::StartPoolPush(size_t pool_idx) {
 
   {
     absl::MutexLock lock(mu_);
-    if (done_ || finalizing_) {
+    if (finalizing_) {
       staging_layer_manager_.Release(pool_idx);
       return;
     }
@@ -701,7 +718,7 @@ void ReshardSendSession::RecordPushCompletion(const absl::Status& status) {
     return absl::StrCat("uuid=", uuid(), " status=", status.code());
   });
   absl::MutexLock lock(mu_);
-  if (done_ || finalizing_) return;
+  if (finalizing_) return;
   if (!status.ok()) {
     LOG(ERROR) << "Pool reshard send failed uuid=" << uuid() << ": " << status;
     if (status_.ok()) {
@@ -718,8 +735,9 @@ void ReshardSendSession::RecordPushCompletion(const absl::Status& status) {
 }
 
 void ReshardSendSession::Finish(const absl::Status& status) {
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
-  if (done_ || finalizing_) return;
+  if (finalizing_) return;
   if (!status.ok() && status_.ok()) {
     status_ = status;
   }
@@ -733,14 +751,8 @@ void ReshardSendSession::Finish(const absl::Status& status) {
   // failure or the last scheduled success. A send that pushed therefore
   // settles in EndOp, which releases its data connections first.
   if (in_flight_ == 0) {
-    SettleLocked();
+    SettleLocked(&settlement);
   }
-}
-
-absl::Status ReshardSendSession::AwaitForDone() {
-  absl::MutexLock lock(mu_);
-  mu_.Await(absl::Condition(&done_));
-  return status_;
 }
 
 absl::Status ReshardSendSession::OnDataReceived(
@@ -755,22 +767,24 @@ void ReshardSendSession::EndOp() {
   // Under kPerTransfer the last op of a send closes the idle data
   // connections to |dst_peers_| before it is counted out, also while the
   // manager is being destroyed: every push has returned its socket by now,
-  // and ~KVCacheManagerWithTransfer is still parked in AwaitForDone(), which
-  // this op releases, so the manager, |base_| and its transport are alive.
-  // transport_server() cannot contend on server_init_mu_ either: every
+  // and ~KVCacheManagerWithTransfer is still parked in GetDoneFuture().Await(),
+  // which this op releases, so the manager, |base_| and its transport are
+  // alive. transport_server() cannot contend on server_init_mu_ either: every
   // StopTransportServer() call is in a destructor that runs only after that
   // wait. The check and the decrement share a critical section so a Finish()
   // that starts finalizing in between cannot settle the send unreleased.
   while (true) {
+    DoneSettlement settlement;
     {
       absl::MutexLock lock(mu_);
       const bool release_due =
           data_connection_reuse_ == DataConnectionReuse::kPerTransfer &&
-          in_flight_ == 1 && finalizing_ && !done_ && !connections_released_;
+          in_flight_ == 1 && finalizing_ && done_promise_ &&
+          !connections_released_;
       if (!release_due) {
         --in_flight_;
-        if (finalizing_ && in_flight_ == 0 && !done_) {
-          SettleLocked();
+        if (finalizing_ && in_flight_ == 0 && done_promise_) {
+          SettleLocked(&settlement);
         }
         return;
       }
@@ -788,13 +802,14 @@ void ReshardSendSession::ReleaseLeasesLocked() {
   base_->ReleasePoolStagingLeases(uuid());
 }
 
-void ReshardSendSession::SettleLocked() {
+void ReshardSendSession::SettleLocked(DoneSettlement* settlement) {
   // Every push of every pool has completed (or the send failed): release the
-  // host staging arena slots and mark done atomically under |mu_|.
+  // host staging arena slots and settle atomically under |mu_|.
   ReleaseLeasesLocked();
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
-  done_ = true;
+  settlement->promise = std::move(done_promise_);
+  settlement->status = status_;
 }
 
 }  // namespace tpu_raiden

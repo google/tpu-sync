@@ -591,7 +591,7 @@ TEST(DemandStagingTest, UnregisteringInFlightReceiverDefersUntilItSettles) {
   // When the admitted push ends the receive settles, and the plan, its
   // staging and the receive session go together.
   session->EndOp();
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(session->GetStatus().code(), absl::StatusCode::kCancelled);
   EXPECT_EQ(manager.base()->PlanHostBlocks(26, {2, 3}).status().code(),
             absl::StatusCode::kNotFound);
@@ -887,7 +887,7 @@ TEST(PoolReshardRecvTest,
   EXPECT_TRUE(session->TryBeginOp());
   session->Finish(absl::DeadlineExceededError("Socket read timed out"));
   session->EndOp();
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
   EXPECT_EQ(manager.base()->PoolStagingSummary()[0].free_slots, 2);
@@ -1039,15 +1039,15 @@ TEST(PoolReshardSendTest, CancelStopsAnIdleSend) {
   ABSL_ASSERT_OK(manager.AddPoolReshardSend(ValidPlan(/*uuid=*/6101),
                                             std::vector<int64_t>{0}));
   TF_ASSERT_OK_AND_ASSIGN(auto session, manager.GetSession(/*uuid=*/6101));
-  ASSERT_FALSE(session->Done());
+  ASSERT_FALSE(session->GetDoneFuture().IsReady());
 
   // A receive cancel finds no receive and leaves the send alone.
   EXPECT_TRUE(manager.CancelPoolReshardRecv(/*uuid=*/6101));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // No copy or push is in flight, so the cancel stops the send at once.
   EXPECT_TRUE(manager.CancelPoolReshardSend(/*uuid=*/6101));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kCancelled));
 }
 
@@ -1315,7 +1315,7 @@ TEST(PoolReshardSessionLookupTest,
       manager.GetSession(/*uuid=*/8001);
   ABSL_ASSERT_OK(recv_session);
   ASSERT_NE(*recv_session, nullptr);
-  EXPECT_FALSE((*recv_session)->Done());
+  EXPECT_FALSE((*recv_session)->GetDoneFuture().IsReady());
   EXPECT_THAT(manager.base()->GetSession(/*uuid=*/8001),
               IsOkAndHolds(*recv_session));
 
@@ -1349,7 +1349,7 @@ TEST(PoolReshardSessionLookupTest,
       manager.GetSession(/*uuid=*/8002);
   ABSL_ASSERT_OK(send_session);
   ASSERT_NE(*send_session, nullptr);
-  EXPECT_FALSE((*send_session)->Done());
+  EXPECT_FALSE((*send_session)->GetDoneFuture().IsReady());
   EXPECT_THAT(manager.base()->GetSession(/*uuid=*/8002),
               IsOkAndHolds(*send_session));
 
@@ -1388,7 +1388,7 @@ TEST(PoolReshardSessionLookupTest,
 
   // The rejection precedes ExecuteLayerH2d, so the receive is still live and
   // unfailed.
-  EXPECT_FALSE((*recv_session)->Done());
+  EXPECT_FALSE((*recv_session)->GetDoneFuture().IsReady());
   EXPECT_FALSE((*recv_session)->IsDraining());
   ABSL_EXPECT_OK((*recv_session)->GetStatus());
   ABSL_EXPECT_OK(manager.UnregisterActivePlan(/*uuid=*/8003));

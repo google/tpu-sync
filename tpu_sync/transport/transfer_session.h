@@ -45,13 +45,15 @@ class TransferSession {
   // Thread-safe.
   virtual absl::Status Start() = 0;
 
-  // Returns true once the session's outcome has been decided and all in-flight
-  // operations have drained.
-  virtual bool Done() const = 0;
+  // Returns a future that becomes ready once the session's outcome has been
+  // decided and all in-flight operations have drained, resolving to the
+  // session's terminal status (GetStatus()). Callers may check completion via
+  // IsReady(), block via Await(), or attach continuations via OnReady().
+  // Thread-safe.
+  virtual tsl::Future<> GetDoneFuture() const = 0;
 
   // Records the session's outcome with |status| and transitions the session
-  // into draining (or marks it done immediately if no operations are in
-  // flight).
+  // into draining (or settles it immediately if no operations are in flight).
   virtual void Finish(const absl::Status& status = absl::OkStatus()) = 0;
 
   // Attempts to admit an incoming push on this session, returning true if the
@@ -66,9 +68,6 @@ class TransferSession {
 
   // Returns the session's status (OkStatus() unless the session has failed).
   virtual absl::Status GetStatus() const = 0;
-
-  // Blocks until Done() becomes true and returns GetStatus().
-  virtual absl::Status AwaitForDone() = 0;
 
   // Returns true if the session's outcome has been decided and it is draining
   // in-flight operations (or has finished draining).

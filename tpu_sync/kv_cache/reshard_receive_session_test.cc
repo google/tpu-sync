@@ -512,7 +512,7 @@ TEST(ReshardReceiveSessionTest, BoundedStagingSlotAcquisitionAndRelease) {
   session->Finish(absl::CancelledError("cancelled"));
   cancel_waiter.join();
   EXPECT_THAT(slot0_cancelled, StatusIs(absl::StatusCode::kCancelled));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->ResolveStagingSlot(1),
               StatusIs(absl::StatusCode::kCancelled));
 
@@ -529,7 +529,7 @@ TEST(ReshardReceiveSessionTest, BoundedStagingSlotAcquisitionAndRelease) {
   EXPECT_THAT(timeout_session->ResolveStagingSlot(0), IsOkAndHolds(0u));
   EXPECT_THAT(timeout_session->ResolveStagingSlot(1),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
-  EXPECT_TRUE(timeout_session->Done());
+  EXPECT_TRUE(timeout_session->GetDoneFuture().IsReady());
   EXPECT_THAT(timeout_session->GetStatus(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
   EXPECT_THAT(timeout_session->ResolveStagingSlot(0),
@@ -630,7 +630,7 @@ TEST(ReshardReceiveSessionTest,
   ABSL_EXPECT_OK(session->OnDataReceived(/*major_dimension_idx=*/0,
                                          /*minor_dimension_indices=*/{},
                                          /*shard_ids=*/{}));
-  ABSL_EXPECT_OK(session->AwaitForDone());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
   const std::vector<std::pair<size_t, size_t>> expected_uploads = {{1, 0},
                                                                    {0, 1}};
   EXPECT_EQ(base.uploaded_host_slot_by_pool(), expected_uploads);

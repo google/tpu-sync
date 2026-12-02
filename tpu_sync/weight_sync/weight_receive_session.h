@@ -74,12 +74,11 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
 
   uint64_t uuid() const { return uuid_; }
 
-  bool Done() const override;
+  tsl::Future<> GetDoneFuture() const override;
   void Finish(const absl::Status& status = absl::OkStatus()) override;
   bool TryBeginOp() override;
   void EndOp() override;
   absl::Status GetStatus() const override;
-  absl::Status AwaitForDone() override;
   bool IsDraining() const override;
   absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override;
   absl::Status OnDataReceived(size_t major_dimension_idx,
@@ -120,8 +119,10 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   bool started_ ABSL_GUARDED_BY(mu_) = false;
   size_t in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
 
   mutable absl::Mutex progress_mu_;
   absl::flat_hash_map<uint64_t, size_t> remaining_per_layer_

@@ -271,7 +271,7 @@ TEST(TransferSendSessionTest,
 
   session->ValidateAndBeginPull({0}, now);
   session->StartPush({peer}, /*src_block_ids=*/{0}, /*dst_block_ids=*/{0});
-  ABSL_ASSERT_OK(session->AwaitForDone());
+  ABSL_ASSERT_OK(session->GetDoneFuture().Await());
 
   // The send's last op closes the idle connections to its peer before the
   // send is done, so nothing is left once AwaitForDone() returns.
@@ -295,7 +295,7 @@ TEST(TransferSendSessionTest, PooledPolicyKeepsIdlePeerConnections) {
 
   session->ValidateAndBeginPull({0}, now);
   session->StartPush({peer}, /*src_block_ids=*/{0}, /*dst_block_ids=*/{0});
-  ABSL_ASSERT_OK(session->AwaitForDone());
+  ABSL_ASSERT_OK(session->GetDoneFuture().Await());
 
   EXPECT_EQ(base.transport_server()->IdleConnectionCount(peer), 1u);
 }
@@ -324,13 +324,14 @@ TEST(TransferSendSessionTest,
   // Cancelling the send while its push runs starts draining it, but the
   // push in flight keeps it from finishing, and nothing is released yet.
   session->Finish(absl::CancelledError("consumer cancelled"));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(base.transport_server()->IdleConnectionCount(peer), 1u);
 
   // Completing the push ends the send: its last op closes the idle
   // connections to the consumer before the send is done.
   base.CompleteH2h(0, std::vector<int>{0});
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
   EXPECT_EQ(base.transport_server()->IdleConnectionCount(peer), 0u);
 }
 
@@ -357,7 +358,8 @@ TEST(TransferSendSessionTest,
 
   session->Finish(absl::CancelledError("consumer cancelled"));
   base.CompleteH2h(0, std::vector<int>{0});
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
 
   EXPECT_EQ(base.transport_server()->IdleConnectionCount(peer), 1u);
 }
@@ -396,20 +398,20 @@ TEST(TransferSendSessionTest, SendSessionImplementsTransferSessionInterface) {
   session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{0, 1},
                      /*dst_block_ids=*/{0, 1});
   EXPECT_EQ(allocator->num_free_slots(), 1);
-  EXPECT_FALSE(base_session->Done());
+  EXPECT_FALSE(base_session->GetDoneFuture().IsReady());
   EXPECT_FALSE(base_session->IsDraining());
   ABSL_EXPECT_OK(base_session->GetStatus());
 
   base_session->Finish(absl::UnavailableError("peer disconnected"));
   EXPECT_TRUE(base_session->IsDraining());
-  EXPECT_FALSE(base_session->Done());
+  EXPECT_FALSE(base_session->GetDoneFuture().IsReady());
   EXPECT_THAT(base_session->GetStatus(),
               StatusIs(absl::StatusCode::kUnavailable));
 
   base.CompleteD2h(0, absl::OkStatus());
-  EXPECT_TRUE(base_session->Done());
+  EXPECT_TRUE(base_session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 2);
-  EXPECT_THAT(base_session->AwaitForDone(),
+  EXPECT_THAT(base_session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kUnavailable));
 }
 
@@ -427,8 +429,8 @@ TEST(TransferSendSessionTest,
   session1->ValidateAndBeginPull({0}, now);
   session1->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{0},
                       /*dst_block_ids=*/{0});
-  ABSL_EXPECT_OK(session1->AwaitForDone());
-  EXPECT_TRUE(session1->Done());
+  ABSL_EXPECT_OK(session1->GetDoneFuture().Await());
+  EXPECT_TRUE(session1->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 2);
 
   // Session 2 shares the same StagingBlockAllocator and must still be able to
@@ -439,8 +441,8 @@ TEST(TransferSendSessionTest,
   session2->ValidateAndBeginPull({1}, now);
   session2->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{1},
                       /*dst_block_ids=*/{0});
-  ABSL_EXPECT_OK(session2->AwaitForDone());
-  EXPECT_TRUE(session2->Done());
+  ABSL_EXPECT_OK(session2->GetDoneFuture().Await());
+  EXPECT_TRUE(session2->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 2);
 }
 
@@ -468,7 +470,7 @@ TEST(TransferSendSessionTest,
   });
 
   absl::SleepFor(absl::Milliseconds(20));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // Cancelling the session must wake AcquireWithTimeout promptly without
   // waiting for the 60-second deadline and without poisoning the allocator.
@@ -478,7 +480,7 @@ TEST(TransferSendSessionTest,
             std::future_status::ready);
   EXPECT_LT(absl::Now() - cancel_start, absl::Seconds(1));
 
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 0);
 
   // Returning the held slot leaves the shared allocator healthy.
@@ -500,18 +502,18 @@ TEST(TransferSendSessionTest,
       &base, allocator.get(), /*uuid=*/103, /*block_ids=*/{0},
       /*deadline=*/now + std::chrono::seconds(5), /*register_start=*/now);
   session->ValidateAndBeginPull({0}, now);
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // Finish occurs after ValidateAndBeginPull but before StartPush executes on
   // the detached worker thread. AcquireStagingWithRetry checks draining_/done_
   // and must not assign staging_ or issue any D2H/H2H operations.
   session->Finish(absl::CancelledError("peer disconnected before StartPush"));
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
 
   session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{0},
                      /*dst_block_ids=*/{0});
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(base.d2h_calls(), 0);
   EXPECT_EQ(base.h2h_calls(), 0);
   EXPECT_EQ(allocator->num_free_slots(), 2);
@@ -536,31 +538,31 @@ TEST(TransferSendSessionTest,
   // Both D2H copies (layers 0 and 1) have been issued; slot is held.
   ASSERT_EQ(base.d2h_calls(), 2);
   EXPECT_EQ(allocator->num_free_slots(), 0);
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // Complete Layer 0 D2H so Layer 0 H2H starts on push_pool.
   base.CompleteD2h(0, absl::OkStatus());
   ASSERT_TRUE(base.WaitForH2hCalls(1, absl::Seconds(2)));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // Fail/timeout the session while Layer 0 H2H and Layer 1 D2H are in flight.
   session->Finish(absl::DeadlineExceededError("send deadline exceeded"));
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 0);
 
   // Layer 0 H2H finishes first: Done() MUST remain false and staging MUST
   // remain pinned because Layer 1 D2H is still accessing HBM & host staging.
   base.CompleteH2h(0, std::vector<int>{0});
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 0);
 
   // Layer 1 D2H finishes: because the session is draining, Layer 1 H2H is NOT
   // started, staging is immediately released, and Done() becomes true.
   base.CompleteD2h(1, absl::OkStatus());
-  EXPECT_THAT(session->AwaitForDone(),
+  EXPECT_THAT(session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 1);
   EXPECT_EQ(base.h2h_calls(), 1);
 
@@ -624,8 +626,8 @@ TEST(TransferSendSessionTest,
   session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{0},
                      /*dst_block_ids=*/{0});
 
-  ABSL_EXPECT_OK(session->AwaitForDone());
-  EXPECT_TRUE(session->Done());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 2);
 }
 
@@ -643,9 +645,9 @@ TEST(TransferSendSessionTest,
   session->StartPush(/*remote_data_endpoints=*/{}, /*src_block_ids=*/{0},
                      /*dst_block_ids=*/{0});
 
-  EXPECT_THAT(session->AwaitForDone(),
+  EXPECT_THAT(session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 2);
 }
 
@@ -665,7 +667,7 @@ TEST(TransferSendSessionTest, StatusIsFrozenOnceSessionIsDrainingOrDone) {
 
   session->Finish(absl::OkStatus());
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   ABSL_EXPECT_OK(session->GetStatus());
 
   // Subsequent error while draining must not overwrite the frozen status_.
@@ -673,8 +675,8 @@ TEST(TransferSendSessionTest, StatusIsFrozenOnceSessionIsDrainingOrDone) {
   ABSL_EXPECT_OK(session->GetStatus());
 
   base.CompleteD2h(0, absl::OkStatus());
-  ABSL_EXPECT_OK(session->AwaitForDone());
-  EXPECT_TRUE(session->Done());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
 
   // Subsequent error after done must not overwrite the frozen status_.
   session->Finish(absl::InternalError("late error"));
@@ -701,8 +703,8 @@ TEST(TransferSendSessionTest, ReleaseStagingBlocksClearsD2hLayerFuturesOnDone) {
   EXPECT_EQ(allocator->num_free_slots(), 1);
 
   base.CompleteD2h(0, absl::OkStatus());
-  ABSL_EXPECT_OK(session->AwaitForDone());
-  EXPECT_TRUE(session->Done());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 2);
   // Releasing the staging drops the future, so readers are not gated.
   tsl::Future<> released =
@@ -737,7 +739,7 @@ TEST(TransferSendSessionTest,
   EXPECT_TRUE(session->IsDraining());
   EXPECT_THAT(session->GetStatus(),
               StatusIs(absl::StatusCode::kResourceExhausted));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 0);
 
   // A reader gating on the never-issued layer 2 is told about the failure.
@@ -747,9 +749,9 @@ TEST(TransferSendSessionTest,
   // The issued copy of layer 0 still pins the staging; its completion settles
   // the send without starting any push.
   base.CompleteD2h(0, absl::OkStatus());
-  EXPECT_THAT(session->AwaitForDone(),
+  EXPECT_THAT(session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kResourceExhausted));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(allocator->num_free_slots(), 1);
   EXPECT_EQ(base.h2h_calls(), 0);
 }
@@ -804,11 +806,12 @@ TEST(TransferSendSessionTest,
   // and the held-back dispatch of layer 2 is the send's last op.
   session->Finish(absl::CancelledError("consumer cancelled"));
   base.CompleteD2h(1);
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   layer2_may_fail.Notify();
   ASSERT_EQ(push.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
   EXPECT_EQ(base.transport_server()->IdleConnectionCount(peer), 0u);
   EXPECT_EQ(base.h2h_calls(), 1);
   EXPECT_EQ(allocator->num_free_slots(), 2);
@@ -834,8 +837,9 @@ TEST(TransferSendSessionTest, FailedD2hDispatchOnFirstLayerSettlesAtOnce) {
                      /*dst_block_ids=*/{0});
 
   EXPECT_EQ(base.d2h_calls(), 1);
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kInternal));
-  EXPECT_TRUE(session->Done());
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(base.h2h_calls(), 0);
   EXPECT_EQ(allocator->num_free_slots(), 2);
 }
@@ -861,10 +865,11 @@ TEST(TransferSendSessionTest, CancelledSendWhosePushThenFailsKeepsCancelled) {
 
   session->Finish(absl::CancelledError("consumer cancelled"));
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   base.CompleteH2h(0, absl::InternalError("push failed"));
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
   EXPECT_EQ(allocator->num_free_slots(), 2);
 }
 
@@ -901,9 +906,9 @@ TEST(TransferSendSessionTest,
   // The send settles with the last push to complete, whichever layer it is.
   base.CompleteH2h(0, std::vector<int>{2, 0});
   base.CompleteH2h(2, std::vector<int>{2, 0});
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   base.CompleteH2h(1, std::vector<int>{2, 0});
-  ABSL_EXPECT_OK(session->AwaitForDone());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
   EXPECT_EQ(base.host_block_manager()->num_free_blocks(), 4);
 }
 
@@ -923,11 +928,12 @@ TEST(TransferSendSessionTest,
   // push is still in flight.
   base.CompleteH2h(0, absl::InternalError("socket reset"));
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kInternal));
 
   base.CompleteH2h(1, std::vector<int>{2, 0});
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
   EXPECT_EQ(session->Details().phase, "push");
 }
 
@@ -947,7 +953,7 @@ TEST(TransferSendSessionTest,
   // its push runs is attributed to the push rather than to staging.
   session->Finish(absl::DeadlineExceededError("send deadline exceeded"));
   base.CompleteH2h(0, std::vector<int>{2, 0});
-  EXPECT_THAT(session->AwaitForDone(),
+  EXPECT_THAT(session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
   EXPECT_EQ(session->Details().phase, "push");
 }
@@ -962,7 +968,7 @@ TEST(TransferSendSessionTest, HostSourceWithNoLayersSettlesWithoutAPush) {
   session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{2, 0},
                      /*dst_block_ids=*/{1, 3});
 
-  ABSL_EXPECT_OK(session->AwaitForDone());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
   EXPECT_EQ(base.h2h_calls(), 0);
   EXPECT_EQ(base.d2h_calls(), 0);
 }
@@ -978,7 +984,8 @@ TEST(TransferSendSessionTest, HostSourceFinishedBeforeStartPushIssuesNothing) {
   session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{2, 0},
                      /*dst_block_ids=*/{1, 3});
 
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
   EXPECT_EQ(base.h2h_calls(), 0);
   EXPECT_EQ(base.d2h_calls(), 0);
 }

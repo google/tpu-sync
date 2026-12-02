@@ -147,8 +147,8 @@ TEST(WeightGrpcTransportDelegateTest, PushEndToEndWithServerAndSessions) {
       *std::move(send_or);
 
   ASSERT_THAT(send_session->Start(), IsOk());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
-  EXPECT_THAT(recv_session->AwaitForDone(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
 
   EXPECT_THAT((dst_buffers[BufferShardKey{0, 0}]),
               ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
@@ -218,8 +218,8 @@ TEST(WeightGrpcTransportDelegateTest, PullEndToEndWithServerAndSessions) {
       *std::move(recv_or);
 
   ASSERT_THAT(recv_session->Start(), IsOk());
-  EXPECT_THAT(recv_session->AwaitForDone(), IsOk());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(dst, ElementsAre(11, 22, 33, 44));
 
   EXPECT_THAT(delegate.UnregisterSession(202), IsOk());
@@ -288,7 +288,7 @@ TEST(WeightGrpcTransportDelegateTest, RegistrationAndErrorHandling) {
                                         .payload = payload, .byte_offset = 0}},
                                 }),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_TRUE(fail_session->Done());
+  EXPECT_TRUE(fail_session->GetDoneFuture().IsReady());
   EXPECT_THAT(fail_session->GetStatus(),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
@@ -350,7 +350,7 @@ TEST(WeightGrpcTransportDelegateTest,
                                         .payload = payload, .byte_offset = 0}},
                                 }),
               StatusIs(absl::StatusCode::kCancelled));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
   server.Stop();

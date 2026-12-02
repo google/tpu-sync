@@ -238,10 +238,10 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveWholeModelEndToEnd) {
       *std::move(send_session_or);
 
   ASSERT_THAT(send_session->Start(), IsOk());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
-  EXPECT_THAT(recv_session->AwaitForDone(), IsOk());
-  EXPECT_TRUE(send_session->Done());
-  EXPECT_TRUE(recv_session->Done());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_TRUE(send_session->GetDoneFuture().IsReady());
+  EXPECT_TRUE(recv_session->GetDoneFuture().IsReady());
 
   EXPECT_THAT(router.ReadHostBuffer(0, 0), ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
   EXPECT_THAT(router.ReadHostBuffer(1, 0), ElementsAre(0, 10, 20, 30, 40, 0));
@@ -357,8 +357,8 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveWholeModelEndToEnd) {
       *std::move(recv_session_or);
 
   ASSERT_THAT(recv_session->Start(), IsOk());
-  EXPECT_THAT(recv_session->AwaitForDone(), IsOk());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(dst_l0_s0, ElementsAre(11, 22, 33, 44, 55, 66, 77, 88));
   EXPECT_THAT(dst_l1_s0, ElementsAre(1, 2, 0, 0, 3, 4));
 
@@ -426,9 +426,9 @@ TEST(WeightSendSessionTest, PullSendFanoutServesMultipleReceivers) {
   ASSERT_THAT(recv_a->Start(), IsOk());
   ASSERT_THAT(recv_b->Start(), IsOk());
 
-  EXPECT_THAT(recv_a->AwaitForDone(), IsOk());
-  EXPECT_THAT(recv_b->AwaitForDone(), IsOk());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
+  EXPECT_THAT(recv_a->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(recv_b->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(dst_a, ElementsAre(42, 43, 44, 45));
   EXPECT_THAT(dst_b, ElementsAre(42, 43, 44, 45));
 
@@ -463,15 +463,15 @@ TEST(WeightSendSessionTest, PullSendWaitsForResponseOwnerReleaseToDrain) {
   ASSERT_THAT(resp_or, IsOk());
 
   EXPECT_TRUE(send_session->IsDraining());
-  EXPECT_FALSE(send_session->Done());
+  EXPECT_FALSE(send_session->GetDoneFuture().IsReady());
 
   // External EndOp() must be a no-op and not prematurely drain internal leases.
   send_session->EndOp();
-  EXPECT_FALSE(send_session->Done());
+  EXPECT_FALSE(send_session->GetDoneFuture().IsReady());
 
   resp_or->owner.reset();
-  EXPECT_TRUE(send_session->Done());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
+  EXPECT_TRUE(send_session->GetDoneFuture().IsReady());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
 }
 
 TEST(WeightSendSessionTest, PullSendStartSucceedsAfterEarlyPullCompletion) {
@@ -501,7 +501,7 @@ TEST(WeightSendSessionTest, PullSendStartSucceedsAfterEarlyPullCompletion) {
   absl::StatusOr<PullChunksResponse> resp_or = router.OnPullChunks(req);
   ASSERT_THAT(resp_or, IsOk());
   resp_or->owner.reset();
-  EXPECT_TRUE(send_session->Done());
+  EXPECT_TRUE(send_session->GetDoneFuture().IsReady());
 
   // Start() succeeds once, and rejects a duplicate call.
   EXPECT_THAT(send_session->Start(), IsOk());
@@ -557,16 +557,16 @@ TEST(WeightSendSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
       WeightSendSession::CreatePushSendSession(&client, spec, unused_provider);
   ASSERT_THAT(push_send_or, IsOk());
   ASSERT_THAT((*push_send_or)->Start(), IsOk());
-  EXPECT_TRUE((*push_send_or)->Done());
-  EXPECT_THAT((*push_send_or)->AwaitForDone(), IsOk());
+  EXPECT_TRUE((*push_send_or)->GetDoneFuture().IsReady());
+  EXPECT_THAT((*push_send_or)->GetDoneFuture().Await(), IsOk());
 
   spec.set_uuid(4);
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> pull_send_or =
       WeightSendSession::CreatePullSendSession(spec, unused_provider);
   ASSERT_THAT(pull_send_or, IsOk());
   ASSERT_THAT((*pull_send_or)->Start(), IsOk());
-  EXPECT_TRUE((*pull_send_or)->Done());
-  EXPECT_THAT((*pull_send_or)->AwaitForDone(), IsOk());
+  EXPECT_TRUE((*pull_send_or)->GetDoneFuture().IsReady());
+  EXPECT_THAT((*pull_send_or)->GetDoneFuture().Await(), IsOk());
 }
 
 TEST(WeightSendSessionTest, TransferSessionInterfaceContracts) {
@@ -643,14 +643,14 @@ TEST(WeightSendSessionTest, PushSendWaitsForDataReadyFutureBeforeSending) {
 
   EXPECT_FALSE(send_session->GetDataReadyFuture(0).IsReady());
   ASSERT_THAT(send_session->Start(), IsOk());
-  EXPECT_FALSE(send_session->Done());
+  EXPECT_FALSE(send_session->GetDoneFuture().IsReady());
 
   // Populate host memory (simulating async D2H) and resolve the ready future.
   src = {9, 8, 7, 6};
   promise.Set(absl::OkStatus());
 
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
-  EXPECT_THAT(recv_session->AwaitForDone(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(router.ReadHostBuffer(0, 0), ElementsAre(9, 8, 7, 6));
   server.Stop();
 }
@@ -681,7 +681,7 @@ TEST(WeightSendSessionTest, PushSendFailsOnDataReadyError) {
   ASSERT_THAT(send_or, IsOk());
   ASSERT_THAT((*send_or)->Start(), IsOk());
   promise.Set(absl::InternalError("d2h failed"));
-  EXPECT_THAT((*send_or)->AwaitForDone(),
+  EXPECT_THAT((*send_or)->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kInternal));
 }
 
@@ -737,14 +737,14 @@ TEST(WeightSendSessionTest, PullSendWaitsForDataReadyFutureBeforeServing) {
       *std::move(recv_or);
 
   ASSERT_THAT(recv_session->Start(), IsOk());
-  EXPECT_FALSE(recv_session->Done());
+  EXPECT_FALSE(recv_session->GetDoneFuture().IsReady());
 
   // Populate host memory and resolve D2H future; pull completes with new bytes.
   *src = {12, 34, 56, 78};
   promise.Set(absl::OkStatus());
 
-  EXPECT_THAT(recv_session->AwaitForDone(), IsOk());
-  EXPECT_THAT(send_session->AwaitForDone(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(dst, ElementsAre(12, 34, 56, 78));
   server.Stop();
 }
@@ -795,9 +795,9 @@ TEST(WeightSendSessionTest, PullSendFailsOnDataReadyError) {
   ASSERT_THAT((*recv_or)->Start(), IsOk());
 
   promise.Set(absl::InternalError("d2h failed"));
-  EXPECT_THAT((*recv_or)->AwaitForDone(),
+  EXPECT_THAT((*recv_or)->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kInternal));
-  EXPECT_THAT((*send_or)->AwaitForDone(),
+  EXPECT_THAT((*send_or)->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kInternal));
   server.Stop();
 }
@@ -866,7 +866,7 @@ TEST(WeightSendSessionTest, DataReadyGuardsInvalidFutureAndUnknownBuf) {
                                   absl::MakeSpan(dst)),
                 StatusIs(absl::StatusCode::kNotFound));
     EXPECT_FALSE(provider_called_for_unknown);
-    EXPECT_FALSE((*send_or)->Done());
+    EXPECT_FALSE((*send_or)->GetDoneFuture().IsReady());
 
     // Valid pull still succeeds.
     EXPECT_THAT(client.PullChunks(server.address(),
@@ -876,7 +876,7 @@ TEST(WeightSendSessionTest, DataReadyGuardsInvalidFutureAndUnknownBuf) {
                                                     .chunk_batch_id = 0},
                                   absl::MakeSpan(dst)),
                 IsOk());
-    EXPECT_THAT((*send_or)->AwaitForDone(), IsOk());
+    EXPECT_THAT((*send_or)->GetDoneFuture().Await(), IsOk());
     EXPECT_THAT(dst, ElementsAre(1, 2, 3, 4));
     server.Stop();
   }
@@ -904,8 +904,55 @@ TEST(WeightSendSessionTest, DataReadyGuardsInvalidFutureAndUnknownBuf) {
 
     ASSERT_THAT(resp, IsOk());
     resp->owner.reset();
-    EXPECT_THAT((*send_or)->AwaitForDone(), IsOk());
+    EXPECT_THAT((*send_or)->GetDoneFuture().Await(), IsOk());
   }
+}
+
+TEST(WeightSendSessionTest, GetDoneFutureSupportsOnReadyBeforeAndAfterSettle) {
+  const std::vector<uint8_t> src = {1, 2, 3, 4};
+  ::tpu_sync::rpc::StartTransferRequest spec;
+  spec.set_uuid(8008);
+  {
+    auto* entry = (*spec.mutable_shard_push_schedules())[0].add_entries();
+    entry->add_dst_peers("127.0.0.1:1");
+    entry->set_layer_idx(0);
+    entry->set_dst_shard_idx(0);
+    entry->set_src_offset_bytes(0);
+    entry->set_dst_offset_bytes(0);
+    entry->set_size_bytes(4);
+  }
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
+      WeightSendSession::CreatePullSendSession(
+          spec, [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); });
+  ASSERT_THAT(send_or, IsOk());
+  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(send_or);
+  ASSERT_THAT(session->Start(), IsOk());
+
+  tsl::Future<> done = session->GetDoneFuture();
+  EXPECT_FALSE(done.IsReady());
+  bool pre_called = false;
+  absl::Status pre_status;
+  done.OnReady([&](absl::Status status) {
+    pre_called = true;
+    pre_status = std::move(status);
+  });
+  EXPECT_FALSE(pre_called);
+
+  session->Finish(absl::CancelledError("aborted"));
+  EXPECT_TRUE(done.IsReady());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
+  EXPECT_TRUE(pre_called);
+  EXPECT_THAT(pre_status, StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kCancelled));
+
+  bool post_called = false;
+  absl::Status post_status;
+  session->GetDoneFuture().OnReady([&](absl::Status status) {
+    post_called = true;
+    post_status = std::move(status);
+  });
+  EXPECT_TRUE(post_called);
+  EXPECT_THAT(post_status, StatusIs(absl::StatusCode::kCancelled));
 }
 
 }  // namespace

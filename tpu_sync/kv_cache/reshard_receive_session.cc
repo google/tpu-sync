@@ -88,11 +88,6 @@ class ReshardReceiveSession final
 
   ~ReshardReceiveSession() override { ReleaseStaging(); }
 
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
-  }
-
   // A pool-reshard receive only waits for its senders' pushes.
   absl::Status Start() override { return absl::OkStatus(); }
 
@@ -100,7 +95,7 @@ class ReshardReceiveSession final
 
   bool TryBeginOp() override {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) return false;
+    if (draining_) return false;
     ++in_flight_;
     return true;
   }
@@ -111,7 +106,7 @@ class ReshardReceiveSession final
     return status_;
   }
 
-  absl::Status AwaitForDone() override;
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
 
   bool IsDraining() const override {
     absl::MutexLock lock(mu_);
@@ -146,7 +141,7 @@ class ReshardReceiveSession final
   }
 
   absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    if (transfer_plan_ == nullptr || Done()) {
+    if (transfer_plan_ == nullptr || done_future_.IsReady()) {
       return absl::nullopt;
     }
     return transfer_plan_;
@@ -195,10 +190,26 @@ class ReshardReceiveSession final
       const kv_cache::KVCacheManagerBase& base,
       const ::tpu_sync::rpc::StartTransferRequest& plan);
 
+  // RAII helper that resolves |done_promise_| after |mu_| is released.
+  // Declare before `absl::MutexLock lock(mu_)` so destruction runs unlocked.
+  struct DoneSettlement {
+    tsl::Promise<> promise;
+    absl::Status status;
+    DoneSettlement() = default;
+    DoneSettlement(const DoneSettlement&) = delete;
+    DoneSettlement& operator=(const DoneSettlement&) = delete;
+    ~DoneSettlement() {
+      if (promise) {
+        promise.Set(std::move(status));
+      }
+    }
+  };
+
   void ReleaseStagingLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  void FinishLocked(const absl::Status& status = absl::OkStatus())
+  void FinishLocked(const absl::Status& status, DoneSettlement* settlement)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  void EndRecvOpLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void EndRecvOpLocked(DoneSettlement* settlement)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // Handles completion of |pool_idx|'s H2D upload and finalizes the
   // pool-reshard receive when all pools have completed or on error.
@@ -222,7 +233,9 @@ class ReshardReceiveSession final
   int in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
   bool reshard_finalizing_ ABSL_GUARDED_BY(mu_) = false;
   absl::flat_hash_set<size_t> expected_pool_indices_ ABSL_GUARDED_BY(mu_);
   absl::flat_hash_set<size_t> started_pool_indices_ ABSL_GUARDED_BY(mu_);
@@ -585,6 +598,9 @@ ReshardReceiveSession::ReshardReceiveSession(
           std::make_shared<const TransferPlan>(std::move(transfer_plan))),
       staging_layer_manager_(HostLayersBounded() ? base->num_host_layers()
                                                  : 0) {
+  auto [done_promise, done_future] = tsl::MakePromise<>();
+  done_promise_ = std::move(done_promise);
+  done_future_ = std::move(done_future);
   absl::MutexLock lock(mu_);
   chip_block_ids_.assign(chip_blocks.begin(), chip_blocks.end());
   for (int32_t pool_idx : request().transfer_pool_indices()) {
@@ -654,7 +670,8 @@ void ReshardReceiveSession::ReleaseStaging() {
   ReleaseStagingLocked();
 }
 
-void ReshardReceiveSession::FinishLocked(const absl::Status& status) {
+void ReshardReceiveSession::FinishLocked(const absl::Status& status,
+                                         DoneSettlement* settlement) {
   if (!status.ok() && status_.ok()) {
     status_ = status;
   }
@@ -662,9 +679,10 @@ void ReshardReceiveSession::FinishLocked(const absl::Status& status) {
   draining_ = true;
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
-  if (in_flight_ == 0 && !done_) {
+  if (in_flight_ == 0 && done_promise_) {
     ReleaseStagingLocked();
-    done_ = true;
+    settlement->promise = std::move(done_promise_);
+    settlement->status = status_;
   }
 }
 
@@ -680,7 +698,7 @@ absl::StatusOr<size_t> ReshardReceiveSession::AcquireStagingSlot(
   std::chrono::steady_clock::time_point deadline;
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return absl::CancelledError(
           absl::StrCat("Receive session ", uuid(), " is draining"));
     }
@@ -689,15 +707,16 @@ absl::StatusOr<size_t> ReshardReceiveSession::AcquireStagingSlot(
   }
   absl::StatusOr<size_t> slot =
       staging_layer_manager_.Acquire(pool_idx, deadline, &cancelled_);
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
   if (!slot.ok() && !absl::IsCancelled(slot.status())) {
-    FinishLocked(slot.status());
-  } else if (slot.ok() && (done_ || draining_)) {
+    FinishLocked(slot.status(), &settlement);
+  } else if (slot.ok() && draining_) {
     staging_layer_manager_.Release(pool_idx);
     slot = absl::CancelledError(
         absl::StrCat("Receive session ", uuid(), " is draining"));
   }
-  EndRecvOpLocked();
+  EndRecvOpLocked(&settlement);
   return slot;
 }
 
@@ -708,7 +727,7 @@ absl::StatusOr<size_t> ReshardReceiveSession::LookupStagingSlot(
   }
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return absl::CancelledError(
           absl::StrCat("Receive session ", uuid(), " is draining"));
     }
@@ -722,31 +741,28 @@ absl::StatusOr<size_t> ReshardReceiveSession::LookupStagingSlot(
 }
 
 void ReshardReceiveSession::Finish(const absl::Status& status) {
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
-  FinishLocked(status);
+  FinishLocked(status, &settlement);
 }
 
-absl::Status ReshardReceiveSession::AwaitForDone() {
-  absl::MutexLock lock(mu_);
-  mu_.Await(absl::Condition(&done_));
-  return status_;
-}
-
-void ReshardReceiveSession::EndRecvOpLocked() {
+void ReshardReceiveSession::EndRecvOpLocked(DoneSettlement* settlement) {
   if (in_flight_ <= 0) {
     LOG(DFATAL) << "Receive operation count underflow for UUID " << uuid();
     return;
   }
   --in_flight_;
-  if (draining_ && in_flight_ == 0 && !done_) {
+  if (draining_ && in_flight_ == 0 && done_promise_) {
     ReleaseStagingLocked();
-    done_ = true;
+    settlement->promise = std::move(done_promise_);
+    settlement->status = status_;
   }
 }
 
 void ReshardReceiveSession::EndOp() {
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
-  EndRecvOpLocked();
+  EndRecvOpLocked(&settlement);
 }
 
 absl::Status ReshardReceiveSession::RecordPoolReceivedLocked(size_t pool_idx) {
@@ -811,7 +827,7 @@ bool ReshardReceiveSession::RecordPoolH2dResultLocked(
 absl::Status ReshardReceiveSession::OnPoolReceived(size_t pool_idx) {
   {
     absl::MutexLock lock(mu_);
-    if (done_) {
+    if (!done_promise_) {
       return absl::NotFoundError(
           absl::StrCat("no active receiver for UUID ", uuid()));
     }
@@ -825,7 +841,7 @@ void ReshardReceiveSession::ExecuteEligiblePoolH2ds() {
   std::vector<std::pair<size_t, std::vector<int64_t>>> to_launch;
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return;
     }
     to_launch = CollectEligiblePoolH2dsLocked();
@@ -839,10 +855,11 @@ void ReshardReceiveSession::ExecuteEligiblePoolH2ds() {
       // it does not need. A copy already handed to the device cannot be
       // revoked; its in-flight count keeps the receive -- and its blocks --
       // owned until the copy ends.
+      DoneSettlement settlement;
       absl::MutexLock lock(mu_);
-      if (done_ || draining_) {
+      if (draining_) {
         staging_layer_manager_.Release(pool_idx);
-        EndRecvOpLocked();
+        EndRecvOpLocked(&settlement);
         continue;
       }
     }
@@ -892,7 +909,7 @@ void ReshardReceiveSession::FinishPoolH2d(size_t pool_idx,
   bool finished = false;
   {
     absl::MutexLock lock(mu_);
-    if (done_) {
+    if (!done_promise_) {
       return;
     }
     finished = RecordPoolH2dResultLocked(pool_idx, status);

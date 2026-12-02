@@ -135,9 +135,11 @@ struct ScopedPrometheusBackend {
 
 class StubReceiveSession : public TransferSession {
  public:
-  StubReceiveSession() = default;
+  StubReceiveSession() { InitDoneFuture(); }
   explicit StubReceiveSession(std::function<void()> on_data_received)
-      : on_data_received_(std::move(on_data_received)) {}
+      : on_data_received_(std::move(on_data_received)) {
+    InitDoneFuture();
+  }
 
   absl::Status Start() override { return absl::OkStatus(); }
   absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
@@ -146,42 +148,50 @@ class StubReceiveSession : public TransferSession {
   std::chrono::steady_clock::time_point deadline() const override {
     return std::chrono::steady_clock::time_point::max();
   }
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
-  }
   void Finish(const absl::Status& status) override {
-    absl::MutexLock lock(mu_);
-    if (!status.ok() && status_.ok()) {
-      status_ = status;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      if (!status.ok() && status_.ok()) {
+        status_ = status;
+      }
+      draining_ = true;
+      if (in_flight_ == 0 && done_promise_) {
+        promise_to_set = std::move(done_promise_);
+        terminal_status = status_;
+      }
     }
-    draining_ = true;
-    if (in_flight_ == 0) {
-      done_ = true;
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
     }
   }
   bool TryBeginOp() override {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) return false;
+    if (draining_) return false;
     ++in_flight_;
     return true;
   }
   void EndOp() override {
-    absl::MutexLock lock(mu_);
-    --in_flight_;
-    if (draining_ && in_flight_ == 0) {
-      done_ = true;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      --in_flight_;
+      if (draining_ && in_flight_ == 0 && done_promise_) {
+        promise_to_set = std::move(done_promise_);
+        terminal_status = status_;
+      }
+    }
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
     }
   }
   absl::Status GetStatus() const override {
     absl::MutexLock lock(mu_);
     return status_;
   }
-  absl::Status AwaitForDone() override {
-    absl::MutexLock lock(mu_);
-    mu_.Await(absl::Condition(&done_));
-    return status_;
-  }
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
   bool IsDraining() const override {
     absl::MutexLock lock(mu_);
     return draining_;
@@ -200,22 +210,26 @@ class StubReceiveSession : public TransferSession {
   tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) override {
     return tsl::Future<>(absl::OkStatus());
   }
-  bool WaitForDone(absl::Duration timeout) const {
-    absl::MutexLock lock(mu_);
-    return mu_.AwaitWithTimeout(absl::Condition(&done_), timeout);
-  }
   int in_flight() const {
     absl::MutexLock lock(mu_);
     return in_flight_;
   }
 
  private:
+  void InitDoneFuture() {
+    absl::MutexLock lock(mu_);
+    auto [promise, future] = tsl::MakePromise<>();
+    done_promise_ = std::move(promise);
+    done_future_ = std::move(future);
+  }
+
   std::function<void()> on_data_received_;
   mutable absl::Mutex mu_;
   int in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
 };
 
 class MockDelegate : public BlockTransportDelegate {
@@ -2296,7 +2310,7 @@ TEST(DecodeReadTimeoutTest, ExplicitPushBlockIdsReadTimesOut) {
   uint8_t ack = 0;
   EXPECT_THAT(ReadExact(fd, &ack, 1, /*timeout_ms=*/2000),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("eof")));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->GetStatus().ok());
 }
 
@@ -2355,7 +2369,7 @@ TEST(DecodeReadTimeoutTest, PayloadReadTimesOut) {
   EXPECT_THAT(ReadExact(fd, &final_ack, 1, /*timeout_ms=*/2000),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("eof")));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->GetStatus().ok());
 }
 
@@ -2392,8 +2406,10 @@ TEST(DecodeReadTimeoutTest, HandshakeAckWriteTimesOutAndReleasesLease) {
   ASSERT_EQ(::send(fd, s_header.data(), s_header.size(), MSG_NOSIGNAL),
             static_cast<ssize_t>(s_header.size()));
 
-  EXPECT_TRUE(session->WaitForDone(absl::Seconds(2)));
-  EXPECT_TRUE(session->Done());
+  auto done = std::make_shared<absl::Notification>();
+  session->GetDoneFuture().OnReady([done](absl::Status) { done->Notify(); });
+  EXPECT_TRUE(done->WaitForNotificationWithTimeout(absl::Seconds(2)));
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->GetStatus().ok());
 }
 
@@ -3039,6 +3055,11 @@ TEST(PeregrineRecvCompleteTest, PerRequestMetadataIsAcceptedAtCompletion) {
 TEST(PeregrineRecvCompleteTest, RejectsSenderSession) {
   class StubSendSession : public TransferSession {
    public:
+    StubSendSession() {
+      auto [promise, future] = tsl::MakePromise<>();
+      done_promise_ = std::move(promise);
+      done_future_ = std::move(future);
+    }
     absl::Status Start() override { return absl::OkStatus(); }
     absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
       return std::nullopt;
@@ -3046,10 +3067,9 @@ TEST(PeregrineRecvCompleteTest, RejectsSenderSession) {
     std::chrono::steady_clock::time_point deadline() const override {
       return std::chrono::steady_clock::time_point::max();
     }
-    bool Done() const override { return false; }
     void Finish(const absl::Status& status) override {}
     absl::Status GetStatus() const override { return absl::OkStatus(); }
-    absl::Status AwaitForDone() override { return absl::OkStatus(); }
+    tsl::Future<> GetDoneFuture() const override { return done_future_; }
     bool IsDraining() const override { return false; }
     bool TryBeginOp() override { return false; }
     void EndOp() override {
@@ -3069,6 +3089,10 @@ TEST(PeregrineRecvCompleteTest, RejectsSenderSession) {
     tsl::Future<> GetDataReadyFuture(size_t major_dim_idx) override {
       return tsl::Future<>(absl::OkStatus());
     }
+
+   private:
+    tsl::Promise<> done_promise_;
+    tsl::Future<> done_future_;
   };
 
   MockDelegate delegate(/*slice_size=*/64, /*max_blocks=*/1, /*num_layers=*/1,

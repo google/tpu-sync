@@ -69,13 +69,17 @@ using ::tpu_sync::rpc::StartTransferRequest;
 
 class StubRecvSession : public TransferSession {
  public:
+  StubRecvSession() {
+    auto [promise, future] = tsl::MakePromise<>();
+    done_promise_ = std::move(promise);
+    done_future_ = std::move(future);
+  }
   absl::Status Start() override { return absl::OkStatus(); }
-  bool Done() const override { return false; }
   void Finish(const absl::Status& status) override {}
   bool TryBeginOp() override { return true; }
   void EndOp() override {}
   absl::Status GetStatus() const override { return absl::OkStatus(); }
-  absl::Status AwaitForDone() override { return absl::OkStatus(); }
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
   bool IsDraining() const override { return false; }
   absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
     return unit;
@@ -94,6 +98,10 @@ class StubRecvSession : public TransferSession {
   std::chrono::steady_clock::time_point deadline() const override {
     return std::chrono::steady_clock::time_point::max();
   }
+
+ private:
+  tsl::Promise<> done_promise_;
+  tsl::Future<> done_future_;
 };
 
 kv_cache::KVCacheManagerBase MakeTestBase() {
@@ -457,7 +465,7 @@ void AcceptPushes(kv_cache::KVCacheManagerBase& receiver,
 // Waits up to `timeout` for `session` to settle.
 bool SettlesWithin(const TransferSession& session, absl::Duration timeout) {
   const absl::Time give_up = absl::Now() + timeout;
-  while (!session.Done()) {
+  while (!session.GetDoneFuture().IsReady()) {
     if (absl::Now() > give_up) return false;
     absl::SleepFor(absl::Milliseconds(1));
   }
@@ -508,11 +516,11 @@ TEST(ReshardSendSessionTest,
   // that trails the settle.
   ABSL_ASSERT_OK(session->Start());
   const absl::Time give_up = absl::Now() + absl::Seconds(10);
-  while (!session->Done()) {
+  while (!session->GetDoneFuture().IsReady()) {
     ASSERT_LT(absl::Now(), give_up) << "send did not settle";
   }
   EXPECT_EQ(transport.IdleConnectionCount(peer), 0u);
-  ABSL_EXPECT_OK(session->AwaitForDone());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
 }
 
 TEST(ReshardSendSessionTest,
@@ -547,7 +555,7 @@ TEST(ReshardSendSessionTest,
   // Cancelling the send while its pool copy runs starts finalizing it, but
   // the copy in flight keeps it from settling, and nothing is released yet.
   session->Finish(absl::CancelledError("transfer cancelled"));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(transport.IdleConnectionCount(peer), 1u);
   EXPECT_TRUE(session->plan().has_value());
 
@@ -555,8 +563,9 @@ TEST(ReshardSendSessionTest,
   // the idle connections to its peer, then the send settles.
   sender.CompleteCopy(/*pool_idx=*/0);
 
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
-  EXPECT_TRUE(session->Done());
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(transport.IdleConnectionCount(peer), 0u);
   EXPECT_FALSE(session->plan().has_value());
 }
@@ -586,11 +595,12 @@ TEST(ReshardSendSessionTest, CancelPoolReshardSendWaitsForACopyInFlight) {
 
   // A copy is in flight: the send is cancelled, but not stopped yet.
   EXPECT_FALSE(manager.CancelPoolReshardSend(/*uuid=*/1501));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // The copy ends, and with it the send.
   manager.fake().CompleteCopy(/*pool_idx=*/0);
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
   EXPECT_TRUE(manager.CancelPoolReshardSend(/*uuid=*/1501));
 }
 
@@ -621,7 +631,8 @@ TEST(ReshardSendSessionTest, ConcurrentStartsOfOneSendAcceptOnlyOne) {
                           manager.GetSession(/*uuid=*/1502));
   EXPECT_FALSE(manager.CancelPoolReshardSend(/*uuid=*/1502));
   manager.fake().CompleteCopy(/*pool_idx=*/0);
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
 }
 
 TEST(ReshardSendSessionTest, PooledPolicyKeepsIdlePeerConnections) {
@@ -651,9 +662,9 @@ TEST(ReshardSendSessionTest, PooledPolicyKeepsIdlePeerConnections) {
   RouteSessionLookups(sender, session);
 
   ABSL_ASSERT_OK(session->Start());
-  ABSL_EXPECT_OK(session->AwaitForDone());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
 
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_EQ(transport.IdleConnectionCount(peer), 1u);
 }
 
@@ -767,7 +778,7 @@ TEST(ReshardSendSessionTest, BoundedStagingSlotAcquisitionAndRelease) {
   EXPECT_THAT(timeout_session->ResolveStagingSlot(0), IsOkAndHolds(0u));
   ASSERT_TRUE(DrainsWithin10s(*timeout_session));
   sender.CompleteCopy(/*pool_idx=*/0);
-  EXPECT_THAT(timeout_session->AwaitForDone(),
+  EXPECT_THAT(timeout_session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
   EXPECT_EQ(sender.CopiesIssued(1), 1);
 }
@@ -793,7 +804,7 @@ TEST(ReshardSendSessionTest, StartFailsFastWithoutTransportServer) {
   manager.base()->StopTransportServer();
   EXPECT_THAT(session->Start(), StatusIs(absl::StatusCode::kFailedPrecondition,
                                          HasSubstr("transport server")));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->GetStatus(),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_FALSE(session->plan().has_value());
@@ -842,12 +853,12 @@ TEST(ReshardSendSessionTest, PipelineSlotWaitTimeoutSettlesSendOutOfBand) {
   ABSL_ASSERT_OK(session->Start());
   ASSERT_TRUE(sender.WaitForCopies(/*pool_idx=*/0, /*count=*/1));
   ASSERT_TRUE(DrainsWithin10s(*session));
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   sender.CompleteCopy(/*pool_idx=*/0);
 
-  EXPECT_THAT(session->AwaitForDone(),
+  EXPECT_THAT(session->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->plan().has_value());
   EXPECT_EQ(sender.CopiesIssued(1), 0);
   // SettleLocked released every lease along with everything else.
@@ -901,8 +912,8 @@ TEST(ReshardSendSessionTest, StagingSlotReleasedAfterLastPeerPush) {
   EXPECT_THAT(session->ResolveStagingSlot(0), IsOkAndHolds(0u));
   sender.CompleteCopy(/*pool_idx=*/0);
 
-  ABSL_EXPECT_OK(session->AwaitForDone());
-  EXPECT_TRUE(session->Done());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->plan().has_value());
   EXPECT_THAT(session->ResolveStagingSlot(0),
               StatusIs(absl::StatusCode::kCancelled));
@@ -1021,8 +1032,8 @@ TEST(ReshardSendSessionTest,
   RouteSessionLookups(sender, send_session);
 
   ABSL_ASSERT_OK(send_session->Start());
-  ABSL_EXPECT_OK(send_session->AwaitForDone());
-  ABSL_EXPECT_OK(recv_session->AwaitForDone());
+  ABSL_EXPECT_OK(send_session->GetDoneFuture().Await());
+  ABSL_EXPECT_OK(recv_session->GetDoneFuture().Await());
 
   EXPECT_EQ(receiver.uploaded_bytes(0), std::vector<uint8_t>(16, 0xA5));
   EXPECT_EQ(receiver.uploaded_bytes(1), std::vector<uint8_t>(16, 0x5A));
@@ -1085,8 +1096,8 @@ TEST(ReshardSendSessionTest, PushesOverPeregrineWithScheduleEntryEndpoint) {
   RouteSessionLookups(sender, send_session);
 
   ABSL_ASSERT_OK(send_session->Start());
-  ABSL_EXPECT_OK(send_session->AwaitForDone());
-  ABSL_EXPECT_OK(recv_session->AwaitForDone());
+  ABSL_EXPECT_OK(send_session->GetDoneFuture().Await());
+  ABSL_EXPECT_OK(recv_session->GetDoneFuture().Await());
 
   EXPECT_EQ(receiver.uploaded_bytes(0), std::vector<uint8_t>(16, 0xC3));
   // The socket data port saw no connection: the push went over Peregrine.
@@ -1143,8 +1154,8 @@ TEST(ReshardSendSessionTest,
   RouteSessionLookups(sender, send_session);
 
   ABSL_ASSERT_OK(send_session->Start());
-  ABSL_EXPECT_OK(send_session->AwaitForDone());
-  ABSL_EXPECT_OK(recv_session->AwaitForDone());
+  ABSL_EXPECT_OK(send_session->GetDoneFuture().Await());
+  ABSL_EXPECT_OK(recv_session->GetDoneFuture().Await());
 
   EXPECT_EQ(receiver.uploaded_bytes(0), std::vector<uint8_t>(16, 0xC3));
   // The push left its socket in the pool: it went over the socket data port.
@@ -1196,7 +1207,7 @@ TEST(ReshardSendSessionTest, FullHostMirrorStagesPoolsInPlace) {
   EXPECT_THAT(session->ResolveStagingSlot(1), IsOkAndHolds(0u));
 
   ABSL_ASSERT_OK(session->Start());
-  ABSL_EXPECT_OK(session->AwaitForDone());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
   EXPECT_EQ(sender.CopiesIssued(0), 1);
   EXPECT_EQ(sender.CopiesIssued(1), 1);
   // Each D2H copy lands in the pool's own storage buffer, never a leased slot.

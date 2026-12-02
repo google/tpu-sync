@@ -83,13 +83,12 @@ class WeightSendSession : public ::tpu_raiden::TransferSession {
   virtual absl::StatusOr<PullChunksResponse> OnPullChunks(
       const PullChunksRequest& request);
 
-  bool Done() const override;
+  tsl::Future<> GetDoneFuture() const override;
   void Finish(const absl::Status& status = absl::OkStatus()) override;
   // Send sessions never accept external incoming pushes.
   bool TryBeginOp() override { return false; }
   void EndOp() override;
   absl::Status GetStatus() const override;
-  absl::Status AwaitForDone() override;
   bool IsDraining() const override;
   absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override;
   // Send sessions never receive data; always returns FailedPreconditionError.
@@ -123,8 +122,10 @@ class WeightSendSession : public ::tpu_raiden::TransferSession {
   bool started_ ABSL_GUARDED_BY(mu_) = false;
   size_t in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
 };
 
 }  // namespace tpu_raiden::weight_sync

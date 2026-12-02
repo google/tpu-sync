@@ -2763,7 +2763,11 @@ class FakePushSession final : public TransferSession {
   explicit FakePushSession(bool accepting = true,
                            std::chrono::steady_clock::time_point deadline =
                                std::chrono::steady_clock::time_point::max())
-      : accepting_(accepting), deadline_(deadline) {}
+      : accepting_(accepting), deadline_(deadline) {
+    auto [promise, future] = tsl::MakePromise<>();
+    done_promise_ = std::move(promise);
+    done_future_ = std::move(future);
+  }
 
   // OnDataReceived() returns `status`, as for excess data.
   void SetDataError(absl::Status status) {
@@ -2782,14 +2786,17 @@ class FakePushSession final : public TransferSession {
   }
 
   absl::Status Start() override { return absl::OkStatus(); }
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
-  }
   void Finish(const absl::Status& status = absl::OkStatus()) override {
-    absl::MutexLock lock(mu_);
-    ++record_.finish_calls;
-    FinishLocked(status);
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      ++record_.finish_calls;
+      FinishLocked(status, &promise_to_set, &terminal_status);
+    }
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
+    }
   }
   bool TryBeginOp() override {
     absl::MutexLock lock(mu_);
@@ -2799,24 +2806,30 @@ class FakePushSession final : public TransferSession {
     return true;
   }
   void EndOp() override {
-    absl::MutexLock lock(mu_);
-    ++record_.end_calls;
-    if (in_flight_ == 0) {
-      record_.unmatched_end = true;
-      return;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      ++record_.end_calls;
+      if (in_flight_ == 0) {
+        record_.unmatched_end = true;
+        return;
+      }
+      --in_flight_;
+      if (draining_ && in_flight_ == 0 && done_promise_) {
+        promise_to_set = std::move(done_promise_);
+        terminal_status = status_;
+      }
     }
-    --in_flight_;
-    done_ = draining_ && in_flight_ == 0;
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
+    }
   }
   absl::Status GetStatus() const override {
     absl::MutexLock lock(mu_);
     return status_;
   }
-  absl::Status AwaitForDone() override {
-    absl::MutexLock lock(mu_);
-    mu_.Await(absl::Condition(&done_));
-    return status_;
-  }
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
   bool IsDraining() const override {
     absl::MutexLock lock(mu_);
     return draining_;
@@ -2826,12 +2839,23 @@ class FakePushSession final : public TransferSession {
   }
   absl::Status OnDataReceived(size_t unit, absl::Span<const int> minor,
                               absl::Span<const int> shards) override {
-    absl::MutexLock lock(mu_);
-    record_.reports.emplace_back(
-        unit, std::vector<int>(minor.begin(), minor.end()),
-        std::vector<int>(shards.begin(), shards.end()));
-    if (!self_failure_.ok()) FinishLocked(self_failure_);
-    return data_error_;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    absl::Status result;
+    {
+      absl::MutexLock lock(mu_);
+      record_.reports.emplace_back(
+          unit, std::vector<int>(minor.begin(), minor.end()),
+          std::vector<int>(shards.begin(), shards.end()));
+      if (!self_failure_.ok()) {
+        FinishLocked(self_failure_, &promise_to_set, &terminal_status);
+      }
+      result = data_error_;
+    }
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
+    }
+    return result;
   }
   tsl::Future<> GetDataReadyFuture(size_t unit) override {
     return tsl::Future<>(absl::OkStatus());
@@ -2844,11 +2868,15 @@ class FakePushSession final : public TransferSession {
   }
 
  private:
-  void FinishLocked(const absl::Status& status)
+  void FinishLocked(const absl::Status& status, tsl::Promise<>* promise_to_set,
+                    absl::Status* terminal_status)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     status_.Update(status);
     draining_ = true;
-    done_ = in_flight_ == 0;
+    if (in_flight_ == 0 && done_promise_) {
+      *promise_to_set = std::move(done_promise_);
+      *terminal_status = status_;
+    }
   }
 
   mutable absl::Mutex mu_;
@@ -2857,10 +2885,11 @@ class FakePushSession final : public TransferSession {
   Record record_ ABSL_GUARDED_BY(mu_);
   int in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
   absl::Status data_error_ ABSL_GUARDED_BY(mu_);
   absl::Status self_failure_ ABSL_GUARDED_BY(mu_);
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
 };
 
 // Layers SessionDelegate serves; GetHostBuffer() of any other is OutOfRange.
@@ -3543,7 +3572,11 @@ class FakeSendSession final : public TransferSession {
  public:
   explicit FakeSendSession(std::chrono::steady_clock::time_point deadline =
                                std::chrono::steady_clock::time_point::max())
-      : deadline_(deadline) {}
+      : deadline_(deadline) {
+    auto [promise, future] = tsl::MakePromise<>();
+    done_promise_ = std::move(promise);
+    done_future_ = std::move(future);
+  }
 
   int finish_calls() const {
     absl::MutexLock lock(mu_);
@@ -3551,12 +3584,22 @@ class FakeSendSession final : public TransferSession {
   }
 
   absl::Status Start() override { return absl::OkStatus(); }
-  bool Done() const override { return IsDraining(); }
   void Finish(const absl::Status& status) override {
-    absl::MutexLock lock(mu_);
-    ++finish_calls_;
-    status_.Update(status);
-    draining_ = true;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      ++finish_calls_;
+      status_.Update(status);
+      if (!draining_) {
+        draining_ = true;
+        promise_to_set = std::move(done_promise_);
+        terminal_status = status_;
+      }
+    }
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
+    }
   }
   // Send sessions admit no incoming pushes.
   bool TryBeginOp() override { return false; }
@@ -3565,11 +3608,7 @@ class FakeSendSession final : public TransferSession {
     absl::MutexLock lock(mu_);
     return status_;
   }
-  absl::Status AwaitForDone() override {
-    absl::MutexLock lock(mu_);
-    mu_.Await(absl::Condition(&draining_));
-    return status_;
-  }
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
   bool IsDraining() const override {
     absl::MutexLock lock(mu_);
     return draining_;
@@ -3597,6 +3636,8 @@ class FakeSendSession final : public TransferSession {
   int finish_calls_ ABSL_GUARDED_BY(mu_) = 0;
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
 };
 
 // The steady-clock time `timeout` from now, as a session deadline().

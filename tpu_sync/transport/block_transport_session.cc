@@ -1178,7 +1178,7 @@ void BlockTransportServerPullSession::TriggerNextSendStep() {
     on_ready(session.status());
     return;
   }
-  if (*session == nullptr || (*session)->Done()) {
+  if (*session == nullptr || (*session)->GetDoneFuture().IsReady()) {
     on_ready(absl::OkStatus());
     return;
   }

@@ -270,12 +270,13 @@ class StoppedSendSession final : public TransferSession {
       : status_(std::move(status)) {}
 
   absl::Status Start() override { return absl::OkStatus(); }
-  bool Done() const override { return true; }
   void Finish(const absl::Status& status) override {}
   bool TryBeginOp() override { return false; }
   void EndOp() override {}
   absl::Status GetStatus() const override { return status_; }
-  absl::Status AwaitForDone() override { return status_; }
+  tsl::Future<> GetDoneFuture() const override {
+    return tsl::Future<>(status_);
+  }
   bool IsDraining() const override { return true; }
   absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
     return absl::NotFoundError(absl::StrCat("unit ", unit, " has no slot"));

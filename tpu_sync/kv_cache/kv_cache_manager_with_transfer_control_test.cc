@@ -142,7 +142,7 @@ class TestManager : private ScopedControlPlaneBackend,
     absl::MutexLock lock(mu_);
     std::shared_ptr<TransferReceiveSession> session =
         FindSessionLocked<TransferReceiveSession>(uuid);
-    if (session == nullptr || session->Done()) {
+    if (session == nullptr || session->GetDoneFuture().IsReady()) {
       return std::nullopt;
     }
     return sessions_.find(uuid)->second.req_id;
@@ -152,7 +152,7 @@ class TestManager : private ScopedControlPlaneBackend,
     absl::MutexLock lock(mu_);
     std::shared_ptr<TransferReceiveSession> session =
         FindSessionLocked<TransferReceiveSession>(uuid);
-    return session != nullptr && !session->Done();
+    return session != nullptr && !session->GetDoneFuture().IsReady();
   }
 
   void FailRecv(uint64_t uuid, const absl::Status& status) {

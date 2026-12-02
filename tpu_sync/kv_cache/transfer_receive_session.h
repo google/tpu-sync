@@ -101,11 +101,6 @@ class TransferReceiveSession
   // Every other receive only waits for pushes and returns OkStatus().
   absl::Status Start() override;
 
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
-  }
-
   void Finish(const absl::Status& status = absl::OkStatus()) override;
 
   absl::Status GetStatus() const override {
@@ -113,9 +108,10 @@ class TransferReceiveSession
     return status_;
   }
 
-  absl::Status AwaitForDone() override;
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
 
-  // Returns transfer completion and failure details. Only valid after Done().
+  // Returns transfer completion and failure details. Only valid after
+  // `GetDoneFuture().IsReady()` returns true.
   TransferDetails Details() const;
 
   bool IsDraining() const override {
@@ -124,7 +120,7 @@ class TransferReceiveSession
   }
 
   absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    if (transfer_plan_ == nullptr || Done()) {
+    if (transfer_plan_ == nullptr || done_future_.IsReady()) {
       return absl::nullopt;
     }
     return transfer_plan_;
@@ -171,7 +167,8 @@ class TransferReceiveSession
   }
   bool HasPendingWork() const {
     absl::MutexLock lock(mu_);
-    return (tracks_completion_ && !done_) || in_flight_ > 0;
+    return (tracks_completion_ && static_cast<bool>(done_promise_)) ||
+           in_flight_ > 0;
   }
   std::chrono::steady_clock::time_point deadline() const override {
     absl::MutexLock lock(mu_);
@@ -221,7 +218,11 @@ class TransferReceiveSession
         staging_layer_manager_(base != nullptr && base->num_host_layers() <
                                                       base->num_layers()
                                    ? base->num_host_layers()
-                                   : 0) {}
+                                   : 0) {
+    auto [done_promise, done_future] = tsl::MakePromise<>();
+    done_promise_ = std::move(done_promise);
+    done_future_ = std::move(done_future);
+  }
   TransferReceiveSession(kv_cache::KVCacheManagerBase* base,
                          StagingBlockAllocator* staging_allocator,
                          uint64_t uuid, int32_t total_blocks,
@@ -240,6 +241,9 @@ class TransferReceiveSession
                                                       base->num_layers()
                                    ? base->num_host_layers()
                                    : 0) {
+    auto [done_promise, done_future] = tsl::MakePromise<>();
+    done_promise_ = std::move(done_promise);
+    done_future_ = std::move(done_future);
     if (acquire_staging) {
       absl::StatusOr<StagingAllocation> acquired =
           staging_allocator_->Acquire(1);
@@ -281,18 +285,35 @@ class TransferReceiveSession
   // landed, closes the network phase (last packet, metrics) and finishes the
   // receive; there is no H2D step after it.
   absl::Status SettleHostLayer(size_t layer_idx);
+  // RAII helper that resolves |done_promise_| after |mu_| is released.
+  // Declare before `absl::MutexLock lock(mu_)` so destruction runs unlocked.
+  struct DoneSettlement {
+    tsl::Promise<> promise;
+    absl::Status status;
+    DoneSettlement() = default;
+    DoneSettlement(const DoneSettlement&) = delete;
+    DoneSettlement& operator=(const DoneSettlement&) = delete;
+    ~DoneSettlement() {
+      if (promise) {
+        promise.Set(std::move(status));
+      }
+    }
+  };
+
   // Transitions the session into draining/completed state. If |status| is
   // non-OK and this is the first failure, records |status| and attributes the
   // failure to |phase| (or infers the current phase via CurrentPhaseLocked()
   // if |phase| is omitted).
-  void FinishLocked(const absl::Status& status = absl::OkStatus(),
-                    std::optional<absl::string_view> phase = std::nullopt)
+  void FinishLocked(const absl::Status& status,
+                    std::optional<absl::string_view> phase,
+                    DoneSettlement* settlement)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Returns the earliest execution phase of this receive still in progress,
   // as named in TransferDetails::phase.
   absl::string_view CurrentPhaseLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  void EndRecvOpLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void EndRecvOpLocked(DoneSettlement* settlement)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   bool AllH2dDoneLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   bool RecordBlockShardsReceivedLocked(absl::Span<const int> block_ids,
@@ -303,8 +324,8 @@ class TransferReceiveSession
   void ResetShardProgressLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   bool RecordNetworkCompleteLocked(
       bool all_complete,
-      std::chrono::steady_clock::time_point* session_start_time)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+      std::chrono::steady_clock::time_point* session_start_time,
+      DoneSettlement* settlement) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   mutable absl::Mutex mu_;
   kv_cache::KVCacheManagerBase* base_ = nullptr;
@@ -349,7 +370,9 @@ class TransferReceiveSession
   // The producer control endpoint to which a pulled receive sent its request.
   std::string peer_endpoint_ ABSL_GUARDED_BY(mu_);
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
   std::chrono::steady_clock::time_point completed_at_ ABSL_GUARDED_BY(mu_);
   std::chrono::steady_clock::time_point deadline_ ABSL_GUARDED_BY(mu_);
   const std::shared_ptr<const TransferPlan> transfer_plan_;

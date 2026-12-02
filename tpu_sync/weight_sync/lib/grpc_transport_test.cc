@@ -55,47 +55,60 @@ struct PushRecord {
 
 class StubTransferSession final : public ::tpu_raiden::TransferSession {
  public:
-  absl::Status Start() override { return absl::OkStatus(); }
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
+  StubTransferSession() {
+    auto [promise, future] = tsl::MakePromise<>();
+    done_promise_ = std::move(promise);
+    done_future_ = std::move(future);
   }
+  absl::Status Start() override { return absl::OkStatus(); }
   void Finish(const absl::Status& status = absl::OkStatus()) override {
-    absl::MutexLock lock(mu_);
-    if (!status.ok() && status_.ok()) {
-      status_ = status;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      if (!status.ok() && status_.ok()) {
+        status_ = status;
+      }
+      draining_ = true;
+      if (in_flight_ == 0 && done_promise_) {
+        promise_to_set = std::move(done_promise_);
+        terminal_status = status_;
+      }
     }
-    draining_ = true;
-    if (in_flight_ == 0) {
-      done_ = true;
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
     }
   }
   bool TryBeginOp() override {
     absl::MutexLock lock(mu_);
-    if (draining_ || done_) {
+    if (draining_) {
       return false;
     }
     ++in_flight_;
     return true;
   }
   void EndOp() override {
-    absl::MutexLock lock(mu_);
-    if (in_flight_ > 0) {
-      --in_flight_;
+    tsl::Promise<> promise_to_set;
+    absl::Status terminal_status;
+    {
+      absl::MutexLock lock(mu_);
+      if (in_flight_ > 0) {
+        --in_flight_;
+      }
+      if (draining_ && in_flight_ == 0 && done_promise_) {
+        promise_to_set = std::move(done_promise_);
+        terminal_status = status_;
+      }
     }
-    if (draining_ && in_flight_ == 0) {
-      done_ = true;
+    if (promise_to_set) {
+      promise_to_set.Set(std::move(terminal_status));
     }
   }
   absl::Status GetStatus() const override {
     absl::MutexLock lock(mu_);
     return status_;
   }
-  absl::Status AwaitForDone() override {
-    absl::MutexLock lock(mu_);
-    mu_.Await(absl::Condition(&done_));
-    return status_;
-  }
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
   bool IsDraining() const override {
     absl::MutexLock lock(mu_);
     return draining_;
@@ -122,8 +135,9 @@ class StubTransferSession final : public ::tpu_raiden::TransferSession {
   mutable absl::Mutex mu_;
   int in_flight_ ABSL_GUARDED_BY(mu_) = 0;
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
 };
 
 class FakeGrpcTransportDelegate final : public GrpcTransportDelegate {

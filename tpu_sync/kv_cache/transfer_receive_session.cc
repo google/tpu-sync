@@ -388,7 +388,8 @@ void TransferReceiveSession::ReleaseStaging() {
 }
 
 void TransferReceiveSession::FinishLocked(
-    const absl::Status& status, std::optional<absl::string_view> phase) {
+    const absl::Status& status, std::optional<absl::string_view> phase,
+    DoneSettlement* settlement) {
   if (!status.ok() && status_.ok()) {
     status_ = status;
     failed_phase_ = phase.has_value() ? *phase : CurrentPhaseLocked();
@@ -397,22 +398,18 @@ void TransferReceiveSession::FinishLocked(
   draining_ = true;
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
-  if (in_flight_ == 0 && !done_) {
+  if (in_flight_ == 0 && done_promise_) {
     ReleaseStagingLocked();
-    done_ = true;
     completed_at_ = std::chrono::steady_clock::now();
+    settlement->promise = std::move(done_promise_);
+    settlement->status = status_;
   }
 }
 
 void TransferReceiveSession::Finish(const absl::Status& status) {
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
-  FinishLocked(status);
-}
-
-absl::Status TransferReceiveSession::AwaitForDone() {
-  absl::MutexLock lock(mu_);
-  mu_.Await(absl::Condition(&done_));
-  return status_;
+  FinishLocked(status, /*phase=*/std::nullopt, &settlement);
 }
 
 TransferDetails TransferReceiveSession::Details() const {
@@ -440,22 +437,23 @@ absl::string_view TransferReceiveSession::CurrentPhaseLocked() const {
   return network_completed_ ? kH2dPhase : kReceivePhase;
 }
 
-void TransferReceiveSession::EndRecvOpLocked() {
+void TransferReceiveSession::EndRecvOpLocked(DoneSettlement* settlement) {
   if (in_flight_ <= 0) {
     LOG(DFATAL) << "Receive operation count underflow for UUID " << uuid_;
     return;
   }
   --in_flight_;
-  if (draining_ && in_flight_ == 0 && !done_) {
+  if (draining_ && in_flight_ == 0 && done_promise_) {
     ReleaseStagingLocked();
-    done_ = true;
     completed_at_ = std::chrono::steady_clock::now();
+    settlement->promise = std::move(done_promise_);
+    settlement->status = status_;
   }
 }
 
 bool TransferReceiveSession::TryBeginOp() {
   absl::MutexLock lock(mu_);
-  if (done_ || draining_) return false;
+  if (draining_) return false;
   ++in_flight_;
   if (!any_blocks_received_) {
     any_blocks_received_ = true;
@@ -467,8 +465,9 @@ bool TransferReceiveSession::TryBeginOp() {
 }
 
 void TransferReceiveSession::EndOp() {
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
-  EndRecvOpLocked();
+  EndRecvOpLocked(&settlement);
 }
 
 bool TransferReceiveSession::AllH2dDoneLocked() const {
@@ -522,7 +521,8 @@ bool TransferReceiveSession::RecordBlockShardsReceivedLocked(
 
 bool TransferReceiveSession::RecordNetworkCompleteLocked(
     bool all_complete,
-    std::chrono::steady_clock::time_point* session_start_time) {
+    std::chrono::steady_clock::time_point* session_start_time,
+    DoneSettlement* settlement) {
   network_completed_ = true;
   if (metrics_collector_ != nullptr) {
     metrics_collector_->RecordLastPacket(uuid_);
@@ -534,7 +534,7 @@ bool TransferReceiveSession::RecordNetworkCompleteLocked(
   if (metrics_collector_ != nullptr) {
     metrics_collector_->RecordEnd(uuid_);
   }
-  FinishLocked();
+  FinishLocked(absl::OkStatus(), /*phase=*/std::nullopt, settlement);
   return true;
 }
 
@@ -596,13 +596,14 @@ absl::Status TransferReceiveSession::Start() {
                  << pull_status.message();
     }
 
+    DoneSettlement settlement;
     absl::MutexLock lock(self->mu_);
     // A receive that already settled (the data outran a slow control reply,
     // which a host destination with no H2D step makes likely) keeps its
     // verdict: the blocks it reports landed regardless of how the handshake
     // ended.
     if (!pull_status.ok() && !self->draining_) {
-      self->FinishLocked(pull_status);
+      self->FinishLocked(pull_status, /*phase=*/std::nullopt, &settlement);
     }
     self->handshake_pending_ = false;
   };
@@ -640,8 +641,9 @@ absl::Status TransferReceiveSession::RecordBlockShards(
   bool network_just_completed = false;
   bool all_complete = false;
   {
+    DoneSettlement settlement;
     absl::MutexLock lock(mu_);
-    if (done_ || draining_ || total_blocks_ == 0) {
+    if (draining_ || total_blocks_ == 0) {
       return absl::OkStatus();
     }
     for (const int sh : shard_ids) {
@@ -664,8 +666,8 @@ absl::Status TransferReceiveSession::RecordBlockShards(
               << total_blocks_ * base_->num_layers();
       return absl::OkStatus();
     }
-    should_record_duration =
-        RecordNetworkCompleteLocked(all_complete, &session_start_time);
+    should_record_duration = RecordNetworkCompleteLocked(
+        all_complete, &session_start_time, &settlement);
   }
 
   if (should_record_duration) {
@@ -687,7 +689,7 @@ absl::StatusOr<size_t> TransferReceiveSession::AcquireStagingSlot(
   std::chrono::steady_clock::time_point deadline;
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return absl::CancelledError(
           absl::StrCat("Receive session ", uuid_, " is draining"));
     }
@@ -696,15 +698,16 @@ absl::StatusOr<size_t> TransferReceiveSession::AcquireStagingSlot(
   }
   absl::StatusOr<size_t> slot =
       staging_layer_manager_.Acquire(layer_idx, deadline, &cancelled_);
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
   if (!slot.ok() && !absl::IsCancelled(slot.status())) {
-    FinishLocked(slot.status(), kReceivePhase);
-  } else if (slot.ok() && (done_ || draining_)) {
+    FinishLocked(slot.status(), kReceivePhase, &settlement);
+  } else if (slot.ok() && draining_) {
     staging_layer_manager_.Release(layer_idx);
     slot = absl::CancelledError(
         absl::StrCat("Receive session ", uuid_, " is draining"));
   }
-  EndRecvOpLocked();
+  EndRecvOpLocked(&settlement);
   return slot;
 }
 
@@ -724,10 +727,11 @@ absl::Status TransferReceiveSession::OnDataReceived(
   if (!minor_dimension_indices.empty()) {
     return RecordBlockShards(minor_dimension_indices, shard_ids);
   }
-  // |transfer_plan_| is immutable after construction, so only the Done()
-  // check takes |mu_|, and only on this misuse path.
+  // |transfer_plan_| is immutable after construction and |done_future_| is
+  // lock-free.
   if (transfer_plan_ != nullptr &&
-      transfer_plan_->request().pool_groups_size() > 0 && !Done()) {
+      transfer_plan_->request().pool_groups_size() > 0 &&
+      !done_future_.IsReady()) {
     return absl::FailedPreconditionError(
         absl::StrCat("pool completion for UUID ", uuid_,
                      " but the receiver was armed on the legacy path"));
@@ -743,8 +747,9 @@ absl::Status TransferReceiveSession::SettleHostLayer(size_t layer_idx) {
   bool all_layers_done = false;
   std::chrono::steady_clock::time_point session_start_time;
   {
+    DoneSettlement settlement;
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return absl::OkStatus();
     }
     ++num_completed_layers_;
@@ -753,8 +758,8 @@ absl::Status TransferReceiveSession::SettleHostLayer(size_t layer_idx) {
       // so the shard report that would normally close the network phase finds
       // this receive already settled. Close it here: the last layer is the
       // last packet, and there is no H2D after it.
-      all_layers_done = RecordNetworkCompleteLocked(/*all_complete=*/true,
-                                                    &session_start_time);
+      all_layers_done = RecordNetworkCompleteLocked(
+          /*all_complete=*/true, &session_start_time, &settlement);
     }
   }
   VLOG(1) << "OnDataReceived (host memory) layer " << layer_idx
@@ -780,7 +785,7 @@ absl::Status TransferReceiveSession::ExecuteLayerH2d(size_t layer_idx) {
   bool trigger_enqueue = false;
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_ || total_blocks_ == 0) {
+    if (draining_ || total_blocks_ == 0) {
       staging_layer_manager_.Release(layer_idx);
       return absl::OkStatus();
     }
@@ -805,10 +810,11 @@ absl::Status TransferReceiveSession::ExecuteLayerH2d(size_t layer_idx) {
     // finished receive starts no copy it does not need. A copy already
     // handed to the device cannot be revoked; its in-flight count keeps the
     // receive -- and its blocks -- owned until the copy ends.
+    DoneSettlement settlement;
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       staging_layer_manager_.Release(layer_idx);
-      EndRecvOpLocked();
+      EndRecvOpLocked(&settlement);
       return absl::OkStatus();
     }
   }
@@ -823,9 +829,10 @@ absl::Status TransferReceiveSession::ExecuteLayerH2d(size_t layer_idx) {
           : absl::StatusOr<raiden::PjRtCopyFuture>(injected);
   if (!future_or.ok()) {
     staging_layer_manager_.Release(layer_idx);
+    DoneSettlement settlement;
     absl::MutexLock lock(mu_);
-    FinishLocked(future_or.status(), kH2dPhase);
-    EndRecvOpLocked();
+    FinishLocked(future_or.status(), kH2dPhase, &settlement);
+    EndRecvOpLocked(&settlement);
     return future_or.status();
   }
 
@@ -847,8 +854,9 @@ absl::Status TransferReceiveSession::ExecuteLayerH2d(size_t layer_idx) {
     bool all_layers_done = false;
     std::chrono::steady_clock::time_point session_start_time;
     {
+      DoneSettlement settlement;
       absl::MutexLock lock(self->mu_);
-      if (self->done_) {
+      if (!self->done_promise_) {
         LOG(DFATAL) << "H2D callback for retired receive UUID " << uuid;
         return;
       }
@@ -861,13 +869,14 @@ absl::Status TransferReceiveSession::ExecuteLayerH2d(size_t layer_idx) {
             !self->draining_) {
           all_layers_done = true;
           session_start_time = self->start_time_;
-          self->FinishLocked();
+          self->FinishLocked(absl::OkStatus(), /*phase=*/std::nullopt,
+                             &settlement);
         }
       } else {
         LOG(ERROR) << "OnLayerReceived (H2D copy failed) layer " << layer_idx
                    << " for uuid: " << uuid
                    << ", error: " << status_or.status().ToString();
-        self->FinishLocked(status_or.status(), kH2dPhase);
+        self->FinishLocked(status_or.status(), kH2dPhase, &settlement);
       }
     }
     // The device has the bytes (or never will): the staging buffer is free
@@ -893,7 +902,7 @@ absl::Status TransferReceiveSession::ExecuteLayerH2d(size_t layer_idx) {
   absl::MutexLock lock(mu_);
   dispatched_layers_.insert(layer_idx);
   if (dispatched_layers_.size() == base_->num_layers() && !network_completed_ &&
-      !done_ && !draining_) {
+      !draining_) {
     network_completed_ = true;
     if (metrics_collector_ != nullptr) {
       metrics_collector_->RecordLastPacket(uuid_);

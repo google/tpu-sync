@@ -488,7 +488,11 @@ WeightSendSession::WeightSendSession(
     : uuid_(uuid),
       deadline_(deadline),
       host_buffer_owner_(std::move(host_buffer_owner)),
-      data_ready_future_provider_(std::move(data_ready_future_provider)) {}
+      data_ready_future_provider_(std::move(data_ready_future_provider)) {
+  auto [promise, future] = tsl::MakePromise<>();
+  done_promise_ = std::move(promise);
+  done_future_ = std::move(future);
+}
 
 absl::StatusOr<PullChunksResponse> WeightSendSession::OnPullChunks(
     const PullChunksRequest& request) {
@@ -496,19 +500,24 @@ absl::StatusOr<PullChunksResponse> WeightSendSession::OnPullChunks(
       "WeightSendSession does not serve pull requests");
 }
 
-bool WeightSendSession::Done() const {
-  absl::MutexLock lock(mu_);
-  return done_;
-}
+tsl::Future<> WeightSendSession::GetDoneFuture() const { return done_future_; }
 
 void WeightSendSession::Finish(const absl::Status& status) {
-  absl::MutexLock lock(mu_);
-  if (!status.ok() && status_.ok()) {
-    status_ = status;
+  tsl::Promise<> promise_to_set;
+  absl::Status terminal_status;
+  {
+    absl::MutexLock lock(mu_);
+    if (!status.ok() && status_.ok()) {
+      status_ = status;
+    }
+    draining_ = true;
+    if (in_flight_ == 0 && done_promise_) {
+      promise_to_set = std::move(done_promise_);
+      terminal_status = status_;
+    }
   }
-  draining_ = true;
-  if (in_flight_ == 0) {
-    done_ = true;
+  if (promise_to_set) {
+    promise_to_set.Set(std::move(terminal_status));
   }
 }
 
@@ -516,7 +525,7 @@ void WeightSendSession::EndOp() {}
 
 bool WeightSendSession::TryBeginInternalOp() {
   absl::MutexLock lock(mu_);
-  if (draining_ || done_) {
+  if (draining_) {
     return false;
   }
   ++in_flight_;
@@ -524,23 +533,25 @@ bool WeightSendSession::TryBeginInternalOp() {
 }
 
 void WeightSendSession::EndInternalOp() {
-  absl::MutexLock lock(mu_);
-  if (in_flight_ > 0) {
-    --in_flight_;
+  tsl::Promise<> promise_to_set;
+  absl::Status terminal_status;
+  {
+    absl::MutexLock lock(mu_);
+    if (in_flight_ > 0) {
+      --in_flight_;
+    }
+    if (draining_ && in_flight_ == 0 && done_promise_) {
+      promise_to_set = std::move(done_promise_);
+      terminal_status = status_;
+    }
   }
-  if (draining_ && in_flight_ == 0) {
-    done_ = true;
+  if (promise_to_set) {
+    promise_to_set.Set(std::move(terminal_status));
   }
 }
 
 absl::Status WeightSendSession::GetStatus() const {
   absl::MutexLock lock(mu_);
-  return status_;
-}
-
-absl::Status WeightSendSession::AwaitForDone() {
-  absl::MutexLock lock(mu_);
-  mu_.Await(absl::Condition(&done_));
   return status_;
 }
 
@@ -591,7 +602,7 @@ absl::Status WeightSendSession::MarkStarted(bool allow_already_succeeded) {
     return absl::FailedPreconditionError(
         "WeightSendSession::Start() already called");
   }
-  if (draining_ || done_) {
+  if (draining_) {
     if (allow_already_succeeded && status_.ok()) {
       started_ = true;
       return absl::OkStatus();

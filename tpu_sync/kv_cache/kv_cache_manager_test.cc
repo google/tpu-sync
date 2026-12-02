@@ -3449,13 +3449,17 @@ TEST(KVCacheManagerTest, NumStagingLayersBoundsHostLayerBuffers) {
 
 class StubTransferSession : public TransferSession {
  public:
+  StubTransferSession() {
+    auto [promise, future] = tsl::MakePromise<>();
+    done_promise_ = std::move(promise);
+    done_future_ = std::move(future);
+  }
   absl::Status Start() override { return absl::OkStatus(); }
-  bool Done() const override { return false; }
   void Finish(const absl::Status& status) override {}
   bool TryBeginOp() override { return true; }
   void EndOp() override {}
   absl::Status GetStatus() const override { return absl::OkStatus(); }
-  absl::Status AwaitForDone() override { return absl::OkStatus(); }
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
   bool IsDraining() const override { return false; }
   absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override {
     return size_t{0};
@@ -3474,6 +3478,10 @@ class StubTransferSession : public TransferSession {
   std::chrono::steady_clock::time_point deadline() const override {
     return std::chrono::steady_clock::time_point::max();
   }
+
+ private:
+  tsl::Promise<> done_promise_;
+  tsl::Future<> done_future_;
 };
 
 TEST(KVCacheManagerTest, GetSessionDefaultsToNotFoundAndDelegatesToHook) {

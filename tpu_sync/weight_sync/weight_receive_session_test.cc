@@ -234,8 +234,8 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPullsWholeModelFromSpec) {
       *std::move(session_or);
 
   ASSERT_THAT(session->Start(), IsOk());
-  EXPECT_THAT(session->AwaitForDone(), IsOk());
-  EXPECT_TRUE(session->Done());
+  EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
 
   EXPECT_THAT(dst_l0_shard0, ElementsAre(11, 22, 33, 44, 55, 66, 77, 88));
   EXPECT_THAT(dst_l1_shard1, ElementsAre(0, 0, 99, 100));
@@ -273,7 +273,8 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPropagatesServerError) {
       *std::move(session_or);
 
   ASSERT_THAT(session->Start(), IsOk());
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal));
 
   server.Stop();
 }
@@ -344,8 +345,8 @@ TEST(WeightReceiveSessionTest, PushReceiveSessionReceivesWholeModelFromSpec) {
       .byte_offset = 1});
   ASSERT_THAT(client.PushChunks(server.address(), req2), IsOk());
 
-  EXPECT_THAT(session->AwaitForDone(), IsOk());
-  EXPECT_TRUE(session->Done());
+  EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(delegate.ReadHostBuffer(0, 0),
               ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
   EXPECT_THAT(delegate.ReadHostBuffer(1, 1),
@@ -374,7 +375,7 @@ TEST(WeightReceiveSessionTest, PushReceiveSessionAdmitsOnlyAfterStart) {
       StatusIs(absl::StatusCode::kFailedPrecondition,
                AllOf(HasSubstr("uuid=7008"), HasSubstr("is not started"))));
   EXPECT_FALSE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   ABSL_ASSERT_OK(session->Start());
   ASSERT_TRUE(session->TryBeginOp());
@@ -385,7 +386,7 @@ TEST(WeightReceiveSessionTest, PushReceiveSessionAdmitsOnlyAfterStart) {
                              HasSubstr("::Start() already called"))));
 
   ABSL_EXPECT_OK(session->OnDataReceived(0, {}, {}));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->TryBeginOp());
   EXPECT_THAT(session->OnDataReceived(0, {}, {}),
               StatusIs(absl::StatusCode::kFailedPrecondition,
@@ -404,7 +405,7 @@ TEST(WeightReceiveSessionTest, PushReceiveStartFailsWhenFinishedBeforeStart) {
   std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(created);
 
   session->Finish(absl::AbortedError("aborted before start"));
-  EXPECT_TRUE(session->Done());
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->TryBeginOp());
   EXPECT_THAT(
       session->OnDataReceived(0, {}, {}),
@@ -433,14 +434,14 @@ TEST(WeightReceiveSessionTest, PushReceiveDrainAndStickyFailureSemantics) {
   EXPECT_THAT(
       session->OnDataReceived(0, absl::MakeConstSpan(&minor_idx, 1), {}),
       IsOk());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_THAT(session->OnDataReceived(99, {}, {}),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   ASSERT_TRUE(session->TryBeginOp());
   session->Finish(absl::CancelledError("first failure"));
   EXPECT_TRUE(session->IsDraining());
-  EXPECT_FALSE(session->Done());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
   EXPECT_FALSE(session->TryBeginOp());
 
   session->Finish(absl::OkStatus());
@@ -452,8 +453,9 @@ TEST(WeightReceiveSessionTest, PushReceiveDrainAndStickyFailureSemantics) {
               StatusIs(absl::StatusCode::kCancelled));
 
   session->EndOp();
-  EXPECT_TRUE(session->Done());
-  EXPECT_THAT(session->AwaitForDone(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_TRUE(session->GetDoneFuture().IsReady());
+  EXPECT_THAT(session->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
 }
 
 TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
@@ -469,8 +471,8 @@ TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
           });
   ASSERT_THAT(pull_recv_or, IsOk());
   ASSERT_THAT((*pull_recv_or)->Start(), IsOk());
-  EXPECT_TRUE((*pull_recv_or)->Done());
-  EXPECT_THAT((*pull_recv_or)->AwaitForDone(), IsOk());
+  EXPECT_TRUE((*pull_recv_or)->GetDoneFuture().IsReady());
+  EXPECT_THAT((*pull_recv_or)->GetDoneFuture().Await(), IsOk());
 
   spec.set_uuid(2);
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> push_recv_or =
@@ -479,8 +481,8 @@ TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
   EXPECT_FALSE((*push_recv_or)->TryBeginOp());
   ASSERT_THAT((*push_recv_or)->Start(), IsOk());
   EXPECT_FALSE((*push_recv_or)->TryBeginOp());
-  EXPECT_TRUE((*push_recv_or)->Done());
-  EXPECT_THAT((*push_recv_or)->AwaitForDone(), IsOk());
+  EXPECT_TRUE((*push_recv_or)->GetDoneFuture().IsReady());
+  EXPECT_THAT((*push_recv_or)->GetDoneFuture().Await(), IsOk());
 }
 
 TEST(WeightReceiveSessionTest, TransferSessionInterfaceContracts) {
@@ -502,7 +504,7 @@ TEST(WeightReceiveSessionTest, TransferSessionInterfaceContracts) {
   ASSERT_THAT(recv_iface->Start(), IsOk());
   EXPECT_THAT(recv_iface->OnDataReceived(0, {}, {}),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
-  EXPECT_THAT(recv_iface->AwaitForDone(),
+  EXPECT_THAT(recv_iface->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kDeadlineExceeded));
 }
 
@@ -518,6 +520,42 @@ TEST(WeightReceiveSessionTest, PushReceiveRejectsTotalExpectedOverflow) {
 
   EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(spec),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(WeightReceiveSessionTest,
+     GetDoneFutureSupportsOnReadyAndWaitsForInFlightDrain) {
+  ::tpu_sync::rpc::StartTransferRequest spec;
+  spec.set_uuid(13);
+  (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
+
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
+      WeightReceiveSession::CreatePushReceiveSession(spec);
+  ASSERT_THAT(recv_or, IsOk());
+  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(recv_or);
+  ASSERT_THAT(session->Start(), IsOk());
+  ASSERT_TRUE(session->TryBeginOp());
+
+  tsl::Future<> done = session->GetDoneFuture();
+  EXPECT_FALSE(done.IsReady());
+  bool pre_called = false;
+  absl::Status pre_status;
+  done.OnReady([&](absl::Status status) {
+    pre_called = true;
+    pre_status = std::move(status);
+  });
+
+  // Finish while an op is in flight must not resolve the future until EndOp.
+  session->Finish(absl::AbortedError("drain_test"));
+  EXPECT_TRUE(session->IsDraining());
+  EXPECT_FALSE(done.IsReady());
+  EXPECT_FALSE(pre_called);
+
+  session->EndOp();
+  EXPECT_TRUE(done.IsReady());
+  EXPECT_TRUE(pre_called);
+  EXPECT_THAT(pre_status, StatusIs(absl::StatusCode::kAborted));
+  EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kAborted));
+  EXPECT_THAT(done.Await(), StatusIs(absl::StatusCode::kAborted));
 }
 
 }  // namespace

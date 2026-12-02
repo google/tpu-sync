@@ -158,7 +158,11 @@ TransferSendSession::TransferSendSession(
       data_connection_reuse_(data_connection_reuse),
       transfer_plan_(std::move(plan)),
       source_(source),
-      staging_layer_manager_(base != nullptr ? base->num_host_layers() : 0) {}
+      staging_layer_manager_(base != nullptr ? base->num_host_layers() : 0) {
+  auto [done_promise, done_future] = tsl::MakePromise<>();
+  done_promise_ = std::move(done_promise);
+  done_future_ = std::move(done_future);
+}
 
 std::optional<TransferSendSession::DuplicateBlock>
 TransferSendSession::PopulateRegisteredBlocks(
@@ -237,7 +241,7 @@ absl::StatusOr<size_t> TransferSendSession::AcquireStagingSlot(
     size_t layer_idx) {
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
     }
@@ -248,14 +252,15 @@ absl::StatusOr<size_t> TransferSendSession::AcquireStagingSlot(
     // A timeout (or a manager with no buffers) fails the send while it waits
     // for host staging; a cancellation means the send is already draining.
     if (!absl::IsCancelled(slot.status())) {
+      DoneSettlement settlement;
       absl::MutexLock lock(mu_);
-      FinishLocked(slot.status(), kStagingPhase);
+      FinishLocked(slot.status(), kStagingPhase, &settlement);
     }
     return slot.status();
   }
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       staging_layer_manager_.Release(layer_idx);
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
@@ -268,7 +273,7 @@ absl::StatusOr<size_t> TransferSendSession::LookupStagingSlot(
     size_t layer_idx) const {
   {
     absl::MutexLock lock(mu_);
-    if (done_ || draining_) {
+    if (draining_) {
       return !status_.ok() ? status_
                            : absl::CancelledError("Send session is draining");
     }
@@ -286,8 +291,9 @@ absl::StatusOr<size_t> TransferSendSession::LookupStagingSlot(
 }
 
 void TransferSendSession::FinishLocked(const absl::Status& status,
-                                       std::optional<absl::string_view> phase) {
-  if (draining_ || done_) return;
+                                       std::optional<absl::string_view> phase,
+                                       DoneSettlement* settlement) {
+  if (draining_) return;
   status_ = status;
   if (!status.ok()) {
     failed_phase_ = phase.has_value() ? *phase : CurrentPhaseLocked();
@@ -295,10 +301,11 @@ void TransferSendSession::FinishLocked(const absl::Status& status,
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
   draining_ = true;
-  if (in_flight_ == 0) {
+  if (in_flight_ == 0 && done_promise_) {
     ReleaseStagingBlocksLocked();
-    done_ = true;
     completed_at_ = std::chrono::steady_clock::now();
+    settlement->promise = std::move(done_promise_);
+    settlement->status = status_;
   }
 }
 
@@ -309,14 +316,9 @@ void TransferSendSession::Finish(const absl::Status& status) {
   // Finish() while still counted (a failed copy or push finishes under its
   // own op). A send that pushed therefore settles in EndOp, which
   // releases its data connections first.
+  DoneSettlement settlement;
   absl::MutexLock lock(mu_);
-  FinishLocked(status);
-}
-
-absl::Status TransferSendSession::AwaitForDone() {
-  absl::MutexLock lock(mu_);
-  mu_.Await(absl::Condition(&done_));
-  return status_;
+  FinishLocked(status, /*phase=*/std::nullopt, &settlement);
 }
 
 absl::Status TransferSendSession::OnDataReceived(
@@ -361,35 +363,37 @@ absl::string_view TransferSendSession::CurrentPhaseLocked() const {
   return kPushPhase;
 }
 
-void TransferSendSession::EndSendOpLocked() {
+void TransferSendSession::EndSendOpLocked(DoneSettlement* settlement) {
   --in_flight_;
-  if (draining_ && in_flight_ == 0 && !done_) {
+  if (draining_ && in_flight_ == 0 && done_promise_) {
     ReleaseStagingBlocksLocked();
-    done_ = true;
     completed_at_ = std::chrono::steady_clock::now();
+    settlement->promise = std::move(done_promise_);
+    settlement->status = status_;
   }
 }
 
 void TransferSendSession::EndOp() {
   // Under kPerTransfer the last op of a draining send closes the idle data
   // connections to the consumer's endpoints before it is counted out: every
-  // push has returned its socket by now, and done_ cannot be set meanwhile,
-  // so ~KVCacheManagerWithTransfer is still parked in AwaitForDone() and
-  // |base_| and its transport are alive. transport_server() cannot contend on
-  // server_init_mu_ either: every StopTransportServer() call is in a
-  // destructor that runs only after that wait. The check and the decrement
-  // share a critical section so a Finish() that starts draining in between
-  // cannot settle the send unreleased.
+  // push has returned its socket by now, and done_promise_ cannot be settled
+  // meanwhile, so ~KVCacheManagerWithTransfer is still parked in
+  // GetDoneFuture().Await() and |base_| and its transport are alive.
+  // transport_server() cannot contend on server_init_mu_ either: every
+  // StopTransportServer() call is in a destructor that runs only after that
+  // wait. The check and the decrement share a critical section so a Finish()
+  // that starts draining in between cannot settle the send unreleased.
   while (true) {
     std::vector<transport::PeerEndpoint> peers;
+    DoneSettlement settlement;
     {
       absl::MutexLock lock(mu_);
       const bool release_due =
           data_connection_reuse_ == DataConnectionReuse::kPerTransfer &&
-          in_flight_ == 1 && draining_ && !done_ && !connections_released_ &&
-          !remote_data_endpoints_.empty();
+          in_flight_ == 1 && draining_ && done_promise_ &&
+          !connections_released_ && !remote_data_endpoints_.empty();
       if (!release_due) {
-        EndSendOpLocked();
+        EndSendOpLocked(&settlement);
         return;
       }
       connections_released_ = true;
@@ -434,7 +438,7 @@ absl::Status TransferSendSession::AcquireStagingWithRetry(int64_t num_blocks) {
   while (true) {
     {
       absl::MutexLock lock(mu_);
-      if (draining_ || done_) {
+      if (draining_) {
         return !status_.ok()
                    ? status_
                    : absl::CancelledError(
@@ -448,7 +452,7 @@ absl::Status TransferSendSession::AcquireStagingWithRetry(int64_t num_blocks) {
         staging_allocator_->AcquireWithTimeout(num_blocks, slice_deadline);
     if (acquired.ok()) {
       absl::MutexLock lock(mu_);
-      if (draining_ || done_) {
+      if (draining_) {
         return !status_.ok()
                    ? status_
                    : absl::CancelledError(
@@ -490,12 +494,13 @@ void TransferSendSession::StartPush(
     // already-OK D2H future, so SendNextLayer and the transport's data-ready
     // wait (GetDataReadyFuture) proceed without staging or D2H copies.
     {
+      DoneSettlement settlement;
       absl::MutexLock lock(mu_);
-      if (draining_ || done_) {
+      if (draining_) {
         return;
       }
       if (total_layers == 0) {
-        FinishLocked(absl::OkStatus());
+        FinishLocked(absl::OkStatus(), /*phase=*/std::nullopt, &settlement);
         return;
       }
       src_ints_.assign(src_block_ids.begin(), src_block_ids.end());
@@ -523,12 +528,13 @@ void TransferSendSession::StartPush(
   std::vector<int64_t> host_block_ids;
   std::vector<tsl::Promise<>> d2h_promises;
   {
+    DoneSettlement settlement;
     absl::MutexLock lock(mu_);
-    if (draining_ || done_) {
+    if (draining_) {
       return;
     }
     if (total_layers == 0) {
-      FinishLocked(absl::OkStatus());
+      FinishLocked(absl::OkStatus(), /*phase=*/std::nullopt, &settlement);
       return;
     }
     absl::Span<const int> blocks = staging_.block_ids();
@@ -619,8 +625,9 @@ void TransferSendSession::StartPush(
                  << future.status();
       staging_layer_manager_.Release(l);
       {
+        DoneSettlement settlement;
         absl::MutexLock lock(mu_);
-        FinishLocked(future.status());
+        FinishLocked(future.status(), /*phase=*/std::nullopt, &settlement);
       }
       // Earlier layers may already have been pushed, so this can be the
       // send's last op: EndOp (unlike EndSendOpLocked) first closes the
@@ -668,8 +675,9 @@ void TransferSendSession::SendNextLayer(size_t l) {
       LOG(ERROR) << "StartPush: D2H copy failed for layer " << l
                  << ", status: " << status_or.status().ToString();
       {
+        DoneSettlement settlement;
         absl::MutexLock lock(self->mu_);
-        self->FinishLocked(status_or.status(), kD2hPhase);
+        self->FinishLocked(status_or.status(), kD2hPhase, &settlement);
       }
       self->staging_layer_manager_.Release(l);
       return;
@@ -712,8 +720,9 @@ void TransferSendSession::SendNextLayer(size_t l) {
               LOG(ERROR) << "H2hWrite failed for layer " << l << ": "
                          << push_res.status().ToString();
               {
+                DoneSettlement settlement;
                 absl::MutexLock lock(self->mu_);
-                self->FinishLocked(push_res.status(), kPushPhase);
+                self->FinishLocked(push_res.status(), kPushPhase, &settlement);
               }
               self->staging_layer_manager_.Release(l);
               return;

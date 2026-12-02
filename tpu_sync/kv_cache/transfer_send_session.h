@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -84,11 +85,6 @@ class TransferSendSession
 
   ~TransferSendSession() override { ReleaseStagingBlocks(); }
 
-  bool Done() const override {
-    absl::MutexLock lock(mu_);
-    return done_;
-  }
-
   // The consumer's pull drives this send (see StartPush), so there is nothing
   // to start.
   absl::Status Start() override { return absl::OkStatus(); }
@@ -108,10 +104,10 @@ class TransferSendSession
     return status_;
   }
 
-  absl::Status AwaitForDone() override;
+  tsl::Future<> GetDoneFuture() const override { return done_future_; }
 
   // Returns summary metadata and failure diagnostics for this send session.
-  // Only meaningful after `Done()` returns true.
+  // Only meaningful after `GetDoneFuture().IsReady()` returns true.
   TransferDetails Details() const;
 
   bool IsDraining() const override {
@@ -120,7 +116,7 @@ class TransferSendSession
   }
 
   absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    if (transfer_plan_ == nullptr || Done()) {
+    if (transfer_plan_ == nullptr || done_future_.IsReady()) {
       return absl::nullopt;
     }
     return transfer_plan_;
@@ -205,17 +201,34 @@ class TransferSendSession
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void ReleaseStagingBlocks();
   void ReleaseStagingBlocksLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // RAII helper that resolves |done_promise_| after |mu_| is released.
+  // Declare before `absl::MutexLock lock(mu_)` so destruction runs unlocked.
+  struct DoneSettlement {
+    tsl::Promise<> promise;
+    absl::Status status;
+    DoneSettlement() = default;
+    DoneSettlement(const DoneSettlement&) = delete;
+    DoneSettlement& operator=(const DoneSettlement&) = delete;
+    ~DoneSettlement() {
+      if (promise) {
+        promise.Set(std::move(status));
+      }
+    }
+  };
+
   // Marks the session as draining with `status`. If `status` is not OK,
   // attributes the failure to `phase` if provided, or else to the earliest
   // step still running (see `CurrentPhaseLocked()`).
-  void FinishLocked(const absl::Status& status = absl::OkStatus(),
-                    std::optional<absl::string_view> phase = std::nullopt)
+  void FinishLocked(const absl::Status& status,
+                    std::optional<absl::string_view> phase,
+                    DoneSettlement* settlement)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Returns the earliest step of this send still running, as named in
   // `TransferDetails::phase`.
   absl::string_view CurrentPhaseLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  void EndSendOpLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void EndSendOpLocked(DoneSettlement* settlement)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   absl::Status AcquireStagingWithRetry(int64_t num_blocks);
   void SendNextLayer(size_t l);
 
@@ -243,7 +256,9 @@ class TransferSendSession
   // The outcome is decided (failed, or every push done) and the send
   // waits for its in-flight work before it is reported.
   bool draining_ ABSL_GUARDED_BY(mu_) = false;
-  bool done_ ABSL_GUARDED_BY(mu_) = false;
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
   // The last op already closed the idle data connections (kPerTransfer).
   bool connections_released_ ABSL_GUARDED_BY(mu_) = false;
   std::chrono::steady_clock::time_point completed_at_ ABSL_GUARDED_BY(mu_);

@@ -112,6 +112,29 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "delta_end_to_end_test",
+    srcs = ["delta_end_to_end_test.cc"],
+    tags = ["no_oss"],
+    deps = [
+        ":segment_encoder",
+        ":segment_format",
+        ":segment_reader",
+        ":segment_test_util",
+        "//tpu_sync/weight_sync:tiling_utils",
+        "//tpu_sync/weight_sync/delta/tiling:tiled_index_mapper",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:shape_util",
+        "@xla//xla:util",
+        "@xla//xla:xla_data_proto_cc",
+    ],
+)
+
 cc_library(
     name = "segment_test_util",
     testonly = True,

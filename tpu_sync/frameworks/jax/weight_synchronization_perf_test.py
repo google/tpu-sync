@@ -16,6 +16,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import gc
 import os
 import time
 from typing import List, Tuple
@@ -300,13 +301,15 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
     src_shardings = []
     dst_shardings = []
     names = []
-    expected_numpy = []
 
     total_elements = 0
     total_bytes = 0
 
     # 1. Allocate and initialize synthetic weights on source and destination
-    # sub-slices
+    # sub-slices. Cache jit functions by (shape, pspec) to avoid compiling
+    # hundreds of redundant executables across repeated decoder layers.
+    normal_init_fns = {}
+    zeros_init_fns = {}
     for shape, pspec, name in specs:
       names.append(name)
       s_shd = jax.sharding.NamedSharding(self.src_mesh, pspec)
@@ -314,29 +317,35 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       src_shardings.append(s_shd)
       dst_shardings.append(d_shd)
 
+      cache_key = (shape, pspec)
+      if cache_key not in normal_init_fns:
+        normal_init_fns[cache_key] = jax.jit(
+            lambda k, s=shape: jax.random.normal(k, shape=s, dtype=jnp.float32),
+            out_shardings=s_shd,
+        )
+        zeros_init_fns[cache_key] = jax.jit(
+            lambda s=shape: jnp.zeros(s, dtype=jnp.float32),
+            out_shardings=d_shd,
+        )
+
       key, subkey = jax.random.split(key)
       # Allocate source array with random values
-      src_arr = jax.jit(
-          lambda k: jax.random.normal(k, shape=shape, dtype=jnp.float32),
-          out_shardings=s_shd,
-      )(subkey)
+      src_arr = normal_init_fns[cache_key](subkey)
       src_arr.block_until_ready()
       src_arrays.append(src_arr)
 
       # Allocate destination array with zeros
-      dst_arr = jax.jit(
-          lambda: jnp.zeros(shape, dtype=jnp.float32),
-          out_shardings=d_shd,
-      )()
+      dst_arr = zeros_init_fns[cache_key]()
       dst_arr.block_until_ready()
       dst_arrays.append(dst_arr)
-
-      # Record reference numpy values for exact numerical parity verification
-      expected_numpy.append(np.asarray(jax.device_get(src_arr)))
 
       num_elem = int(np.prod(shape))
       total_elements += num_elem
       total_bytes += num_elem * 4
+
+    del normal_init_fns
+    jax.clear_caches()
+    gc.collect()
 
     total_size_mb = total_bytes / 1e6
     total_size_gb = total_bytes / 1e9
@@ -517,14 +526,27 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       e2e_elapsed = d2h_elapsed + h2h_elapsed + h2d_elapsed
       e2e_latencies.append(e2e_elapsed)
 
+    # Release full-model synchronizers before Stage 5 verification and Stage 6
+    # profiling so host parity and single-layer buffers do not stack on top of
+    # full-model staging RAM.
+    controller_server.stop()
+    ws_source.shutdown()
+    ws_dest.shutdown()
+    del ws_source, ws_dest
+    gc.collect()
+
     # 5. End-to-End Numerical Parity Verification
+    # Stream one tensor at a time from source and destination devices so a full
+    # host copy of all reference weights does not remain resident during Stages
+    # 2-6.
     logging.info(
         "Verifying 100% numerical parity between Source and Destination"
         " tensors..."
     )
-    for idx, (name, dst_arr, exp_np) in enumerate(
-        zip(names, dst_arrays, expected_numpy)
+    for idx, (name, src_arr, dst_arr) in enumerate(
+        zip(names, src_arrays, dst_arrays)
     ):
+      exp_np = np.asarray(jax.device_get(src_arr))
       actual_np = np.asarray(jax.device_get(dst_arr))
       max_abs_diff = np.max(np.abs(actual_np - exp_np))
       if idx % 5 == 0:
@@ -545,17 +567,21 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
               " resharding!"
           ),
       )
+      del exp_np, actual_np
 
     logging.info(
         f"[SUCCESS] 100% numerical parity verified across all {total_weights}"
         " tensors after 2D resharding."
     )
 
+    del dst_arrays
+    gc.collect()
+
     # 6. Measure Individual DMA Latencies & Timeline Interleaving
     logging.info("Profiling individual layer DMA calls & temporal timeline...")
     dma_events: List[DmaEventRecord] = []
 
-    for name, s_arr, d_shd in zip(names, src_arrays, dst_shardings):
+    for (_, pspec, name), s_arr in zip(specs, src_arrays):
       single_bytes = int(np.prod(s_arr.shape)) * s_arr.dtype.itemsize
       # Single-tensor D2H (zero-copy physical DMA)
       ws_single_src = weight_synchronizer.WeightSynchronizer(
@@ -573,6 +599,8 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       t_d2h_e = time.perf_counter()
       d2h_dur_ms = (t_d2h_e - t_d2h_s) * 1000.0
       d2h_bw = (single_bytes / 1e9) / max(t_d2h_e - t_d2h_s, 1e-9)
+      ws_single_src.shutdown()
+      del ws_single_src
 
       dma_events.append(
           DmaEventRecord(
@@ -588,10 +616,7 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       )
 
       # Single-tensor H2D (zero-copy physical DMA)
-      scratch_d_arr = jax.jit(
-          lambda: jnp.zeros(s_arr.shape, dtype=s_arr.dtype),
-          out_shardings=d_shd,
-      )()
+      scratch_d_arr = zeros_init_fns[(s_arr.shape, pspec)]()
       scratch_d_arr.block_until_ready()
 
       ws_single_dst = weight_synchronizer.WeightSynchronizer(
@@ -609,6 +634,8 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       t_h2d_e = time.perf_counter()
       h2d_dur_ms = (t_h2d_e - t_h2d_s) * 1000.0
       h2d_bw = (single_bytes / 1e9) / max(t_h2d_e - t_h2d_s, 1e-9)
+      ws_single_dst.shutdown()
+      del ws_single_dst, scratch_d_arr
 
       dma_events.append(
           DmaEventRecord(
@@ -694,9 +721,6 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
 
     # 10. Print DMA Timeline Visualization along Time Axis
     self._print_dma_timeline_visualization(dma_events)
-
-    # 9. Clean Shutdown
-    controller_server.stop()
 
 
 if __name__ == "__main__":

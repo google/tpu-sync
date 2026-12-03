@@ -15,7 +15,9 @@
 """High-level RaidenController orchestrating JobEntities and ReshardPlanner."""
 
 import asyncio
+import collections
 import dataclasses
+import hashlib
 import os
 import random
 import threading
@@ -97,6 +99,18 @@ class _HostRecord:
     return ",".join(self.endpoints)
 
 
+def _compute_variables_fingerprint(variables: Sequence[Any]) -> bytes:
+  """Returns a collision-resistant SHA-256 digest of a unit's variable specs."""
+  hasher = hashlib.sha256()
+  for var in variables:
+    payload = _coerce_variable_proto(var, raiden_service_pb2).SerializeToString(
+        deterministic=True
+    )
+    hasher.update(len(payload).to_bytes(8, "little"))
+    hasher.update(payload)
+  return hasher.digest()
+
+
 class _EntityBroadcastDispatcher:
   """Adapter allowing BroadcastEngine to dispatch transfers directly to JobEntities."""
 
@@ -133,6 +147,7 @@ class RaidenController:
       broadcast_host_ratio: Optional[float] = None,
       broadcast_pipeline_stages: Optional[int] = None,
       enable_plan_cache: bool = True,
+      max_plan_cache_size: int = 4,
   ):
     """Initializes the RaidenController.
 
@@ -148,6 +163,12 @@ class RaidenController:
         (default 4 or RAIDEN_BROADCAST_PIPELINE_STAGES).
       enable_plan_cache: Whether to cache transfer planning and resharding
         schedules across transfer invocations with identical topologies.
+      max_plan_cache_size: Maximum number of cached variable-manifest schedules
+        kept per base topology key in the LRU plan cache (must be >= 1; default
+        4). Distinct base topologies do not evict one another. Multi-manifest
+        LRU reuse via variable fingerprints applies to single-controller mode
+        (empty or None dst_controller_address); remote-destination plans evict
+        when source variables change.
     """
     self.port = port
     raw_ratio = (
@@ -166,8 +187,21 @@ class RaidenController:
           f"broadcast_pipeline_stages must be >= 1, got {raw_stages}"
       )
     self.broadcast_pipeline_stages = int(raw_stages)
+    if (
+        isinstance(max_plan_cache_size, bool)
+        or not isinstance(max_plan_cache_size, int)
+        or max_plan_cache_size < 1
+    ):
+      raise ValueError(
+          "max_plan_cache_size must be an int >= 1, got"
+          f" {max_plan_cache_size!r}"
+      )
     self.enable_plan_cache = enable_plan_cache
-    self._plan_cache: dict[Any, _CachedTransferSchedule] = {}
+    self._max_plan_cache_size = max_plan_cache_size
+    self._plan_cache: collections.OrderedDict[Any, _CachedTransferSchedule] = (
+        collections.OrderedDict()
+    )
+    self._registration_generation: int = 0
     self._active_transfers: dict[str, TransferPlan] = {}
     self._active_tasks: dict[str, RaidenFuture] = {}
     self._task_units: dict[str, list[RaidenId]] = {}
@@ -202,6 +236,7 @@ class RaidenController:
         remote_controller_client_factory=RaidenControllerClientFacade,
     )
     self._registered_variables: dict[RaidenId, list[Any]] = {}
+    self._registered_variables_fingerprints: dict[RaidenId, bytes] = {}
     self._registered_control_plane_endpoints: dict[RaidenId, list[str]] = {}
     self._registered_peregrine_endpoints: dict[RaidenId, list[str]] = {}
     # Explicit per-unit registration snapshots for GetMetadataResponse.hosts;
@@ -541,7 +576,12 @@ class RaidenController:
         transfer_parallelism if has_reshard_metadata else None
     )
     new_transfer_rank = transfer_rank if has_reshard_metadata else None
-    new_variables = list(variables) if variables is not None else None
+    new_variables = list(variables) if variables else None
+    new_variables_fingerprint = (
+        _compute_variables_fingerprint(new_variables)
+        if new_variables is not None
+        else None
+    )
     new_peregrine_endpoints = list(peregrine_endpoints)
 
     with self._lock:
@@ -550,7 +590,7 @@ class RaidenController:
       old_peregrine_endpoints = self._registered_peregrine_endpoints.get(
           unit, []
       )
-      is_topology_identical = (
+      is_structural_topology_identical = (
           old_shards is not None
           and len(old_shards) == len(normalized_shards)
           and self._registered_mesh_shapes.get(unit) == new_mesh_shape
@@ -565,13 +605,20 @@ class RaidenController:
           and self._registered_transfer_parallelism.get(unit)
           == new_transfer_parallelism
           and self._registered_transfer_ranks.get(unit) == new_transfer_rank
-          and self._registered_variables.get(unit) == new_variables
       )
+      is_variables_identical = (
+          self._registered_variables_fingerprints.get(unit)
+          == new_variables_fingerprint
+      )
+      shards_changed = old_shards != normalized_shards
+      endpoints_changed = old_endpoints != endpoints
+      peregrine_changed = old_peregrine_endpoints != new_peregrine_endpoints
       is_idempotent = (
-          is_topology_identical
-          and old_shards == normalized_shards
-          and old_endpoints == endpoints
-          and old_peregrine_endpoints == new_peregrine_endpoints
+          is_structural_topology_identical
+          and is_variables_identical
+          and not shards_changed
+          and not endpoints_changed
+          and not peregrine_changed
       )
 
       if is_idempotent:
@@ -634,6 +681,7 @@ class RaidenController:
           self._registered_transfer_parallelism,
           self._registered_transfer_ranks,
           self._registered_variables,
+          self._registered_variables_fingerprints,
       ):
         registry.pop(unit, None)
       if new_mesh_shape is not None:
@@ -652,9 +700,14 @@ class RaidenController:
         self._registered_page_tokens[unit] = new_page_tokens
         self._registered_transfer_parallelism[unit] = new_transfer_parallelism
         self._registered_transfer_ranks[unit] = new_transfer_rank
-      if new_variables is not None:
+      if new_variables is not None and new_variables_fingerprint is not None:
         self._registered_variables[unit] = new_variables
+        self._registered_variables_fingerprints[unit] = (
+            new_variables_fingerprint
+        )
 
+      self._registration_generation += 1
+      dst_ctrl_idx = ReshardPlanner.PLAN_CACHE_KEY_DST_CONTROLLER_INDEX
       keys_to_clear = []
       for k, cached_sched in self._plan_cache.items():
         if not (isinstance(k, tuple) and len(k) >= 2):
@@ -663,31 +716,103 @@ class RaidenController:
         in_dst = unit in k[1]
         if not (in_src or in_dst):
           continue
-        if not is_topology_identical or (
-            in_dst and old_shards != normalized_shards
+        has_remote_dst = len(k) > dst_ctrl_idx and bool(k[dst_ctrl_idx])
+        if (
+            not is_structural_topology_identical
+            or peregrine_changed
+            or (in_dst and (shards_changed or endpoints_changed))
+            or (has_remote_dst and not is_variables_identical)
         ):
           keys_to_clear.append(k)
-        else:
-          if endpoints:
-            cached_sched.rpc_addresses[unit] = ",".join(endpoints)
-            cached_sched.cached_serialized_payloads.clear()
-            cached_sched.sender_push_schedule_protos.clear()
-          if unit in cached_sched.data_addresses:
-            cached_sched.data_addresses[unit] = list(normalized_shards)
-            cached_sched.cached_serialized_payloads.clear()
-            cached_sched.sender_push_schedule_protos.clear()
+        elif endpoints_changed or shards_changed:
+          # Source-only ephemeral port/address update: preserve the plan entry
+          # and swap in fresh dicts (copy-on-write) so concurrent unlocked
+          # readers in in-flight transfers never observe in-place mutations.
+          if endpoints_changed:
+            new_rpc_addresses = dict(cached_sched.rpc_addresses)
+            if endpoints:
+              new_rpc_addresses[unit] = ",".join(endpoints)
+            else:
+              new_rpc_addresses.pop(unit, None)
+            cached_sched.rpc_addresses = new_rpc_addresses
+          if shards_changed and unit in cached_sched.data_addresses:
+            cached_sched.data_addresses = {
+                **cached_sched.data_addresses,
+                unit: list(normalized_shards),
+            }
+          cached_sched.cached_serialized_payloads = {}
+          cached_sched.sender_push_schedule_protos = {}
+          has_canonical_stage_groups = bool(cached_sched.broadcast_groups)
+          for bg in cached_sched.broadcast_groups.values():
+            if isinstance(bg, controller_types.StageBroadcastGroup):
+              if not bg.canonical_variable_plans:
+                has_canonical_stage_groups = False
+              if shards_changed and unit in bg.data_addresses:
+                bg.data_addresses = {
+                    **bg.data_addresses,
+                    unit: list(normalized_shards),
+                }
+              bg.cached_hop_schedules = {}
+            else:
+              has_canonical_stage_groups = False
+          if (
+              shards_changed
+              and has_canonical_stage_groups
+              and not cached_sched.direct_schedules
+          ):
+            cached_sched.computed_schedules = {}
       for k in keys_to_clear:
         self._plan_cache.pop(k, None)
 
   def clear_plan_cache(self) -> None:
     """Clears all cached transfer schedules, including remote peer endpoints."""
     with self._lock:
+      self._registration_generation += 1
       self._plan_cache.clear()
 
   def get_plan_cache_size(self) -> int:
     """Returns the number of cached transfer schedules."""
     with self._lock:
       return len(self._plan_cache)
+
+  def _get_cached_plan_locked(
+      self, cache_key: Any
+  ) -> Optional[_CachedTransferSchedule]:
+    """Looks up `cache_key` in the LRU plan cache; caller must hold `_lock`."""
+    schedule = self._plan_cache.get(cache_key)
+    if schedule is not None:
+      self._plan_cache.move_to_end(cache_key)
+    return schedule
+
+  def _put_cached_plan_locked(
+      self,
+      cache_key: Any,
+      schedule: _CachedTransferSchedule,
+      expected_generation: int,
+  ) -> None:
+    """Inserts schedule into the LRU cache if fresh; caller holds `_lock`."""
+    if self._registration_generation != expected_generation:
+      logging.info(
+          "Skipping plan cache insert: registration generation changed"
+          " (%d -> %d)",
+          expected_generation,
+          self._registration_generation,
+      )
+      return
+    self._plan_cache[cache_key] = schedule
+    self._plan_cache.move_to_end(cache_key)
+    base_len = ReshardPlanner.PLAN_CACHE_KEY_BASE_LENGTH
+    if isinstance(cache_key, tuple) and len(cache_key) >= base_len:
+      base_key = cache_key[:base_len]
+      matching_keys = [
+          key
+          for key in self._plan_cache
+          if isinstance(key, tuple) and key[:base_len] == base_key
+      ]
+      overflow = len(matching_keys) - self._max_plan_cache_size
+      if overflow > 0:
+        for stale_key in matching_keys[:overflow]:
+          self._plan_cache.pop(stale_key, None)
 
   def _make_plan_cache_key(
       self,
@@ -711,6 +836,15 @@ class RaidenController:
         if broadcast_pipeline_stages is not None
         else self.broadcast_pipeline_stages
     )
+    variables_fingerprint: Optional[tuple[Optional[bytes], ...]] = None
+    if not dst_controller_address:
+      with self._lock:
+        fingerprints = tuple(
+            self._registered_variables_fingerprints.get(unit)
+            for unit in (*src_units, *dst_units)
+        )
+      if any(fingerprint is not None for fingerprint in fingerprints):
+        variables_fingerprint = fingerprints
     return ReshardPlanner.make_plan_cache_key(
         src_units=src_units,
         dst_units=dst_units,
@@ -720,6 +854,7 @@ class RaidenController:
         src_controller_address=src_controller_address,
         broadcast_host_ratio=ratio,
         broadcast_pipeline_stages=stages,
+        variables_fingerprint=variables_fingerprint,
     )
 
   def _prepare_cached_schedule(self, schedule: _CachedTransferSchedule) -> None:
@@ -781,17 +916,19 @@ class RaidenController:
     """Precomputes and caches transfer schedule outside of the critical path."""
     if group_size <= 0:
       raise ValueError("group_size must be positive")
-    cache_key = self._make_plan_cache_key(
-        src_units=src_units,
-        dst_units=dst_units,
-        group_size=group_size,
-        skip_tiling=skip_tiling,
-        dst_controller_address=dst_controller_address,
-        src_controller_address=src_controller_address,
-    )
     with self._lock:
-      if cache_key in self._plan_cache:
-        return self._plan_cache[cache_key]
+      reg_gen = self._registration_generation
+      cache_key = self._make_plan_cache_key(
+          src_units=src_units,
+          dst_units=dst_units,
+          group_size=group_size,
+          skip_tiling=skip_tiling,
+          dst_controller_address=dst_controller_address,
+          src_controller_address=src_controller_address,
+      )
+      cached = self._get_cached_plan_locked(cache_key)
+      if cached is not None:
+        return cached
 
     schedule = await self._compute_transfer_schedule(
         src_units=src_units,
@@ -804,7 +941,7 @@ class RaidenController:
     )
     self._prepare_cached_schedule(schedule)
     with self._lock:
-      self._plan_cache[cache_key] = schedule
+      self._put_cached_plan_locked(cache_key, schedule, reg_gen)
     return schedule
 
   async def _compute_transfer_schedule(
@@ -1319,23 +1456,25 @@ class RaidenController:
               _format_units(dst_units),
           )
 
-          cache_key = self._make_plan_cache_key(
-              src_units=src_units,
-              dst_units=dst_units,
-              group_size=group_size,
-              skip_tiling=skip_tiling,
-              dst_controller_address=dst_controller_address,
-              src_controller_address=src_controller_address,
-          )
-
           cached_schedule = None
-          if (
-              self.enable_plan_cache
-              and use_cached_plan
-              and not shard_push_schedules
-          ):
+          cache_key: Any = None
+          reg_gen = 0
+          should_use_plan_cache = (
+              self.enable_plan_cache and not shard_push_schedules
+          )
+          if should_use_plan_cache:
             with self._lock:
-              cached_schedule = self._plan_cache.get(cache_key)
+              reg_gen = self._registration_generation
+              cache_key = self._make_plan_cache_key(
+                  src_units=src_units,
+                  dst_units=dst_units,
+                  group_size=group_size,
+                  skip_tiling=skip_tiling,
+                  dst_controller_address=dst_controller_address,
+                  src_controller_address=src_controller_address,
+              )
+              if use_cached_plan:
+                cached_schedule = self._get_cached_plan_locked(cache_key)
 
           logging.vlog(
               1,
@@ -1361,9 +1500,11 @@ class RaidenController:
                 uuid=uuid,
             )
             self._prepare_cached_schedule(cached_schedule)
-            if self.enable_plan_cache and not shard_push_schedules:
+            if should_use_plan_cache:
               with self._lock:
-                self._plan_cache[cache_key] = cached_schedule
+                self._put_cached_plan_locked(
+                    cache_key, cached_schedule, reg_gen
+                )
           else:
             logging.info(
                 "Transfer %s (uuid=%s): reusing cached schedule for %s -> %s"
@@ -1375,7 +1516,16 @@ class RaidenController:
                 cached_schedule.expected_block_count,
             )
 
-          computed_schedules = cached_schedule.computed_schedules
+          with self._lock:
+            computed_schedules = cached_schedule.computed_schedules
+            rpc_addresses = dict(cached_schedule.rpc_addresses)
+            data_addresses = cached_schedule.data_addresses
+            sender_push_schedule_protos = (
+                cached_schedule.sender_push_schedule_protos
+            )
+            cached_serialized_payloads = (
+                cached_schedule.cached_serialized_payloads
+            )
           direct_schedules = cached_schedule.direct_schedules
           broadcast_groups = cached_schedule.broadcast_groups
           logging.vlog(
@@ -1394,9 +1544,7 @@ class RaidenController:
             expected_block_count = cached_schedule.expected_block_count
           dst_unit_layer_counts = cached_schedule.dst_unit_layer_counts
           direct_dsts = cached_schedule.direct_dsts
-          rpc_addresses = dict(cached_schedule.rpc_addresses)
           rpc_addresses.update(self.get_entity_rpc_addresses())
-          data_addresses = cached_schedule.data_addresses
           # `use_cached_plan=True` freezes remote receivers'
           # `peer_control_endpoints` alongside `rpc_addresses`/`data_addresses`;
           # a remote receiver that re-registers on a new listener port requires
@@ -1604,12 +1752,8 @@ class RaidenController:
               skip_tiling=local_skip_tiling,
               parallelism=parallelism or 1,
               is_weight_sync=cached_schedule.is_weight_sync,
-              sender_push_schedule_protos=(
-                  cached_schedule.sender_push_schedule_protos
-              ),
-              cached_serialized_payloads=(
-                  cached_schedule.cached_serialized_payloads
-              ),
+              sender_push_schedule_protos=sender_push_schedule_protos,
+              cached_serialized_payloads=cached_serialized_payloads,
               endpoint_to_shards=endpoint_to_shards,
               variable_plans=cached_schedule.variable_plans,
               variable_to_plan_id=cached_schedule.variable_to_plan_id,

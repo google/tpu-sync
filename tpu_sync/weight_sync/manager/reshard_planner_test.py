@@ -634,6 +634,42 @@ class ReshardPlannerTest(absltest.TestCase):
           src_units=src, dst_units=dst, broadcast_pipeline_stages=0
       )
 
+  def test_make_plan_cache_key_includes_variables_fingerprint(self):
+    src = [RaidenId("t", "0", "v", 0)]
+    dst = [RaidenId("s", "0", "v", 0)]
+    key_none = reshard_planner.ReshardPlanner.make_plan_cache_key(
+        src_units=src, dst_units=dst
+    )
+    key_empty_addrs = reshard_planner.ReshardPlanner.make_plan_cache_key(
+        src_units=src,
+        dst_units=dst,
+        dst_controller_address="",
+        src_controller_address="",
+    )
+    key_a = reshard_planner.ReshardPlanner.make_plan_cache_key(
+        src_units=src, dst_units=dst, variables_fingerprint=(b"fp_a",)
+    )
+    key_b = reshard_planner.ReshardPlanner.make_plan_cache_key(
+        src_units=src, dst_units=dst, variables_fingerprint=(b"fp_b",)
+    )
+    self.assertEqual(key_empty_addrs, key_none)
+    self.assertLen(
+        key_none, reshard_planner.ReshardPlanner.PLAN_CACHE_KEY_BASE_LENGTH
+    )
+    self.assertEqual(key_a[:-1], key_none)
+    self.assertEqual(key_a[-1], (b"fp_a",))
+    self.assertNotEqual(key_a, key_b)
+    self.assertNotEqual(key_a, key_none)
+    remote_key = reshard_planner.ReshardPlanner.make_plan_cache_key(
+        src_units=src, dst_units=dst, dst_controller_address="10.0.0.9:9999"
+    )
+    self.assertEqual(
+        remote_key[
+            reshard_planner.ReshardPlanner.PLAN_CACHE_KEY_DST_CONTROLLER_INDEX
+        ],
+        "10.0.0.9:9999",
+    )
+
   def test_compute_transfer_schedule_pipeline_target_stages_validation(self):
     with self.assertRaisesRegex(
         ValueError, "pipeline_target_stages must be >= 1"
@@ -1225,6 +1261,47 @@ class ReshardPlannerTest(absltest.TestCase):
       no_hosts = compute_schedule(**planner_kwargs)
     self.assertEqual(no_hosts.peer_control_endpoints, {})
     self.assertLen(self._pair_warning_messages(warn_mock), 2)
+
+  def test_generate_strided_copy_chunks_collapses_outermost_split(self) -> None:
+    cases = (
+        (
+            "2d_full_match_split_dim_neg1",
+            [(0, 128), (0, 512)],
+            [(0, 128), (0, 512)],
+            [(0, 128), (0, 512)],
+            [(0, 0, 128 * 512 * 2, 0, 0, 1)],
+        ),
+        (
+            "2d_outermost_split",
+            [(970, 1940), (0, 4096)],
+            [(0, 31040), (0, 4096)],
+            [(970, 1940), (0, 4096)],
+            [(0, 970 * 4096 * 2, 970 * 4096 * 2, 0, 0, 1)],
+        ),
+        (
+            "3d_outermost_split_nonzero_src_offset",
+            [(0, 256), (4, 8), (0, 512)],
+            [(128, 4096), (4, 8), (0, 512)],
+            [(128, 256), (4, 8), (0, 512)],
+            [(128 * 4 * 512 * 2, 0, 128 * 4 * 512 * 2, 0, 0, 1)],
+        ),
+        (
+            "3d_inner_split_remains_strided",
+            [(0, 16), (0, 32), (0, 512)],
+            [(0, 4096), (4, 8), (0, 512)],
+            [(0, 16), (4, 8), (0, 512)],
+            [(4 * 512 * 2, 0, 4 * 512 * 2, 32 * 512 * 2, 4 * 512 * 2, 16)],
+        ),
+    )
+    for case_name, src_slice, dst_slice, inter_slice, expected in cases:
+      with self.subTest(case=case_name):
+        chunks = reshard_planner.generate_strided_copy_chunks(
+            src_shard_slice=src_slice,
+            dst_shard_slice=dst_slice,
+            intersection_slice=inter_slice,
+            itemsize=2,
+        )
+        self.assertEqual(chunks, expected)
 
 
 if __name__ == "__main__":

@@ -222,10 +222,14 @@ def generate_strided_copy_chunks(
       split_dim = d
       break
 
-  if split_dim != -1:
-    contiguous_elements = math.prod(int_shape[max(1, split_dim) :])
-    stride_dim = max(0, split_dim - 1)
+  if split_dim > 0:
+    contiguous_elements = math.prod(int_shape[split_dim:])
+    stride_dim = split_dim - 1
   else:
+    # Either all dimensions match (split_dim == -1) or only the outermost
+    # dimension is split (split_dim == 0), meaning all inner dimensions are
+    # full in both src and dst and the entire intersection is one contiguous
+    # slice.
     contiguous_elements = math.prod(int_shape)
     stride_dim = -1
 
@@ -604,6 +608,9 @@ class ReshardPlanner:
         num_dst_units=num_dst_units,
     )
 
+  PLAN_CACHE_KEY_BASE_LENGTH: int = 8
+  PLAN_CACHE_KEY_DST_CONTROLLER_INDEX: int = 4
+
   @classmethod
   def make_plan_cache_key(
       cls,
@@ -615,8 +622,31 @@ class ReshardPlanner:
       src_controller_address: Optional[str] = None,
       broadcast_host_ratio: Optional[float] = 1.0,
       broadcast_pipeline_stages: int = 4,
+      variables_fingerprint: Optional[tuple[Optional[bytes], ...]] = None,
   ) -> tuple[Any, ...]:
-    """Builds a hashable plan cache key from transfer arguments."""
+    """Builds a hashable plan cache key from transfer arguments.
+
+    Empty-string controller addresses are normalized to `None` so local calls
+    share the same key.
+
+    Args:
+      src_units: Ordered source work unit identifiers.
+      dst_units: Ordered destination work unit identifiers.
+      group_size: Number of peers grouped per transfer batch (must be > 0).
+      skip_tiling: Optional per-layer skip-tiling override map.
+      dst_controller_address: Optional remote destination controller address.
+      src_controller_address: Optional remote source controller address.
+      broadcast_host_ratio: Trainer-TX / sampler-RX bandwidth ratio; `None` or
+        `<= 0` normalizes to `1.0`.
+      broadcast_pipeline_stages: Target number of broadcast pipeline stages
+        (must be >= 1).
+      variables_fingerprint: Optional per-unit variable digest tuple appended
+        as a 9th key element; when `None`, the trailing element is omitted so
+        the key retains its 8-element base shape.
+
+    Returns:
+      Hashable tuple representing the normalized transfer plan cache key.
+    """
     del cls
     if group_size <= 0:
       raise ValueError("group_size must be positive")
@@ -630,16 +660,19 @@ class ReshardPlanner:
         if broadcast_host_ratio is None or broadcast_host_ratio <= 0.0
         else float(broadcast_host_ratio)
     )
-    return (
+    base_key: tuple[Any, ...] = (
         tuple(src_units),
         tuple(dst_units),
         group_size,
         tuple(sorted(skip_tiling.items())) if skip_tiling is not None else None,
-        dst_controller_address,
-        src_controller_address,
+        dst_controller_address or None,
+        src_controller_address or None,
         effective_ratio,
         int(broadcast_pipeline_stages),
     )
+    if variables_fingerprint is not None:
+      return base_key + (variables_fingerprint,)
+    return base_key
 
   @classmethod
   def build_default_1d_plan(

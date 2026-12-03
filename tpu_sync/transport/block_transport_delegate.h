@@ -221,9 +221,10 @@ class BlockTransportDelegate : public lib::RawBufferTransportDelegate {
 
   virtual int GetRemoteReadBlockId(int base_remote_id, int chunk_k) = 0;
 
-  // Returns the active transfer session registered under |uuid|, or kNotFound
-  // when no session holds it. Block pushes refuse on any error; raw pushes
-  // take the legacy path on kNotFound (see RawBufferTransportDelegate).
+  // Returns the transfer session registered under |uuid| (it may not accept
+  // pushes yet or any more; callers check TryBeginOp()), or kNotFound when no
+  // session holds it. Block pushes refuse on any error; raw pushes take the
+  // legacy path on kNotFound (see RawBufferTransportDelegate).
   absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
       uint64_t uuid) const override = 0;
 

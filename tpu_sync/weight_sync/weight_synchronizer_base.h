@@ -145,6 +145,11 @@ struct VersionedReceiveAwaitResult {
 
 class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
  public:
+  // Default accepted-connection read-stall timeout enabled by the constructors;
+  // override with SetAcceptedReadStallTimeout().
+  // TODO(raiden-eng): Confirm default with production telemetry.
+  static constexpr absl::Duration kAcceptedReadStallTimeout = absl::Seconds(60);
+
   // Creates a synchronizer wrapping the raw PJRT buffers in `layer_buffers`
   // (outer index = layer, inner index = shard) and allocates (or, when
   // `external_host_ptrs` is set, adopts) one host staging buffer per shard.
@@ -508,10 +513,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       uint64_t uuid, absl::Duration timeout, CancelScope& cancel_scope)
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
-  // Returns the receive session for `uuid` while ready, NotFound when `uuid`
-  // is unknown or forgotten (so RawBufferTransport takes the legacy path), and
-  // a non-NotFound error while pending/committed (FailedPrecondition) or failed
-  // (Aborted) so transports refuse the push instead of falling back to legacy.
+  // Returns the receive session for any known `uuid` (pending, ready, or
+  // retained after finishing), or NotFound when `uuid` is unknown or forgotten
+  // (so RawBufferTransport takes the legacy path). Callers check TryBeginOp()
+  // on the returned session; pending and finished sessions refuse pushes before
+  // any payload byte is written.
   absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
       uint64_t uuid) const override ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 

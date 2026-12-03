@@ -153,6 +153,9 @@ WeightSynchronizerBase::WeightSynchronizerBase(
           std::max(parallelism_, 4))),
       shard_pool_(std::make_unique<tpu_raiden::NumaThreadPool>(
           std::max<size_t>(num_shards_, 1))) {
+  const absl::Status timeout_status =
+      SetAcceptedReadStallTimeout(kAcceptedReadStallTimeout);
+  DCHECK_OK(timeout_status);
   if (layer_names.empty()) {
     layer_names_.reserve(num_layers_);
     for (size_t i = 0; i < num_layers_; ++i) {
@@ -322,6 +325,9 @@ WeightSynchronizerBase::WeightSynchronizerBase(
           std::max(parallelism_, 4))),
       shard_pool_(std::make_unique<tpu_raiden::NumaThreadPool>(
           std::max<size_t>(num_shards_, 1))) {
+  const absl::Status timeout_status =
+      SetAcceptedReadStallTimeout(kAcceptedReadStallTimeout);
+  DCHECK_OK(timeout_status);
   if (layer_names.empty()) {
     layer_names_.reserve(num_layers_);
     for (size_t i = 0; i < num_layers_; ++i) {
@@ -3543,16 +3549,6 @@ WeightSynchronizerBase::GetSession(uint64_t uuid) const {
   if (it == receives_.end()) {
     return absl::NotFoundError(
         absl::StrCat("No receive session for uuid=", uuid));
-  }
-  if (it->second.phase == ReceivePhase::kFailed) {
-    return absl::AbortedError(
-        absl::StrCat("Receive session for uuid=", uuid,
-                     " already failed: ", it->second.outcome.ToString()));
-  }
-  if (it->second.phase != ReceivePhase::kReady ||
-      it->second.session == nullptr) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Receive session for uuid=", uuid, " is not ready"));
   }
   return it->second.session;
 }

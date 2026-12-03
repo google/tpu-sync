@@ -69,15 +69,14 @@ class RawBufferTransportDelegate {
     return absl::OkStatus();
   }
 
-  // Returns the session that admits pushes tagged `uuid` (non-zero). Returns
-  // NotFound only when the delegate knows nothing about `uuid`; such pushes
-  // take the legacy path. A delegate that knows `uuid` but is not ready for
-  // its pushes (for example a receive that is still being set up or has
-  // already finished) must return another error, which refuses the push
-  // before any payload byte is written. Unlike the block transport, which
-  // refuses on NotFound, this transport keeps legacy pushes working. Never
-  // returns OK(nullptr); the transport refuses that with Internal. Runs on
-  // connection threads concurrently with no transport lock held.
+  // Returns the session for a known `uuid` (non-zero); the session may not
+  // accept pushes yet or any more, and the transport checks TryBeginOp() before
+  // writing any payload byte. A delegate may also return another error besides
+  // NotFound to refuse the push. Returns NotFound only when the delegate knows
+  // nothing about `uuid`; such pushes take the legacy path (unlike the block
+  // transport, which refuses on NotFound). Never returns OK(nullptr); the
+  // transport refuses that with Internal. Runs on connection threads
+  // concurrently with no transport lock held.
   virtual absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   GetSession(uint64_t uuid) const {
     return absl::NotFoundError(absl::StrCat("No session for uuid=", uuid));

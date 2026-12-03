@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +35,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/log_severity.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
@@ -35,6 +43,7 @@
 #include "absl/flags/flag.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -59,6 +68,7 @@
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "tpu_sync/common/cancel_scope.h"
+#include "tpu_sync/core/raiden_manager_base.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/tpu_utils.h"
@@ -4959,11 +4969,14 @@ class WeightSynchronizerBaseTestPeer {
 
 namespace {
 using ::absl::StatusCode;
+using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::_;
 using ::testing::AllOf;
 using ::testing::Field;
 using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::Optional;
 using Peer = WeightSynchronizerBaseTestPeer;
 
@@ -4978,6 +4991,44 @@ using Peer = WeightSynchronizerBaseTestPeer;
 ::testing::Matcher<VersionedReceiveAwaitResult> InProgress() {
   return Field("state", &VersionedReceiveAwaitResult::state,
                VersionedReceiveState::kInProgress);
+}
+
+MATCHER(RefusesPushes, "refuses pushes") {
+  if (arg == nullptr) {
+    *result_listener << "which is null";
+    return false;
+  }
+  if (arg->TryBeginOp()) {
+    arg->EndOp();
+    *result_listener << "which accepted TryBeginOp()";
+    return false;
+  }
+  return true;
+}
+
+MATCHER_P(SessionStatusIs, status_matcher, "") {
+  if (arg == nullptr) {
+    *result_listener << "which is null";
+    return false;
+  }
+  return ::testing::ExplainMatchResult(status_matcher, arg->GetStatus(),
+                                       result_listener);
+}
+
+MATCHER(SessionDone, "is done") {
+  if (arg == nullptr) {
+    *result_listener << "which is null";
+    return false;
+  }
+  return arg->GetDoneFuture().IsReady();
+}
+
+MATCHER(SessionDraining, "is draining") {
+  if (arg == nullptr) {
+    *result_listener << "which is null";
+    return false;
+  }
+  return arg->IsDraining();
 }
 
 template <typename Pred>
@@ -5032,10 +5083,8 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 101); }));
   EXPECT_EQ(Peer::StagedVersion(*ws), std::nullopt);
   EXPECT_THAT(ws->GetSession(999999), StatusIs(StatusCode::kNotFound));
-  EXPECT_THAT(ws->GetSession(101), StatusIs(StatusCode::kFailedPrecondition));
-  auto pending = Peer::AnySession(*ws, 101);
-  ASSERT_NE(pending, nullptr);
-  EXPECT_FALSE(pending->TryBeginOp());
+  TF_ASSERT_OK_AND_ASSIGN(auto pending, ws->GetSession(101));
+  EXPECT_THAT(pending, AllOf(RefusesPushes(), Not(SessionDraining())));
   pin = {};
   ABSL_ASSERT_OK(prep.get());
   TF_ASSERT_OK_AND_ASSIGN(auto s, ws->GetSession(101));
@@ -5165,10 +5214,14 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_TRUE(s1->TryBeginOp());
   auto prep2 = PrepareAsync(*ws, MakeRecvReq(402));
   ASSERT_TRUE(WaitUntil([&] { return s1->IsDraining(); }));
-  EXPECT_THAT(ws->GetSession(401),
-              StatusIs(StatusCode::kAborted,
-                       HasSubstr("Replaced by newer receive")));
-  EXPECT_THAT(ws->GetSession(402), StatusIs(StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      ws->GetSession(401),
+      IsOkAndHolds(AllOf(
+          RefusesPushes(),
+          SessionStatusIs(StatusIs(StatusCode::kAborted,
+                                   HasSubstr("Replaced by newer receive"))))));
+  EXPECT_THAT(ws->GetSession(402),
+              IsOkAndHolds(AllOf(RefusesPushes(), Not(SessionDraining()))));
   EXPECT_EQ(prep2.wait_for(std::chrono::milliseconds(15)),
             std::future_status::timeout);
   s1->EndOp();
@@ -5180,7 +5233,11 @@ TEST_F(WeightSynchronizerTest,
       ws->PrepareVersionedReceive(MakeRecvReq(403), {.drain_timeout = kShort}),
       StatusIs(StatusCode::kDeadlineExceeded,
                HasSubstr("earlier sessions still running: [402]")));
-  EXPECT_THAT(ws->GetSession(403), StatusIs(StatusCode::kAborted));
+  EXPECT_THAT(
+      ws->GetSession(403),
+      IsOkAndHolds(AllOf(RefusesPushes(),
+                         SessionStatusIs(StatusIs(StatusCode::kDeadlineExceeded,
+                                                  HasSubstr("timed out"))))));
   EXPECT_THAT(ws->PrepareVersionedReceive(MakeRecvReq(403), {}),
               StatusIs(StatusCode::kAborted));
   // Destroying the synchronizer before an earlier watched session drains must
@@ -5203,7 +5260,9 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_TRUE(Peer::HasSkipTiling(*ws, 501));
   ws->FailVersionedReceive(501, absl::DataLossError("boom"));
   EXPECT_THAT(ws->GetSession(501),
-              StatusIs(StatusCode::kAborted, HasSubstr("boom")));
+              IsOkAndHolds(AllOf(RefusesPushes(), SessionStatusIs(StatusIs(
+                                                      StatusCode::kDataLoss,
+                                                      HasSubstr("boom"))))));
   EXPECT_FALSE(Peer::HasLiveSession(*ws, 501));
   EXPECT_FALSE(Peer::HasSkipTiling(*ws, 501));
   ws->FailVersionedReceive(501, absl::InternalError("ignored"));  // No-op.
@@ -5230,7 +5289,10 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveExternalFailureAndEmptyChunks) {
       ws->PrepareVersionedReceive(req601, {}),
       StatusIs(StatusCode::kResourceExhausted, HasSubstr("peer reset")));
   EXPECT_THAT(ws->GetSession(601),
-              StatusIs(StatusCode::kAborted, HasSubstr("peer reset")));
+              IsOkAndHolds(
+                  AllOf(RefusesPushes(),
+                        SessionStatusIs(StatusIs(StatusCode::kResourceExhausted,
+                                                 HasSubstr("peer reset"))))));
 
   TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::StageAndPinForTest(*ws));
   auto prep602 = PrepareAsync(*ws, MakeRecvReq(602));
@@ -5243,8 +5305,11 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveExternalFailureAndEmptyChunks) {
             std::future_status::ready);
   EXPECT_THAT(prep602.get(),
               StatusIs(StatusCode::kInternal, HasSubstr("transport died")));
-  EXPECT_THAT(ws->GetSession(602),
-              StatusIs(StatusCode::kAborted, HasSubstr("transport died")));
+  EXPECT_THAT(
+      ws->GetSession(602),
+      IsOkAndHolds(AllOf(RefusesPushes(), SessionStatusIs(StatusIs(
+                                              StatusCode::kInternal,
+                                              HasSubstr("transport died"))))));
   pin = {};
 
   ABSL_ASSERT_OK(ws->PrepareVersionedReceive(MakeRecvReq(603), {}));
@@ -5366,7 +5431,9 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveCommitsAfterAllDataArrives) {
   EXPECT_THAT(ws->AwaitVersionedReceive(701, kWait, never_cancelled_),
               IsOkAndHolds(CommittedVersion(v1)));
   EXPECT_THAT(Peer::StagedVersion(*ws), Optional(v1));
-  EXPECT_THAT(ws->GetSession(701), StatusIs(StatusCode::kFailedPrecondition));
+  EXPECT_THAT(ws->GetSession(701),
+              IsOkAndHolds(AllOf(RefusesPushes(), SessionDone(),
+                                 SessionStatusIs(IsOk()))));
   EXPECT_FALSE(Peer::HasLiveSession(*ws, 701));
   EXPECT_THAT(
       ws->AwaitVersionedReceive(701, absl::ZeroDuration(), never_cancelled_),
@@ -5409,7 +5476,11 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveTimesOutOnlyUnfinishedReceive) {
           StatusCode::kDeadlineExceeded,
           HasSubstr("uuid=721 timed out; AwaitVersionedReceive(uuid=721)")));
   EXPECT_EQ(Peer::StagedVersion(*ws), std::nullopt);
-  EXPECT_THAT(ws->GetSession(721), StatusIs(StatusCode::kAborted));
+  EXPECT_THAT(
+      ws->GetSession(721),
+      IsOkAndHolds(AllOf(RefusesPushes(),
+                         SessionStatusIs(StatusIs(StatusCode::kDeadlineExceeded,
+                                                  HasSubstr("timed out"))))));
   EXPECT_THAT(ws->PrepareVersionedReceive(MakeRecvReq(721), {}),
               StatusIs(StatusCode::kAborted));
 
@@ -5471,7 +5542,10 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveAwaitReturnsSessionError) {
               StatusIs(StatusCode::kDataLoss,
                        HasSubstr("bad; AwaitVersionedReceive(uuid=741)")));
   EXPECT_EQ(Peer::StagedVersion(*ws), std::nullopt);
-  EXPECT_THAT(ws->GetSession(741), StatusIs(StatusCode::kAborted));
+  EXPECT_THAT(ws->GetSession(741),
+              IsOkAndHolds(AllOf(RefusesPushes(),
+                                 SessionStatusIs(StatusIs(StatusCode::kDataLoss,
+                                                          HasSubstr("bad"))))));
 }
 
 TEST_F(WeightSynchronizerTest, VersionedReceiveAwaitLeavesPendingReceive) {
@@ -5531,9 +5605,10 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveForgetsOldestFinishedReceives) {
   EXPECT_THAT(ws->AwaitVersionedReceive(773, kWait, never_cancelled_),
               IsOkAndHolds(CommittedVersion(v0)));
   EXPECT_FALSE(Peer::HasLiveSession(*ws, 773));
-  auto s773 = Peer::AnySession(*ws, 773);
-  ASSERT_NE(s773, nullptr);
-  EXPECT_TRUE(s773->GetDoneFuture().IsReady());
+  EXPECT_THAT(ws->GetSession(771), StatusIs(StatusCode::kNotFound));
+  EXPECT_THAT(ws->GetSession(773),
+              IsOkAndHolds(AllOf(RefusesPushes(), SessionDone(),
+                                 SessionStatusIs(IsOk()))));
 
   // A finished receive whose push is still held stops the trim.
   Peer::SetMaxFinishedReceives(*ws, 1);
@@ -5553,6 +5628,12 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveForgetsOldestFinishedReceives) {
               StatusIs(StatusCode::kDeadlineExceeded));
   EXPECT_THAT(ws->AwaitVersionedReceive(775, kWait, never_cancelled_),
               StatusIs(StatusCode::kNotFound));
+  EXPECT_THAT(ws->GetSession(775), StatusIs(StatusCode::kNotFound));
+  EXPECT_THAT(
+      ws->GetSession(776),
+      IsOkAndHolds(AllOf(RefusesPushes(),
+                         SessionStatusIs(StatusIs(StatusCode::kDeadlineExceeded,
+                                                  HasSubstr("timed out"))))));
 }
 
 TEST_F(WeightSynchronizerTest,
@@ -5639,6 +5720,461 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveReadPinsAndUnstageOnNewPrepare) {
   ASSERT_EQ(prep2.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   ABSL_ASSERT_OK(prep2.get());
   ABSL_EXPECT_OK(ws->GetSession(786));
+}
+
+TEST_F(WeightSynchronizerTest, ConstructorsEnableAcceptedReadStallTimeout) {
+  ASSERT_EQ(WeightSynchronizerBase::kAcceptedReadStallTimeout,
+            absl::Seconds(60));
+  const std::string expected = absl::StrCat(
+      "connections accepted from now on get a read-stall timeout of ",
+      absl::FormatDuration(WeightSynchronizerBase::kAcceptedReadStallTimeout));
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr(expected)));
+    log.StartCapturingLogs();
+    TF_ASSERT_OK_AND_ASSIGN(auto host_ws, WeightSynchronizerBase::Create(
+                                           /*num_layers=*/1, /*num_shards=*/1,
+                                           /*slice_byte_size=*/4096,
+                                           /*local_port=*/0));
+  }
+  {
+    auto raw = GatedRawBuffer::Filled(4096, 0x00);
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _, HasSubstr(expected)));
+    log.StartCapturingLogs();
+    TF_ASSERT_OK_AND_ASSIGN(auto device_ws, CreateU8Source({raw}));
+  }
+}
+
+TEST_F(WeightSynchronizerTest,
+       VersionedReceiveRawPushCommitAndRefusesNonReadyPushes) {
+  constexpr size_t kBytes = 16384;
+  constexpr uint64_t kUuidCommit = 811;
+  constexpr uint64_t kUuidPending = 812;
+  constexpr uint64_t kUuidFailed = 813;
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver,
+                       WeightSynchronizerBase::Create(1, 1, kBytes, 0));
+  TF_ASSERT_OK_AND_ASSIGN(auto sender,
+                       WeightSynchronizerBase::Create(1, 1, kBytes, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buf,
+                       sender->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v2, WeightVersion::FromBytes("v2", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v3, WeightVersion::FromBytes("v3", "version"));
+
+  // Ready receive commits on real op-7 raw push.
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(MakeRecvReq(kUuidCommit),
+                                                   {.version = v1}));
+  std::fill(sender_buf.begin(), sender_buf.end(), 0x11);
+  ABSL_ASSERT_OK(sender->PushWeightsResharded(MakeSimplePushRequest(
+      kUuidCommit, /*skip_d2h=*/true, *receiver, 1, kBytes)));
+  EXPECT_THAT(
+      receiver->AwaitVersionedReceive(kUuidCommit, kWait, never_cancelled_),
+      IsOkAndHolds(CommittedVersion(v1)));
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 0, kBytes),
+            std::vector<uint8_t>(kBytes, 0x11));
+
+  // Late raw push for committed receive is refused before writing payload.
+  EXPECT_THAT(receiver->GetSession(kUuidCommit), IsOkAndHolds(RefusesPushes()));
+  std::fill(sender_buf.begin(), sender_buf.end(), 0x22);
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kError, _,
+                    HasSubstr(absl::StrCat(
+                        "op-7 push of uuid=", kUuidCommit,
+                        " refused: the session is not accepting pushes"))));
+    log.StartCapturingLogs();
+    EXPECT_THAT(sender->PushWeightsResharded(MakeSimplePushRequest(
+                    kUuidCommit, /*skip_d2h=*/true, *receiver, 1, kBytes)),
+                StatusIs(StatusCode::kInternal));
+  }
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 0, kBytes),
+            std::vector<uint8_t>(kBytes, 0x11));
+
+  // Early raw push for kPending receive (blocked on ReadPin) is refused without
+  // writing payload; releasing the pin lets it become ready and commit cleanly.
+  TF_ASSERT_OK_AND_ASSIGN(auto pin, Peer::AcquireReadPin(*receiver, v1));
+  auto prep_pending = std::async(std::launch::async, [&] {
+    return receiver->PrepareVersionedReceive(
+        MakeRecvReq(kUuidPending), {.version = v2, .drain_timeout = kWait});
+  });
+  absl::Cleanup release_pin = [&] { pin = {}; };
+  ASSERT_TRUE(
+      WaitUntil([&] { return Peer::IsActive(*receiver, kUuidPending); }));
+  EXPECT_THAT(receiver->GetSession(kUuidPending),
+              IsOkAndHolds(RefusesPushes()));
+  std::fill(sender_buf.begin(), sender_buf.end(), 0x33);
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kError, _,
+                    HasSubstr(absl::StrCat(
+                        "op-7 push of uuid=", kUuidPending,
+                        " refused: the session is not accepting pushes"))));
+    log.StartCapturingLogs();
+    EXPECT_THAT(sender->PushWeightsResharded(MakeSimplePushRequest(
+                    kUuidPending, /*skip_d2h=*/true, *receiver, 1, kBytes)),
+                StatusIs(StatusCode::kInternal));
+  }
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 0, kBytes),
+            std::vector<uint8_t>(kBytes, 0x11));
+  std::move(release_pin).Invoke();
+  ABSL_ASSERT_OK(prep_pending.get());
+  ABSL_EXPECT_OK(receiver->GetSession(kUuidPending));
+  ABSL_ASSERT_OK(sender->PushWeightsResharded(MakeSimplePushRequest(
+      kUuidPending, /*skip_d2h=*/true, *receiver, 1, kBytes)));
+  EXPECT_THAT(
+      receiver->AwaitVersionedReceive(kUuidPending, kWait, never_cancelled_),
+      IsOkAndHolds(CommittedVersion(v2)));
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 0, kBytes),
+            std::vector<uint8_t>(kBytes, 0x33));
+
+  // Late raw push for kFailed receive is refused before writing payload.
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(MakeRecvReq(kUuidFailed),
+                                                   {.version = v3}));
+  receiver->FailVersionedReceive(kUuidFailed, absl::CancelledError("aborted"));
+  EXPECT_THAT(receiver->GetSession(kUuidFailed), IsOkAndHolds(RefusesPushes()));
+  std::fill(sender_buf.begin(), sender_buf.end(), 0x44);
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log,
+                Log(absl::LogSeverity::kError, _,
+                    HasSubstr(absl::StrCat(
+                        "op-7 push of uuid=", kUuidFailed,
+                        " refused: the session is not accepting pushes"))));
+    log.StartCapturingLogs();
+    EXPECT_THAT(sender->PushWeightsResharded(MakeSimplePushRequest(
+                    kUuidFailed, /*skip_d2h=*/true, *receiver, 1, kBytes)),
+                StatusIs(StatusCode::kInternal));
+  }
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 0, kBytes),
+            std::vector<uint8_t>(kBytes, 0x33));
+}
+
+// Loopback TCP relay that forwards an exact prefix of one connection to a
+// receiver and holds both sockets open until closed.
+class StalledTcpRelay {
+ public:
+  static absl::StatusOr<StalledTcpRelay> Listen() {
+    const int fd = socket(AF_INET, SOCK_STREAM, /*protocol=*/0);
+    if (fd < 0) {
+      return absl::InternalError(
+          absl::StrCat("socket on 127.0.0.1: ", std::strerror(errno)));
+    }
+    sockaddr_in addr = LoopbackAddr(/*port=*/0);
+    socklen_t len = sizeof(addr);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(fd, /*backlog=*/1) != 0 ||
+        getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+      const int err = errno;
+      close(fd);
+      return absl::InternalError(
+          absl::StrCat("listen on 127.0.0.1: ", std::strerror(err)));
+    }
+    return StalledTcpRelay(fd, ntohs(addr.sin_port));
+  }
+
+  ~StalledTcpRelay() { Close(); }
+  StalledTcpRelay(StalledTcpRelay&& o) noexcept
+      : listen_fd_(std::exchange(o.listen_fd_, -1)),
+        from_sender_fd_(std::exchange(o.from_sender_fd_, -1)),
+        to_receiver_fd_(std::exchange(o.to_receiver_fd_, -1)),
+        port_(o.port_) {}
+  StalledTcpRelay& operator=(StalledTcpRelay&&) = delete;
+
+  int port() const { return port_; }
+
+  // Accepts one sender connection, reads `bytes` from it first so no receiver
+  // read-stall timer ticks while waiting on the sender, then connects to
+  // 127.0.0.1:`dst_port` and writes those `bytes` before holding open.
+  absl::Status AcceptAndForwardPrefix(int dst_port, size_t bytes) {
+    if (!PollFor(listen_fd_, POLLIN)) {
+      return absl::DeadlineExceededError(
+          absl::StrCat("no connection on loopback port ", port_));
+    }
+    do {
+      from_sender_fd_ = accept(listen_fd_, nullptr, nullptr);
+    } while (from_sender_fd_ < 0 && errno == EINTR);
+    if (from_sender_fd_ < 0) {
+      return absl::InternalError(
+          absl::StrCat("accept on port ", port_, ": ", std::strerror(errno)));
+    }
+    std::vector<uint8_t> buf(bytes);
+    for (size_t got = 0; got < bytes;) {
+      if (!PollFor(from_sender_fd_, POLLIN)) {
+        return absl::DeadlineExceededError(
+            absl::StrCat("sender sent ", got, " of ", bytes, " bytes"));
+      }
+      const ssize_t n = recv(from_sender_fd_, buf.data() + got, bytes - got, 0);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        return absl::InternalError(
+            absl::StrCat("recv after ", got, "/", bytes, ": ",
+                         n == 0 ? "eof" : std::strerror(errno)));
+      }
+      got += static_cast<size_t>(n);
+    }
+    to_receiver_fd_ = socket(AF_INET, SOCK_STREAM, /*protocol=*/0);
+    if (to_receiver_fd_ < 0) {
+      return absl::InternalError(absl::StrCat("socket to 127.0.0.1:", dst_port,
+                                              ": ", std::strerror(errno)));
+    }
+    const sockaddr_in dst = LoopbackAddr(dst_port);
+    if (connect(to_receiver_fd_, reinterpret_cast<const sockaddr*>(&dst),
+                sizeof(dst)) != 0) {
+      return absl::InternalError(absl::StrCat("connect to 127.0.0.1:", dst_port,
+                                              ": ", std::strerror(errno)));
+    }
+    for (size_t sent = 0; sent < bytes;) {
+      const ssize_t n =
+          send(to_receiver_fd_, buf.data() + sent, bytes - sent, MSG_NOSIGNAL);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        return absl::InternalError(
+            absl::StrCat("send after ", sent, "/", bytes, ": ",
+                         n == 0 ? "sent nothing" : std::strerror(errno)));
+      }
+      sent += static_cast<size_t>(n);
+    }
+    return absl::OkStatus();
+  }
+
+  // Returns the first byte from the receiver within `kWait`, Unavailable if the
+  // receiver closed or reset the connection without an ACK, or
+  // DeadlineExceeded if nothing arrived.
+  absl::StatusOr<uint8_t> ReadReceiverFirstByte() const {
+    if (!PollFor(to_receiver_fd_, POLLIN)) {
+      return absl::DeadlineExceededError("no response or close from receiver");
+    }
+    uint8_t byte = 0;
+    ssize_t n = 0;
+    do {
+      n = recv(to_receiver_fd_, &byte, 1, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n == 1) return byte;
+    if (n == 0 || errno == ECONNRESET) {
+      return absl::UnavailableError("receiver closed connection");
+    }
+    return absl::InternalError(absl::StrCat("recv: ", std::strerror(errno)));
+  }
+
+  void Close() {
+    for (int* fd : {&from_sender_fd_, &to_receiver_fd_, &listen_fd_}) {
+      if (*fd >= 0) close(std::exchange(*fd, -1));
+    }
+  }
+
+ private:
+  StalledTcpRelay(int listen_fd, int port)
+      : listen_fd_(listen_fd), port_(port) {}
+
+  static sockaddr_in LoopbackAddr(int port) {
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    return addr;
+  }
+
+  static bool PollFor(int fd, int16_t events) {
+    pollfd pfd = {.fd = fd, .events = events, .revents = 0};
+    int ready = 0;
+    do {
+      ready = poll(&pfd, /*nfds=*/1,
+                   static_cast<int>(absl::ToInt64Milliseconds(kWait)));
+    } while (ready < 0 && errno == EINTR);
+    return ready == 1;
+  }
+
+  int listen_fd_ = -1;
+  int from_sender_fd_ = -1;
+  int to_receiver_fd_ = -1;
+  int port_ = 0;
+};
+
+// CPU receiver that counts host-buffer lookups so tests can observe when an
+// op-7 push has been admitted into a session and is about to read payload.
+class LookupCountingSynchronizer : public WeightSynchronizerBase {
+ public:
+  static absl::StatusOr<std::unique_ptr<LookupCountingSynchronizer>> CreateCpu(
+      size_t slice_byte_size) {
+    const std::vector<size_t> sizes = {slice_byte_size};
+    auto ws = absl::WrapUnique(new LookupCountingSynchronizer(sizes));
+    ABSL_RETURN_IF_ERROR(ws->InitHostBuffers(sizes, std::nullopt));
+    return ws;
+  }
+
+  // Stops the transport before this object's vtable unwinds.
+  ~LookupCountingSynchronizer() override { StopTransportServer(); }
+
+  using WeightSynchronizerBase::GetHostBuffer;
+  absl::StatusOr<absl::Span<const uint8_t>> GetHostBuffer(
+      size_t layer_idx, size_t shard_idx) const override {
+    {
+      absl::MutexLock lock(lookups_mu_);
+      ++lookups_;
+    }
+    return WeightSynchronizerBase::GetHostBuffer(layer_idx, shard_idx);
+  }
+
+  size_t lookups() const {
+    absl::MutexLock lock(lookups_mu_);
+    return lookups_;
+  }
+
+ private:
+  explicit LookupCountingSynchronizer(const std::vector<size_t>& sizes)
+      : WeightSynchronizerBase(sizes.size(), /*num_shards=*/1, sizes,
+                               /*local_port=*/0, /*parallelism=*/1,
+                               /*bind_ip=*/std::nullopt, /*layer_names=*/{},
+                               /*auto_h2d=*/false) {}
+
+  mutable absl::Mutex lookups_mu_;
+  mutable size_t lookups_ ABSL_GUARDED_BY(lookups_mu_) = 0;
+};
+
+TEST_F(WeightSynchronizerTest,
+       SupersedingReceiveCutsOffItsPredecessorsStalledRawPush) {
+  constexpr size_t kBytes = 64 * 1024;
+  constexpr size_t kForwardedBytes = kBytes / 2;
+  constexpr uint64_t kUuidA = 801;
+  constexpr uint64_t kUuidB = 802;
+  constexpr uint8_t kPayloadA = 0xA5;
+  constexpr uint8_t kPayloadB = 0xB6;
+  constexpr absl::Duration kReceiveTimeout = absl::Minutes(1);
+  // Well below the 30 s default drain_timeout that B would wait out otherwise.
+  constexpr absl::Duration kPrepareBound = absl::Seconds(10);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver,
+                       LookupCountingSynchronizer::CreateCpu(kBytes));
+  TF_ASSERT_OK_AND_ASSIGN(auto sender,
+                       WeightSynchronizerBase::Create(1, 1, kBytes, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender->GetHostBuffer(0, 0));
+  std::fill(sender_buffer.begin(), sender_buffer.end(), kPayloadA);
+  TF_ASSERT_OK_AND_ASSIGN(auto version_a,
+                       WeightVersion::FromBytes("vA", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto version_b,
+                       WeightVersion::FromBytes("vB", "version"));
+
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(kUuidA),
+      {.version = version_a, .receive_timeout = kReceiveTimeout}));
+  TF_ASSERT_OK_AND_ASSIGN(auto session_a, receiver->GetSession(kUuidA));
+
+  TF_ASSERT_OK_AND_ASSIGN(StalledTcpRelay relay, StalledTcpRelay::Listen());
+  tpu_sync::rpc::StartTransferRequest push_a_req =
+      MakeSimplePushRequest(kUuidA, /*skip_d2h=*/true, *receiver, 1, kBytes);
+  (*push_a_req.mutable_shard_push_schedules())[0]
+      .mutable_entries(0)
+      ->set_dst_peer(absl::StrCat("127.0.0.1:", relay.port()));
+  const size_t lookups_before = receiver->lookups();
+  std::future<absl::Status> push_a = PushAsync(*sender, push_a_req);
+  absl::Cleanup close_relay = [&] { relay.Close(); };
+  ABSL_ASSERT_OK(
+      relay.AcceptAndForwardPrefix(*receiver->local_port(), kForwardedBytes));
+  ASSERT_TRUE(WaitUntil([&] { return receiver->lookups() > lookups_before; }));
+
+  const absl::Time prepare_b_start = absl::Now();
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(kUuidB),
+      {.version = version_b, .receive_timeout = kReceiveTimeout}));
+  EXPECT_LT(absl::Now() - prepare_b_start, kPrepareBound);
+
+  const std::string superseded =
+      absl::StrCat("Replaced by newer receive uuid=", kUuidB);
+  EXPECT_THAT(receiver->AwaitVersionedReceive(kUuidA, kWait, never_cancelled_),
+              StatusIs(StatusCode::kAborted, HasSubstr(superseded)));
+  ASSERT_THAT(relay.ReadReceiverFirstByte(),
+              StatusIs(StatusCode::kUnavailable));
+  ASSERT_TRUE(session_a->GetDoneFuture().IsReady());
+  EXPECT_THAT(session_a->GetStatus(),
+              StatusIs(StatusCode::kAborted, HasSubstr(superseded)));
+  EXPECT_FALSE(Peer::HasLiveSession(*receiver, kUuidA));
+  // The push was cut off before completing (either before the first recvmsg or
+  // mid-payload), so the final byte of the staging buffer was never written.
+  const std::vector<uint8_t> staged_a =
+      ReadHostLayerBytes(*receiver, 0, kBytes);
+  ASSERT_EQ(staged_a.size(), kBytes);
+  EXPECT_EQ(staged_a.back(), 0);
+  std::move(close_relay).Invoke();
+  EXPECT_THAT(push_a.get(), StatusIs(StatusCode::kInternal));
+
+  std::fill(sender_buffer.begin(), sender_buffer.end(), kPayloadB);
+  ABSL_EXPECT_OK(sender->PushWeightsResharded(
+      MakeSimplePushRequest(kUuidB, /*skip_d2h=*/true, *receiver, 1, kBytes)));
+  EXPECT_THAT(receiver->AwaitVersionedReceive(kUuidB, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(version_b)));
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 0, kBytes),
+            std::vector<uint8_t>(kBytes, kPayloadB));
+}
+
+TEST_F(WeightSynchronizerTest,
+       StalledRawPushHitsReadStallTimeoutAndFailsVersionedReceive) {
+  constexpr size_t kBytes = 64 * 1024;
+  constexpr size_t kForwardedBytes = kBytes / 2;
+  constexpr uint64_t kUuidA = 821;
+  constexpr uint8_t kPayloadA = 0xC7;
+  constexpr absl::Duration kReadStallTimeout = absl::Milliseconds(150);
+  // Generous receive timeout so only the read-stall timeout can fire.
+  constexpr absl::Duration kReceiveTimeout = absl::Minutes(1);
+  constexpr absl::Duration kAwaitBound = absl::Seconds(10);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver,
+                       LookupCountingSynchronizer::CreateCpu(kBytes));
+  ABSL_ASSERT_OK(receiver->SetAcceptedReadStallTimeout(kReadStallTimeout));
+  TF_ASSERT_OK_AND_ASSIGN(auto sender,
+                       WeightSynchronizerBase::Create(1, 1, kBytes, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buffer,
+                       sender->GetHostBuffer(0, 0));
+  std::fill(sender_buffer.begin(), sender_buffer.end(), kPayloadA);
+  TF_ASSERT_OK_AND_ASSIGN(auto version_a,
+                       WeightVersion::FromBytes("vStall", "version"));
+
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(kUuidA),
+      {.version = version_a, .receive_timeout = kReceiveTimeout}));
+  TF_ASSERT_OK_AND_ASSIGN(auto session_a, receiver->GetSession(kUuidA));
+
+  TF_ASSERT_OK_AND_ASSIGN(StalledTcpRelay relay, StalledTcpRelay::Listen());
+  tpu_sync::rpc::StartTransferRequest push_a_req =
+      MakeSimplePushRequest(kUuidA, /*skip_d2h=*/true, *receiver, 1, kBytes);
+  (*push_a_req.mutable_shard_push_schedules())[0]
+      .mutable_entries(0)
+      ->set_dst_peer(absl::StrCat("127.0.0.1:", relay.port()));
+  const size_t lookups_before = receiver->lookups();
+  std::future<absl::Status> push_a = PushAsync(*sender, push_a_req);
+  absl::Cleanup close_relay = [&] { relay.Close(); };
+  ABSL_ASSERT_OK(
+      relay.AcceptAndForwardPrefix(*receiver->local_port(), kForwardedBytes));
+  ASSERT_TRUE(WaitUntil([&] { return receiver->lookups() > lookups_before; }));
+
+  const absl::Time await_start = absl::Now();
+  EXPECT_THAT(
+      receiver->AwaitVersionedReceive(kUuidA, kAwaitBound, never_cancelled_),
+      StatusIs(StatusCode::kDeadlineExceeded,
+               AllOf(HasSubstr("read-stall timeout"),
+                     HasSubstr("AwaitVersionedReceive"))));
+  EXPECT_LT(absl::Now() - await_start, kAwaitBound);
+  // Wait for the receiver connection to close before inspecting session_a->Done
+  // and staged bytes so the connection thread has completed EndOp().
+  ASSERT_THAT(relay.ReadReceiverFirstByte(),
+              StatusIs(StatusCode::kUnavailable));
+  ASSERT_TRUE(session_a->GetDoneFuture().IsReady());
+  EXPECT_THAT(
+      session_a->GetStatus(),
+      StatusIs(StatusCode::kDeadlineExceeded, HasSubstr("read-stall timeout")));
+  EXPECT_THAT(receiver->GetSession(kUuidA),
+              IsOkAndHolds(AllOf(
+                  RefusesPushes(),
+                  SessionStatusIs(StatusIs(StatusCode::kDeadlineExceeded,
+                                           HasSubstr("read-stall timeout"))))));
+  const std::vector<uint8_t> staged_a =
+      ReadHostLayerBytes(*receiver, 0, kBytes);
+  ASSERT_EQ(staged_a.size(), kBytes);
+  EXPECT_EQ(staged_a.front(), kPayloadA);
+  EXPECT_EQ(staged_a.back(), 0);
+  std::move(close_relay).Invoke();
+  EXPECT_THAT(push_a.get(), StatusIs(StatusCode::kInternal));
 }
 }  // namespace
 }  // namespace weight_sync

@@ -83,6 +83,7 @@
 #include "tpu_sync/weight_sync/tiling_utils.h"
 #include "tpu_sync/weight_sync/weight_receive_session.h"
 #include "tpu_sync/weight_sync/weight_synchronizer_listener.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 #include "tpu_sync/weight_sync/weight_version.h"
 
 ABSL_FLAG(size_t, raiden_weight_sync_host_buffer_scratchpad_size, 256 * 1024,
@@ -3325,7 +3326,8 @@ absl::Status WeightSynchronizerBase::PrepareVersionedReceive(
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<TransferSession> candidate_session,
       WeightReceiveSession::CreatePushReceiveSession(
-          request, WeightReceiveSessionOptions{.deadline = session_deadline}));
+          {WeightTransferSpec{.bundle_id = 0, .request = request}},
+          WeightReceiveSessionOptions{.deadline = session_deadline}));
 
   ABSL_ASSIGN_OR_RETURN(
       const ReceivePhase phase,

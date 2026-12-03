@@ -151,6 +151,7 @@ cc_library(
         ":tiling_utils",
         ":weight_receive_session",
         ":weight_version",
+        "//tpu_sync/common:cancel_scope",
         "//tpu_sync/common:trace",
         "//tpu_sync/common/control_pipe",
         "//tpu_sync/common/control_pipe:grpc_control_pipe",
@@ -210,6 +211,7 @@ cc_test(
     deps = [
         ":weight_synchronizer_base",
         ":weight_version",
+        "//tpu_sync/common:cancel_scope",
         "//tpu_sync/core:raiden_transfer_endpoint",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:tpu_utils",

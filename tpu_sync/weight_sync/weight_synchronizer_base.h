@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <future>
 #include <memory>
 #include <optional>
@@ -44,6 +45,7 @@
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
@@ -132,6 +134,13 @@ struct VersionedReceiveOptions {
   absl::Duration receive_timeout = absl::ZeroDuration();
   // Max wait for active read pins and earlier receive sessions to finish.
   absl::Duration drain_timeout = absl::Seconds(30);
+};
+
+enum class VersionedReceiveState { kCommitted, kInProgress };
+
+struct VersionedReceiveAwaitResult {
+  VersionedReceiveState state;
+  WeightVersion version;
 };
 
 class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
@@ -450,13 +459,16 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   void ForgetPushProgress(uint64_t uuid) override;
 
   // Prepares the shared host staging buffer to receive `request.uuid()`, or
-  // joins an active receive for the same `uuid` with matching settings.
-  // Unstages any prior version and supersedes any earlier active receive. When
-  // staging is free, registers and starts the session atomically; otherwise
-  // registers an unstarted session (so early pushes are refused) and waits
-  // until active read pins and earlier receive sessions drain before calling
-  // Start(). Returns once the session is ready to accept pushes (does not wait
-  // for transfer data to arrive).
+  // joins an active receive for the same `uuid` with matching settings. For a
+  // new transfer, if the ready receive's session is done with OK, it is
+  // committed first; otherwise any earlier active receive is cancelled.
+  // Unstages any prior version; when staging is free, registers and starts the
+  // session atomically, otherwise registers an unstarted session (so early
+  // pushes are refused) and waits until active read pins and earlier receive
+  // sessions drain before calling Start(). A prepare (or waiting joiner) for a
+  // receive that already committed gets FailedPrecondition.
+  // HOST_TILING_MODE_ON_ARRIVAL gets Unimplemented. Returns once the session is
+  // ready to accept pushes (does not wait for transfer data to arrive).
   //
   // A synchronizer runs either V1 legacy transfers or versioned receives: do
   // not mix legacy host-staging writers (D2H, legacy pushes, TileLayer, direct
@@ -467,14 +479,39 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
   // Fails the active receive for `uuid` with non-OK `status` and cleans up
-  // unlocked. No-op if unknown or inactive.
+  // unlocked. First settles the active receive if it is ready (commits it if
+  // its session is done with OK, fails it if its session failed or is past its
+  // deadline). Then fails `uuid` if it is still active; otherwise does nothing
+  // more.
   void FailVersionedReceive(uint64_t uuid, absl::Status status)
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
+  // Waits up to `timeout` for transfer `uuid` to commit all received data into
+  // host staging (not yet copied to device; a newer receive may overwrite it
+  // later). Each call also settles the ready receive; nothing does this in the
+  // background.
+  //
+  // Returns:
+  //   1. `{kCommitted, version}` once the receive commits.
+  //   2. `{kInProgress, version}` if still running when `timeout` expires
+  //      (`0` checks once).
+  //   3. `Cancelled` if `cancel_scope` is cancelled (leaving the receive
+  //      running).
+  //   4. `NotFound` for an unknown or forgotten transfer (at least the last
+  //      `kMaxFinishedReceives` finished receives are kept).
+  //   5. `InvalidArgument` for a negative `timeout`.
+  //   6. The receive's own error status if it failed (e.g., `Aborted` if
+  //      replaced or `DeadlineExceeded` if it timed out). Because a failed
+  //      receive keeps its own code, `NotFound`, `InvalidArgument`, or
+  //      `Cancelled` can also come from the receive itself.
+  absl::StatusOr<VersionedReceiveAwaitResult> AwaitVersionedReceive(
+      uint64_t uuid, absl::Duration timeout, CancelScope& cancel_scope)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
   // Returns the receive session for `uuid` while ready, NotFound when `uuid`
-  // is unknown (so RawBufferTransport takes the legacy path), and a
-  // non-NotFound error while pending (FailedPrecondition) or failed (Aborted)
-  // so transports refuse the push instead of falling back to the legacy path.
+  // is unknown or forgotten (so RawBufferTransport takes the legacy path), and
+  // a non-NotFound error while pending/committed (FailedPrecondition) or failed
+  // (Aborted) so transports refuse the push instead of falling back to legacy.
   absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
       uint64_t uuid) const override ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
@@ -885,7 +922,20 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   void UpdateAllocatedOccupancyMetric(size_t delta = 0);
   std::atomic<size_t> allocated_host_dram_bytes_{0};
 
-  enum class ReceivePhase { kPending, kReady, kFailed };
+  // TODO(raiden-eng): Confirm with production telemetry.
+  static constexpr size_t kMaxFinishedReceives = 1024;
+  // Versioned receive lifecycle (at most one active entry in `kPending` or
+  // `kReady`; terminal entries stay in `receives_` until drained and evicted):
+  //
+  //   Prepare -> kPending --(drained, Start OK)--> kReady
+  //                 |                                | |
+  //                 | (drain timeout / Start err /   | +-(done+OK)-> kCommitted
+  //                 |  Fail / superseded)            |
+  //                 +------------------------------->+-(err / timeout /
+  //                                                  |  Fail / superseded)
+  //                                                  v
+  //                                               kFailed
+  enum class ReceivePhase { kPending, kReady, kCommitted, kFailed };
   struct ReceiveEntry {
     uint64_t uuid = 0;
     VersionedReceiveSpec spec;
@@ -900,6 +950,7 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   };
   struct RetiredSession {
     uint64_t uuid = 0;
+    bool forget_push_progress = false;
     std::shared_ptr<TransferSession> session;
   };
   // Wakes WaitForStagingDrainAndStart() when a read pin releases, a receive
@@ -968,21 +1019,21 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     WeightVersion version_;
   };
 
-  // If `e` is inactive and its session is settled, detaches the session into
-  // `retired` for unlocked cleanup and removes `e.uuid` from live tracking.
-  void DetachIfDoneLocked(ReceiveEntry& e, std::vector<RetiredSession>& retired)
+  // If `e` is inactive and its session is settled, schedules push-progress
+  // cleanup in `retired` and removes `e.uuid` from live tracking.
+  void RetireIfDoneLocked(ReceiveEntry& e, std::vector<RetiredSession>& retired)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
 
-  // Detaches settled inactive sessions into `retired` and returns sorted UUIDs
-  // of other sessions still draining. Optionally collects unsettled futures to
-  // watch once outside `receive_state_mu_`.
+  // Retires settled inactive sessions (scheduling push-progress cleanup in
+  // `retired`) and returns sorted UUIDs of other sessions still draining.
+  // Optionally collects unsettled futures to watch outside `receive_state_mu_`.
   std::vector<uint64_t> CollectUndrainedSessionsLocked(
       uint64_t self_uuid, std::vector<RetiredSession>& retired,
       std::vector<tsl::Future<>>* absl_nullable futures_to_watch = nullptr)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
 
-  // Forgets push progress and destroys detached sessions in `retired` without
-  // holding `receive_state_mu_`.
+  // Forgets push progress and destroys sessions in `retired` without holding
+  // `receive_state_mu_`.
   void RetireUnlocked(std::vector<RetiredSession>& retired)
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
@@ -992,8 +1043,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       absl::Span<tsl::Future<>> futures_to_watch)
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
-  // Finishes active receive `e` with `status`, marks it failed, notifies
-  // waiters, and detaches its session into `retired` if already settled.
+  // Finishes active receive `e` with `status`, marks it failed, records it
+  // finished, notifies waiters, and retires it into `retired` if settled.
   void FailActiveLocked(ReceiveEntry& e, const absl::Status& status,
                         std::vector<RetiredSession>* absl_nullable retired)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
@@ -1033,21 +1084,48 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
                                            absl::Time caller_deadline)
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
+  // Settles the ready receive (fails on session error or deadline timeout, or
+  // commits once done with OK), retires settled sessions, and evicts finished
+  // receives past `max_finished_receives_` (stopping if the oldest is live).
+  void CompleteVersionedReceivesLocked(std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
+  // Commits ready receive `e` (whose session is already verified done with OK),
+  // stages its version, records it finished, and notifies waiters.
+  void CommitActiveLocked(ReceiveEntry& e, std::vector<RetiredSession>& retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(receive_state_mu_);
+
   // Only one receive uses the staging buffer at a time. Never hold this mutex
   // while blocking on external I/O, waiting on receive_event_signal_, calling
   // ForgetPushProgress(), attaching OnReady callbacks, or destroying a session.
   mutable absl::Mutex receive_state_mu_;
   const std::shared_ptr<ReceiveEventSignal> receive_event_signal_ =
       std::make_shared<ReceiveEventSignal>();
-  // Failed entries stay in `receives_` to reject late prepares; a follow-up
-  // adds history expiry and a size cap.
+  // UUID membership across `receives_`, `active_receive_uuid_`,
+  // `live_receive_uuids_`, and `finished_receive_uuids_` (UUIDs are never
+  // reused; sessions stay attached in `receives_` until evicted so late
+  // prepares are refused and `AwaitVersionedReceive()` can report results):
+  //
+  //   Stage              | receives_ | active | live | finished (oldest-first)
+  //   -------------------+-----------+--------+------+------------------------
+  //   Active (kPending/  |    yes    |  yes   | yes  | no
+  //           kReady)    |           |        |      |
+  //   Failed, draining   |    yes    |  no    | yes  | yes (blocks eviction)
+  //   Committed / Failed |    yes    |  no    | no   | yes (evicted past cap)
+  //     (retired)        |           |        |      |
+  //   Evicted            |    no     |  no    | no   | no
   absl::flat_hash_map<uint64_t, ReceiveEntry> receives_
       ABSL_GUARDED_BY(receive_state_mu_);
+  std::deque<uint64_t> finished_receive_uuids_
+      ABSL_GUARDED_BY(receive_state_mu_);
+  size_t max_finished_receives_ ABSL_GUARDED_BY(receive_state_mu_) =
+      kMaxFinishedReceives;
   absl::flat_hash_set<uint64_t> live_receive_uuids_
       ABSL_GUARDED_BY(receive_state_mu_);
   uint64_t active_receive_uuid_ ABSL_GUARDED_BY(receive_state_mu_) = 0;
-  // Currently staged version available to new readers. Cleared immediately when
-  // a new PrepareVersionedReceive claims the buffer.
+  // Currently staged version available to new readers. Set by
+  // CommitActiveLocked; cleared immediately when a new PrepareVersionedReceive
+  // claims the buffer.
   std::optional<WeightVersion> staged_version_
       ABSL_GUARDED_BY(receive_state_mu_);
   // Count of live StagingReadPins reading host staging (a refcount rather than

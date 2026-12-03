@@ -63,6 +63,7 @@
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
+#include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
 #include "tpu_sync/common/trace.h"
@@ -530,6 +531,7 @@ WeightSynchronizerBase::~WeightSynchronizerBase() {
     staged_version_.reset();
     pinned_version_.reset();
     live_receive_uuids_.clear();
+    finished_receive_uuids_.clear();
     active_receive_uuid_ = 0;
     receive_event_signal_->Notify();
   }
@@ -2964,17 +2966,11 @@ SteadyTimePoint AddSteadySaturating(SteadyTimePoint base, absl::Duration d) {
                     absl::ToChronoNanoseconds(d));
 }
 
-absl::Status AnnotateReceiveStatus(const absl::Status& s, uint64_t uuid) {
+absl::Status AnnotateReceiveStatus(const absl::Status& s,
+                                   absl::string_view operation, uint64_t uuid) {
   // OSS Abseil status_macros.h lacks StatusBuilder; annotate directly.
-  return absl::Status(
-      s.code(),
-      absl::StrCat(s.message(), "; PrepareVersionedReceive(uuid=", uuid, ")"));
-}
-
-absl::Status RefusalFor(uint64_t uuid, const absl::Status& outcome) {
-  return absl::AbortedError(
-      absl::StrCat("Prepare refused: receive uuid=", uuid,
-                   " already failed: ", outcome.ToString()));
+  return absl::Status(s.code(), absl::StrCat(s.message(), "; ", operation,
+                                             "(uuid=", uuid, ")"));
 }
 
 absl::StatusOr<VersionedReceiveSpec> BuildReceiveSpec(
@@ -2994,6 +2990,13 @@ absl::StatusOr<VersionedReceiveSpec> BuildReceiveSpec(
   if (!tpu_sync::rpc::HostTilingMode_IsValid(req.host_tiling_mode())) {
     return bad("invalid host_tiling_mode=",
                static_cast<int>(req.host_tiling_mode()));
+  }
+  // Commit means the staged bytes are final, which needs on-arrival tiling to
+  // finish first; that comes with H2D.
+  if (req.host_tiling_mode() == tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL) {
+    return absl::UnimplementedError(
+        absl::StrCat("PrepareVersionedReceive(uuid=", req.uuid(),
+                     "): HOST_TILING_MODE_ON_ARRIVAL is not supported yet"));
   }
   if (opts.drain_timeout < absl::ZeroDuration()) {
     return bad("negative drain_timeout=",
@@ -3080,15 +3083,15 @@ void WeightSynchronizerBase::StagingReadPin::Release() {
   }
 }
 
-void WeightSynchronizerBase::DetachIfDoneLocked(
+void WeightSynchronizerBase::RetireIfDoneLocked(
     ReceiveEntry& e, std::vector<RetiredSession>& retired) {
   if (e.IsActive() || e.session == nullptr ||
       !e.session->GetDoneFuture().IsReady()) {
     return;
   }
-  const size_t erased = live_receive_uuids_.erase(e.uuid);
-  DCHECK_EQ(erased, 1u);
-  retired.push_back({e.uuid, std::exchange(e.session, nullptr)});
+  if (live_receive_uuids_.erase(e.uuid) == 0) return;
+  retired.push_back(
+      {.uuid = e.uuid, .forget_push_progress = true, .session = nullptr});
 }
 
 std::vector<uint64_t> WeightSynchronizerBase::CollectUndrainedSessionsLocked(
@@ -3113,14 +3116,16 @@ std::vector<uint64_t> WeightSynchronizerBase::CollectUndrainedSessionsLocked(
       }
     }
   }
-  for (ReceiveEntry* entry : done) DetachIfDoneLocked(*entry, retired);
+  for (ReceiveEntry* entry : done) RetireIfDoneLocked(*entry, retired);
   std::sort(undrained.begin(), undrained.end());
   return undrained;
 }
 
 void WeightSynchronizerBase::RetireUnlocked(
     std::vector<RetiredSession>& retired) {
-  for (const RetiredSession& r : retired) ForgetPushProgress(r.uuid);
+  for (const RetiredSession& r : retired) {
+    if (r.forget_push_progress) ForgetPushProgress(r.uuid);
+  }
   retired.clear();
 }
 
@@ -3143,21 +3148,103 @@ void WeightSynchronizerBase::FailActiveLocked(
   e.outcome = !session_status.ok() ? session_status : status;
   e.phase = ReceivePhase::kFailed;
   active_receive_uuid_ = 0;
-  if (retired != nullptr) DetachIfDoneLocked(e, *retired);
+  finished_receive_uuids_.push_back(e.uuid);
+  // Free backing storage (`clear()` keeps capacity); unused once finished.
+  std::vector<size_t>().swap(e.spec.expected_layer_chunks);
+  if (retired != nullptr) RetireIfDoneLocked(e, *retired);
   receive_event_signal_->Notify();
+}
+
+void WeightSynchronizerBase::CommitActiveLocked(
+    ReceiveEntry& e, std::vector<RetiredSession>& retired) {
+  DCHECK(e.phase == ReceivePhase::kReady && active_receive_uuid_ == e.uuid &&
+         active_read_pins_ == 0 && !staged_version_.has_value());
+  staged_version_ = e.spec.version;
+  e.phase = ReceivePhase::kCommitted;
+  e.outcome = absl::OkStatus();
+  active_receive_uuid_ = 0;
+  finished_receive_uuids_.push_back(e.uuid);
+  // Free backing storage (`clear()` keeps capacity); unused once finished.
+  std::vector<size_t>().swap(e.spec.expected_layer_chunks);
+  RetireIfDoneLocked(e, retired);
+  receive_event_signal_->Notify();
+  LOG(INFO) << "Committed receive uuid=" << e.uuid << " of " << e.spec.version;
+}
+
+void WeightSynchronizerBase::CompleteVersionedReceivesLocked(
+    std::vector<RetiredSession>& retired) {
+  if (active_receive_uuid_ != 0) {
+    ReceiveEntry& e = receives_.at(active_receive_uuid_);
+    if (e.phase == ReceivePhase::kReady) {
+      // Pushes call Finish() only while they are still in progress, so once a
+      // session is done only this class can change its status, and only under
+      // receive_state_mu_. Read GetDoneFuture().IsReady() first for that
+      // reason.
+      const bool done = e.session->GetDoneFuture().IsReady();
+      const absl::Status status = e.session->GetStatus();
+      if (!status.ok()) {
+        LOG(WARNING) << "Receive uuid=" << e.uuid << " failed: " << status;
+        FailActiveLocked(e, status, &retired);
+      } else if (done) {
+        CommitActiveLocked(e, retired);
+      } else if (!e.session->IsDraining() &&
+                 e.session->deadline() <= std::chrono::steady_clock::now()) {
+        // A session checks its deadline only when data arrives, so a receive
+        // whose sender stopped is timed out here. A session that finished is
+        // already draining, so it is not timed out. A push that finishes the
+        // session right after the IsDraining() check still loses to the
+        // timeout, as in KV.
+        const absl::Status timed_out = absl::DeadlineExceededError(
+            absl::StrCat("Receive uuid=", e.uuid, " timed out"));
+        LOG(WARNING) << timed_out;
+        FailActiveLocked(e, timed_out, &retired);
+      }
+    }
+  }
+  // Retire any settled inactive sessions before checking for evictions.
+  std::vector<ReceiveEntry*> settled;
+  for (uint64_t id : live_receive_uuids_) {
+    auto it = receives_.find(id);
+    DCHECK(it != receives_.end());
+    if (it != receives_.end() && !it->second.IsActive() &&
+        it->second.session->GetDoneFuture().IsReady()) {
+      settled.push_back(&it->second);
+    }
+  }
+  for (ReceiveEntry* entry : settled) RetireIfDoneLocked(*entry, retired);
+  while (finished_receive_uuids_.size() > max_finished_receives_) {
+    const uint64_t oldest = finished_receive_uuids_.front();
+    if (live_receive_uuids_.contains(oldest)) break;
+    auto it = receives_.find(oldest);
+    DCHECK(it != receives_.end());
+    retired.push_back({.uuid = oldest,
+                       .forget_push_progress = false,
+                       .session = std::move(it->second.session)});
+    receives_.erase(it);
+    finished_receive_uuids_.pop_front();
+  }
 }
 
 absl::StatusOr<WeightSynchronizerBase::ReceivePhase>
 WeightSynchronizerBase::CheckActiveReceiveLocked(
     ReceiveEntry& e, const VersionedReceiveSpec* absl_nullable expected_spec,
     std::vector<RetiredSession>& retired) {
-  if (!e.IsActive()) return RefusalFor(e.uuid, e.outcome);
+  if (!e.IsActive()) {
+    if (e.phase == ReceivePhase::kCommitted) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Prepare refused: receive uuid=", e.uuid,
+                       " already committed version ", e.spec.version));
+    }
+    return absl::AbortedError(
+        absl::StrCat("Prepare refused: receive uuid=", e.uuid,
+                     " already failed: ", e.outcome.ToString()));
+  }
   if (expected_spec != nullptr && e.spec != *expected_spec) {
     return DescribeSpecMismatch(e.uuid, e.spec, *expected_spec);
   }
   if (absl::Status s = e.session->GetStatus(); !s.ok()) {
     FailActiveLocked(e, s, &retired);
-    return AnnotateReceiveStatus(s, e.uuid);
+    return AnnotateReceiveStatus(s, "PrepareVersionedReceive", e.uuid);
   }
   return e.phase;
 }
@@ -3208,7 +3295,9 @@ WeightSynchronizerBase::RegisterOrJoinReceive(
     return CheckActiveReceiveLocked(it->second, &spec, retired);
   }
 
-  // New receive: unstage any prior version and supersede any active receive.
+  // New receive: settle any ready receive, unstage prior version, and
+  // supersede any active receive.
+  CompleteVersionedReceivesLocked(retired);
   staged_version_.reset();
   if (active_receive_uuid_ != 0) {
     auto active_it = receives_.find(active_receive_uuid_);
@@ -3344,9 +3433,106 @@ void WeightSynchronizerBase::FailVersionedReceive(uint64_t uuid,
   std::vector<RetiredSession> retired;
   absl::Cleanup retire = [&] { RetireUnlocked(retired); };
   absl::MutexLock lock(receive_state_mu_);
+  CompleteVersionedReceivesLocked(retired);
   auto it = receives_.find(uuid);
   if (it != receives_.end() && it->second.IsActive()) {
     FailActiveLocked(it->second, status, &retired);
+  }
+}
+
+absl::StatusOr<VersionedReceiveAwaitResult>
+WeightSynchronizerBase::AwaitVersionedReceive(uint64_t uuid,
+                                              absl::Duration timeout,
+                                              CancelScope& cancel_scope) {
+  if (timeout < absl::ZeroDuration()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("AwaitVersionedReceive(uuid=", uuid,
+                     "): negative timeout=", absl::FormatDuration(timeout)));
+  }
+  const absl::Time wait_deadline = (timeout == absl::ZeroDuration())
+                                       ? absl::InfinitePast()
+                                       : (absl::Now() + timeout);
+  // Registered lazily once we need to block, outside receive_state_mu_ so
+  // destroying it never holds a lock its callback takes.
+  std::optional<CancelScope::Registration> cancel_reg;
+  while (true) {
+    uint64_t observed_counter = 0;
+    absl::Time wake_deadline = wait_deadline;
+    {
+      std::vector<RetiredSession> retired;
+      std::vector<tsl::Future<>> futures_to_watch;
+      absl::Cleanup post_unlock = [&] {
+        RetireUnlocked(retired);
+        AttachSessionDoneWatchersUnlocked(absl::MakeSpan(futures_to_watch));
+      };
+      absl::MutexLock lock(receive_state_mu_);
+
+      // Sample before checking state so any subsequent event bumps counter past
+      // observed_counter.
+      observed_counter = receive_event_signal_->Counter();
+      CompleteVersionedReceivesLocked(retired);
+      auto it = receives_.find(uuid);
+      if (it == receives_.end()) {
+        return absl::NotFoundError(
+            absl::StrCat("AwaitVersionedReceive(uuid=", uuid,
+                         "): unknown or forgotten transfer"));
+      }
+      ReceiveEntry& e = it->second;
+      if (e.phase == ReceivePhase::kCommitted) {
+        return VersionedReceiveAwaitResult{
+            .state = VersionedReceiveState::kCommitted,
+            .version = e.spec.version};
+      }
+      if (e.phase == ReceivePhase::kFailed) {
+        return AnnotateReceiveStatus(e.outcome, "AwaitVersionedReceive", uuid);
+      }
+      if (cancel_scope.cancelled()) {
+        return absl::CancelledError(
+            absl::StrCat("AwaitVersionedReceive(uuid=", uuid, "): cancelled"));
+      }
+      const absl::Time now = absl::Now();
+      if (now >= wait_deadline) {
+        return VersionedReceiveAwaitResult{
+            .state = VersionedReceiveState::kInProgress,
+            .version = e.spec.version};
+      }
+
+      if (!e.done_watcher_attached) {
+        e.done_watcher_attached = true;
+        futures_to_watch.push_back(e.session->GetDoneFuture());
+      }
+      // Cap the sleep to the session deadline when active and not draining so
+      // receive timeouts settle without polling.
+      if (e.phase == ReceivePhase::kReady && !e.session->IsDraining()) {
+        const SteadyTimePoint session_deadline = e.session->deadline();
+        if (session_deadline != SteadyTimePoint::max()) {
+          const SteadyTimePoint steady_now = std::chrono::steady_clock::now();
+          if (session_deadline <= steady_now) continue;
+          wake_deadline =
+              std::min(wake_deadline,
+                       now + absl::FromChrono(session_deadline - steady_now));
+        }
+      }
+
+      // Retire finished sessions or attach OnReady watchers unlocked before
+      // waiting.
+      if (!retired.empty() || !futures_to_watch.empty()) continue;
+    }
+
+    if (!cancel_reg.has_value()) {
+      absl::StatusOr<CancelScope::Registration> reg = cancel_scope.OnCancel(
+          [signal = receive_event_signal_] { signal->Notify(); });
+      if (reg.ok()) {
+        cancel_reg.emplace(*std::move(reg));
+      } else {
+        // Already cancelled; re-check so a settled result still wins over
+        // cancellation.
+        continue;
+      }
+    }
+
+    receive_event_signal_->WaitUntilCounterChanges(observed_counter,
+                                                   wake_deadline);
   }
 }
 

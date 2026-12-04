@@ -20,18 +20,19 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
-#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -42,9 +43,9 @@ struct WeightReceiveSessionOptions {
 };
 
 // Base class for whole-model weight receive sessions implementing
-// TransferSession from a StartTransferRequest spec (host-buffer transfer only;
-// H2D is handled externally). Incoming pushes and data are admitted only after
-// Start(). Thread-safe.
+// TransferSession from per-bundle WeightTransferSpec entries (host-buffer
+// transfer only; H2D is handled externally). Incoming pushes and data are
+// admitted only after Start(). Thread-safe.
 class WeightReceiveSession : public ::tpu_raiden::TransferSession {
  public:
   using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
@@ -52,22 +53,28 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   using OnLayerReceivedCallback =
       std::function<absl::Status(uint64_t layer_idx)>;
 
-  // Creates an active pull-based receive session from |spec| using non-owning
-  // |client| (which must outlive the session) and |host_buffer_provider| to
-  // resolve destination host buffers for each (layer_idx, dst_shard_idx).
+  // Creates an active pull-based receive session from |specs| using non-owning
+  // |client| and |controller_client| (both must be non-null and outlive the
+  // session) and |host_buffer_provider| to resolve destination host buffers for
+  // each (layer_idx, dst_shard_idx). |specs| must be non-empty.
+  // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
+  // passing more than one bundle returns UnimplementedError.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePullReceiveSession(GrpcTransportClient* client,
-                           const ::tpu_sync::rpc::StartTransferRequest& spec,
+                           WeightTransferControllerClient* controller_client,
+                           const std::vector<WeightTransferSpec>& specs,
                            HostBufferProvider host_buffer_provider,
                            WeightReceiveSessionOptions options = {});
 
-  // Creates a passive push-based receive session from |spec|, tracking expected
-  // chunk batches per layer from |spec.expected_layer_chunk_counts()|. Admits
-  // incoming pushes and data only after Start(); Start() takes only
-  // session-internal leaf locks and neither blocks nor calls back into the
-  // manager.
+  // Creates a passive push-based receive session from |specs|, tracking
+  // expected chunk batches per layer from |expected_layer_chunk_counts()|.
+  // |specs| must be non-empty. Admits incoming pushes and data only after
+  // Start(); Start() takes only session-internal leaf locks and neither blocks
+  // nor calls back into the manager.
+  // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
+  // passing more than one bundle returns UnimplementedError.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-  CreatePushReceiveSession(const ::tpu_sync::rpc::StartTransferRequest& spec,
+  CreatePushReceiveSession(const std::vector<WeightTransferSpec>& specs,
                            WeightReceiveSessionOptions options = {});
 
   ~WeightReceiveSession() override = default;
@@ -85,8 +92,6 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
                               absl::Span<const int> minor_dimension_indices,
                               absl::Span<const int> shard_ids) override;
   tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) override;
-  absl::optional<std::shared_ptr<const ::tpu_raiden::TransferPlan>> plan()
-      const override;
   std::chrono::steady_clock::time_point deadline() const override;
 
  protected:

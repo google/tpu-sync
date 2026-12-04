@@ -56,12 +56,12 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/fault_injection/fault_injector.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/reshard_receive_session.h"
 #include "tpu_sync/kv_cache/reshard_send_session.h"
 #include "tpu_sync/kv_cache/transfer_receive_session.h"
 #include "tpu_sync/kv_cache/transfer_send_session.h"
 #include "tpu_sync/transport/peer_endpoint.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -146,8 +146,9 @@ TransferDetails DetailsFromStatus(const absl::Status& status) {
 }
 
 void KVCacheManagerWithTransfer::NoteSubPlanRegisteredLocked(
-    const std::string& req_id, const std::shared_ptr<TransferSession>& session,
-    int32_t sub_plan_index, int32_t sub_plan_count) {
+    const std::string& req_id,
+    const std::shared_ptr<KVTransferSession>& session, int32_t sub_plan_index,
+    int32_t sub_plan_count) {
   if (sub_plan_count <= 1 || sub_plan_index < 0) {
     sub_plan_chains_.erase(req_id);
     return;
@@ -185,7 +186,7 @@ void KVCacheManagerWithTransfer::NoteSubPlanRegisteredLocked(
 
 void KVCacheManagerWithTransfer::RecordPoolReshardTerminalLocked(
     bool is_recv, const std::string& req_id, uint64_t uuid,
-    const std::shared_ptr<TransferSession>& session,
+    const std::shared_ptr<KVTransferSession>& session,
     const absl::Status& status) {
   absl::flat_hash_set<std::string>& done =
       is_recv ? done_recving_ : done_sending_;
@@ -308,7 +309,7 @@ void KVCacheManagerWithTransfer::InitializeBaseHooks() {
   base_->SetTransferEventHooks(std::move(hooks));
 }
 
-absl::StatusOr<std::shared_ptr<TransferSession>>
+absl::StatusOr<std::shared_ptr<KVTransferSession>>
 KVCacheManagerWithTransfer::GetSession(uint64_t uuid) const {
   absl::MutexLock lock(mu_);
   if (auto it = sessions_.find(uuid); it != sessions_.end()) {
@@ -390,7 +391,7 @@ KVCacheManagerWithTransfer::~KVCacheManagerWithTransfer() {
   // object's state, and wait for every session to be done. Only then stop
   // the transport, which those sessions' last ops still use.
   StopControlServer();
-  std::vector<std::shared_ptr<TransferSession>> sessions_to_wait;
+  std::vector<std::shared_ptr<KVTransferSession>> sessions_to_wait;
   {
     absl::MutexLock lock(mu_);
     sessions_to_wait.reserve(sessions_.size());
@@ -491,7 +492,7 @@ bool KVCacheManagerWithTransfer::RetireSettledSessionLocked(
   }
   if (it->second.role == SessionRole::kPoolReshardSend ||
       it->second.role == SessionRole::kPoolReshardReceive) {
-    const std::shared_ptr<TransferSession>& reshard = it->second.session;
+    const std::shared_ptr<KVTransferSession>& reshard = it->second.session;
     if (!reshard->GetDoneFuture().IsReady()) {
       return false;
     }
@@ -630,7 +631,7 @@ absl::Status KVCacheManagerWithTransfer::RegisterActivePlan(
     bool is_sender) {
   bool retired_existing = false;
   bool retired_pool_staging = false;
-  std::shared_ptr<TransferSession> registered;
+  std::shared_ptr<KVTransferSession> registered;
   {
     absl::MutexLock lock(mu_);
     auto existing = sessions_.find(uuid);
@@ -774,7 +775,7 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardPush(
   FaultInjectDelay(hooks::kKvCacheManagerPoolReshardSendSetup);
 
   ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<TransferSession> state,
+      std::shared_ptr<KVTransferSession> state,
       CreateReshardSendSession(base_.get(), staging_allocator_.get(),
                                src_block_ids, parallelism, DeadlineFromNow(),
                                plan));
@@ -839,7 +840,7 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardRegisterRecv(
   };
 
   ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<TransferSession> recv_session,
+      std::shared_ptr<KVTransferSession> recv_session,
       CreateReshardReceiveSession(base_.get(), staging_allocator_.get(), plan,
                                   chip_block_ids, DeadlineFromNow()));
   bool cancelled = false;
@@ -868,7 +869,7 @@ absl::Status KVCacheManagerWithTransfer::PoolReshardRegisterRecv(
 }
 
 bool KVCacheManagerWithTransfer::CancelPoolReshardRecv(uint64_t uuid) {
-  std::shared_ptr<TransferSession> session;
+  std::shared_ptr<KVTransferSession> session;
   {
     absl::MutexLock lock(mu_);
     // Remember the cancel, so a running or late prepare for |uuid| is dropped.
@@ -889,7 +890,7 @@ bool KVCacheManagerWithTransfer::CancelPoolReshardRecv(uint64_t uuid) {
 }
 
 bool KVCacheManagerWithTransfer::CancelPoolReshardSend(uint64_t uuid) {
-  std::shared_ptr<TransferSession> session;
+  std::shared_ptr<KVTransferSession> session;
   {
     absl::MutexLock lock(mu_);
     // Remember the cancel, so a running or late start for |uuid| is dropped.
@@ -923,7 +924,7 @@ bool KVCacheManagerWithTransfer::PoolReshardSendCancelledLocked(uint64_t uuid) {
 }
 
 absl::Status KVCacheManagerWithTransfer::UnregisterActivePlan(uint64_t uuid) {
-  std::shared_ptr<TransferSession> session;
+  std::shared_ptr<KVTransferSession> session;
   std::shared_ptr<TransferSendSession> send;
   std::shared_ptr<TransferReceiveSession> recv;
   bool is_pool_reshard_send = false;

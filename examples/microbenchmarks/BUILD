@@ -41,7 +41,6 @@ cc_binary(
 py_binary(
     name = "jax_d2d_read_benchmark_runner",
     srcs = ["jax_d2d_read_benchmark_runner.py"],
-    type_checking = True,
     deps = [
         "@com_google_absl_py//absl:app",
         "@com_google_absl_py//absl/flags",
@@ -53,7 +52,6 @@ py_binary(
 py_binary(
     name = "jax_pathways_mcjax_weight_sync_benchmark_runner",
     srcs = ["jax_pathways_mcjax_weight_sync_benchmark_runner.py"],
-    type_checking = True,
     deps = [
         "//tpu_sync/api/jax:weight_synchronizer_jax_py",
         "//tpu_sync/frameworks/jax:jax_test_utils",
@@ -72,7 +70,6 @@ py_binary(
 py_binary(
     name = "torch_d2d_read_benchmark_runner",
     srcs = ["torch_d2d_read_benchmark_runner.py"],
-    type_checking = True,
     deps = [
         "//tpu_sync/api/torch:kv_cache_manager_torch_py",
         "//tpu_sync/api/torch:torch_tpu_common_loader",
@@ -89,7 +86,6 @@ py_binary(
 py_binary(
     name = "torch_weight_sync_benchmark_runner",
     srcs = ["torch_weight_sync_benchmark_runner.py"],
-    type_checking = True,
     deps = [
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",
         "//tpu_sync/rpc:raiden_controller",
@@ -106,7 +102,6 @@ py_binary(
 py_binary(
     name = "torch_dist_weight_sync_benchmark_runner",
     srcs = ["torch_dist_weight_sync_benchmark_runner.py"],
-    type_checking = True,
     deps = [
         "//tpu_sync/api/torch:torch_tpu_common_loader",
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",

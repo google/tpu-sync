@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -160,6 +161,27 @@ inline int64_t GetMajorSliceByteSize(const xla::Shape& shape,
   return physical_size / major;
 }
 
+// Physical PCIe BAR2 `dma-buf` location of an on-device PJRT buffer in TPU HBM.
+//
+// On TPU hosts with peer-to-peer DMA enabled, the kernel driver (`vfio-pci` /
+// `libtpu`) exports the chip's physical HBM PCIe BAR2 aperture as a Linux
+// `dma-buf` file descriptor (`dma_buf_fd`). Each on-device tensor occupies a
+// contiguous byte slice `[offset, offset + size)` inside that file descriptor,
+// allowing external I/O engines (RDMA NICs, kernel VFS, or `libtdsul`) to DMA
+// directly between storage and TPU HBM over PCIe without copying through Host
+// DRAM.
+//
+// Pure address metadata (mirroring
+// `xla::PjRtRawBufferInterface::ExternalDmaInfo`): the underlying HBM
+// compaction pin is owned by the `RaidenBufferHandle` on which
+// `AcquireExternalDmaAccess()` was called (`external_dma_pin`), not by this
+// struct.
+struct ExternalDmaInfo {
+  int dma_buf_fd = -1;
+  size_t offset = 0;
+  size_t size = 0;
+};
+
 struct RaidenBufferHandle {
   xla::PjRtBuffer* buffer =
       nullptr;  // ABSL_DEPRECATED("Use shape/device or raw handles instead")
@@ -175,6 +197,14 @@ struct RaidenBufferHandle {
   // For PjRtCApiBuffer:
   PJRT_RawBuffer* c_raw_buffer = nullptr;
   std::shared_ptr<RawBufferHolder> c_hold;
+
+  // For external DMA (PCIe BAR2 `dma-buf`, populated by
+  // `AcquireExternalDmaAccess()`): `external_dma_pin` owns the type-erased
+  // RAII handle to PJRT's `PJRT_ExternalDmaAccess`, keeping the underlying HBM
+  // buffer alive and pinned against compaction until `ReleaseExternalDmaAccess`
+  // is called or the last copy of this handle is destroyed.
+  std::optional<ExternalDmaInfo> external_dma_info;
+  std::shared_ptr<void> external_dma_pin;
 
   static absl::StatusOr<RaidenBufferHandle> Acquire(
       xla::PjRtBuffer* buf, const PJRT_Api* c_api = nullptr,
@@ -316,6 +346,23 @@ struct RaidenBufferHandle {
         c_hold->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args);
     if (err) return PjrtErrorToStatusLocal(c_hold->c_api, err);
     return args.event;
+  }
+
+  // Queries PJRT's RawBuffer C-API for this tensor's PCIe BAR2 `dma-buf` file
+  // descriptor and byte range (`{dma_buf_fd, offset, size}`), waits for the
+  // buffer's allocation-ready device event so its physical HBM address is
+  // materialized, and stores the metadata in `external_dma_info` alongside the
+  // HBM compaction pin in `external_dma_pin`. Idempotent if already acquired.
+  // Returns a non-OK status (leaving `external_dma_info` and `external_dma_pin`
+  // untouched) if the PJRT plugin does not support external DMA export (e.g.
+  // XLA CPU or older `libtpu` builds) or export fails.
+  absl::Status AcquireExternalDmaAccess();
+
+  // Clears `external_dma_info` and drops this handle's reference to
+  // `external_dma_pin`.
+  void ReleaseExternalDmaAccess() {
+    external_dma_info.reset();
+    external_dma_pin.reset();
   }
 };
 

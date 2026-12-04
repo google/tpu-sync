@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <memory>
@@ -4236,10 +4237,11 @@ TEST_F(WeightSynchronizerTest, AutoH2dOnDataReceivedRecordsH2dBytes) {
 }
 
 // Fake PJRT C-API raw buffer with in-memory bytes, optional lifetime token, and
-// optional caller-controlled gate on CopyRawDeviceToHost.
+// optional caller-controlled gates on CopyRawDeviceToHost and
+// CopyRawHostToDevice.
 class GatedRawBuffer {
  public:
-  struct D2hGate {
+  struct Gate {
     xla::Promise<> promise;
     std::shared_ptr<absl::Notification> started;
   };
@@ -4260,13 +4262,31 @@ class GatedRawBuffer {
     std::fill(data_.begin(), data_.end(), val);
   }
 
-  D2hGate ArmGate() {
+  Gate ArmGate() {
     auto [promise, future] = xla::MakePromise();
     auto started = std::make_shared<absl::Notification>();
     absl::MutexLock lock(mu_);
     next_d2h_gate_ = std::move(future);
     next_d2h_started_ = started;
     return {std::move(promise), std::move(started)};
+  }
+
+  // Gates the next CopyRawHostToDevice(): it runs `on_issue` (if set) on the
+  // copying thread, notifies `started` and, like a DMA, reads its source only
+  // once `promise` is set.
+  Gate ArmH2dGate(std::function<void()> on_issue = nullptr) {
+    auto [promise, future] = xla::MakePromise();
+    auto started = std::make_shared<absl::Notification>();
+    absl::MutexLock lock(mu_);
+    next_h2d_gate_ = std::move(future);
+    next_h2d_started_ = started;
+    next_h2d_on_issue_ = std::move(on_issue);
+    return {std::move(promise), std::move(started)};
+  }
+
+  std::vector<uint8_t> bytes() const {
+    absl::MutexLock lock(mu_);
+    return data_;
   }
 
   size_t d2h_call_count() const {
@@ -4281,13 +4301,40 @@ class GatedRawBuffer {
 
   xla::Future<> CopyRawHostToDevice(const void* src, int64_t offset,
                                     int64_t transfer_size) {
-    absl::MutexLock lock(mu_);
-    if (offset < 0 || transfer_size < 0 ||
-        static_cast<size_t>(offset + transfer_size) > data_.size()) {
-      return xla::Future<>(absl::OutOfRangeError("H2D copy out of bounds"));
+    xla::Future<> gate;
+    std::shared_ptr<absl::Notification> started;
+    std::function<void()> on_issue;
+    {
+      absl::MutexLock lock(mu_);
+      if (offset < 0 || transfer_size < 0 ||
+          static_cast<size_t>(offset + transfer_size) > data_.size()) {
+        return xla::Future<>(absl::OutOfRangeError("H2D copy out of bounds"));
+      }
+      gate = std::move(next_h2d_gate_);
+      next_h2d_gate_ = xla::Future<>();
+      started = std::move(next_h2d_started_);
+      next_h2d_started_.reset();
+      on_issue = std::exchange(next_h2d_on_issue_, nullptr);
+      if (!gate.IsValid()) {
+        std::memcpy(data_.data() + offset, src,
+                    static_cast<size_t>(transfer_size));
+        return xla::Future<>(absl::OkStatus());
+      }
     }
-    std::memcpy(data_.data() + offset, src, static_cast<size_t>(transfer_size));
-    return xla::Future<>(absl::OkStatus());
+    if (on_issue != nullptr) on_issue();
+    started->Notify();
+    auto [promise, done] = xla::MakePromise();
+    std::move(gate).OnReady(
+        [this, src, offset, transfer_size,
+         promise = std::move(promise)](absl::Status s) mutable {
+          if (s.ok()) {
+            absl::MutexLock lock(mu_);
+            std::memcpy(data_.data() + offset, src,
+                        static_cast<size_t>(transfer_size));
+          }
+          promise.Set(std::move(s));
+        });
+    return done;
   }
 
   xla::Future<> CopyRawDeviceToHost(void* dst, int64_t offset,
@@ -4426,6 +4473,9 @@ class GatedRawBuffer {
   std::vector<uint8_t> data_ ABSL_GUARDED_BY(mu_);
   xla::Future<> next_d2h_gate_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<absl::Notification> next_d2h_started_ ABSL_GUARDED_BY(mu_);
+  xla::Future<> next_h2d_gate_ ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<absl::Notification> next_h2d_started_ ABSL_GUARDED_BY(mu_);
+  std::function<void()> next_h2d_on_issue_ ABSL_GUARDED_BY(mu_);
   size_t d2h_calls_ ABSL_GUARDED_BY(mu_) = 0;
   std::shared_ptr<int> lifetime_token_;
 };
@@ -4946,7 +4996,9 @@ class WeightSynchronizerBaseTestPeer {
   static std::optional<WeightVersion> StagedVersion(
       const WeightSynchronizerBase& ws) {
     absl::MutexLock l(ws.receive_state_mu_);
-    return ws.staged_version_;
+    return ws.staged_version_ != nullptr
+               ? std::optional<WeightVersion>(ws.staged_version_->version)
+               : std::nullopt;
   }
   static absl::StatusOr<WeightSynchronizerBase::StagingReadPin> AcquireReadPin(
       WeightSynchronizerBase& ws, const WeightVersion& version) {
@@ -4957,7 +5009,9 @@ class WeightSynchronizerBaseTestPeer {
     absl::MutexLock l(ws.receive_state_mu_);
     DCHECK_EQ(ws.active_receive_uuid_, uint64_t{0});
     DCHECK_EQ(ws.active_read_pins_, 0);
-    ws.staged_version_ = version;
+    ws.staged_version_ =
+        std::make_shared<const WeightSynchronizerBase::StagedVersion>(
+            WeightSynchronizerBase::StagedVersion{.version = version});
   }
   static absl::StatusOr<WeightSynchronizerBase::StagingReadPin>
   StageAndPinForTest(WeightSynchronizerBase& ws,
@@ -5075,6 +5129,13 @@ absl::Status DeliverChunk(
                                  absl::MakeConstSpan(&shard, 1));
 }
 
+absl::Status H2dWithVersionAndWait(WeightSynchronizerBase& ws,
+                                   const WeightVersion& version) {
+  ABSL_ASSIGN_OR_RETURN(raiden::PjRtCopyFuture future,
+                        ws.H2d(/*uuid=*/0, version));
+  return future.Await();
+}
+
 TEST_F(WeightSynchronizerTest,
        VersionedReceivePrepareGetSessionAndDeliverChunks) {
   TF_ASSERT_OK_AND_ASSIGN(auto ws, LayerNotifyingSynchronizer::CreateCpu(2, 4096));
@@ -5176,7 +5237,7 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveConcurrentJoinersAndTimeout) {
   Peer::StageForTest(*ws, v1);
   TF_ASSERT_OK_AND_ASSIGN(auto pin1, Peer::AcquireReadPin(*ws, v1));
   TF_ASSERT_OK_AND_ASSIGN(auto pin2, Peer::AcquireReadPin(*ws, v1));
-  EXPECT_EQ(pin1.version(), v1);
+  EXPECT_EQ(pin1.staged().version, v1);
   auto req = MakeRecvReq(301);
   auto creator = PrepareAsync(*ws, req);
   ASSERT_TRUE(WaitUntil([&] { return Peer::IsActive(*ws, 301); }));
@@ -5392,7 +5453,7 @@ TEST_F(WeightSynchronizerTest,
     auto moved_pin = std::move(pin);
     assigned_pin = std::move(moved_pin);
   }  // Destroying both moved-from pins must not release the active read pin.
-  EXPECT_EQ(assigned_pin.version(), v1);
+  EXPECT_EQ(assigned_pin.staged().version, v1);
 
   EXPECT_THAT(ws->PrepareVersionedReceive(
                   MakeRecvReq(662), {.drain_timeout = absl::ZeroDuration()}),
@@ -5695,8 +5756,8 @@ TEST_F(WeightSynchronizerTest, VersionedReceiveReadPinsAndUnstageOnNewPrepare) {
 
   TF_ASSERT_OK_AND_ASSIGN(auto pin1, Peer::AcquireReadPin(*ws, v1));
   TF_ASSERT_OK_AND_ASSIGN(auto pin2, Peer::AcquireReadPin(*ws, v1));
-  EXPECT_EQ(pin1.version(), v1);
-  EXPECT_EQ(pin2.version(), v1);
+  EXPECT_EQ(pin1.staged().version, v1);
+  EXPECT_EQ(pin2.staged().version, v1);
   EXPECT_THAT(
       Peer::AcquireReadPin(*ws, v2),
       StatusIs(StatusCode::kNotFound, HasSubstr(absl::StrCat("holds ", v1))));
@@ -6175,6 +6236,324 @@ TEST_F(WeightSynchronizerTest,
   EXPECT_EQ(staged_a.back(), 0);
   std::move(close_relay).Invoke();
   EXPECT_THAT(push_a.get(), StatusIs(StatusCode::kInternal));
+}
+
+TEST_F(WeightSynchronizerTest, H2dWithVersionCopiesCommittedVersionToDevice) {
+  constexpr size_t kNumLayers = 2;
+  constexpr size_t kBytes = 4096;
+  constexpr uint64_t kUuid = 1201;
+  auto raw0 = GatedRawBuffer::Filled(kBytes, 0x00);
+  auto raw1 = GatedRawBuffer::Filled(kBytes, 0x00);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver, CreateU8Source({raw0, raw1}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto sender, WeightSynchronizerBase::Create(kNumLayers, 1, kBytes, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src0, sender->GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src1, sender->GetHostBuffer(1, 0));
+  std::fill(src0.begin(), src0.end(), 0x5C);
+  std::fill(src1.begin(), src1.end(), 0x6D);
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v2, WeightVersion::FromBytes("v2", "version"));
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(kUuid, {{0, 1}, {1, 1}}), {.version = v1}));
+  ABSL_ASSERT_OK(sender->PushWeightsResharded(MakeSimplePushRequest(
+      kUuid, /*skip_d2h=*/true, *receiver, kNumLayers, kBytes)));
+  ASSERT_THAT(receiver->AwaitVersionedReceive(kUuid, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(v1)));
+  // The commit staged both layers in host memory and copied nothing to device.
+  EXPECT_EQ(ReadHostLayerBytes(*receiver, 1, kBytes),
+            std::vector<uint8_t>(kBytes, 0x6D));
+  EXPECT_EQ(raw0->bytes(), std::vector<uint8_t>(kBytes, 0x00));
+  EXPECT_EQ(raw1->bytes(), std::vector<uint8_t>(kBytes, 0x00));
+
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_future,
+                       receiver->H2d(/*uuid=*/0, v1));
+  EXPECT_TRUE(h2d_future.IsReady());
+  ABSL_ASSERT_OK(h2d_future.Await());
+  EXPECT_EQ(raw0->bytes(), std::vector<uint8_t>(kBytes, 0x5C));
+  EXPECT_EQ(raw1->bytes(), std::vector<uint8_t>(kBytes, 0x6D));
+  const WeightSyncMetrics m = receiver->GetMetrics();
+  EXPECT_EQ(m.last_h2d_bytes, kNumLayers * kBytes);
+  EXPECT_EQ(m.total_h2d_bytes, kNumLayers * kBytes);
+  EXPECT_GT(m.last_h2d_time_ms, 0.0);
+  EXPECT_THAT(H2dWithVersionAndWait(*receiver, v2),
+              StatusIs(StatusCode::kNotFound,
+                       AllOf(HasSubstr(absl::StrCat("H2d(version=", v2, ")")),
+                             HasSubstr(absl::StrCat("holds ", v1)))));
+}
+
+TEST_F(WeightSynchronizerTest,
+       H2dWithVersionTilesDeferredLayersAndCopiesPreTiledLayersAsIs) {
+  const xla::Shape tiled_shape = MakeTiledF32Shape();
+  const size_t kBytes = xla::ShapeUtil::ByteSizeOf(tiled_shape);
+  // The source's devices hold tiled bytes; its D2h() stages them detiled.
+  const std::vector<uint8_t> device_tiled0 = MakeTiledPatternBytes(kBytes, 37);
+  const std::vector<uint8_t> device_tiled1 = MakeTiledPatternBytes(kBytes, 53);
+  auto source_raw0 = std::make_shared<GatedRawBuffer>(device_tiled0);
+  auto source_raw1 = std::make_shared<GatedRawBuffer>(device_tiled1);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto source,
+      CreateGatedSource(
+          {{GatedRawBuffer::MakeHandle(source_raw0, tiled_shape)},
+           {GatedRawBuffer::MakeHandle(source_raw1, tiled_shape)}}));
+  TF_ASSERT_OK_AND_ASSIGN(auto d2h, source->D2h());
+  ABSL_ASSERT_OK(d2h.Await());
+  const std::vector<uint8_t> logical0 = ReadHostLayerBytes(*source, 0, kBytes);
+  const std::vector<uint8_t> logical1 = ReadHostLayerBytes(*source, 1, kBytes);
+  ASSERT_NE(logical0, device_tiled0);
+  ASSERT_NE(logical1, device_tiled1);
+  auto raw0 = GatedRawBuffer::Filled(kBytes, 0x00);
+  auto raw1 = GatedRawBuffer::Filled(kBytes, 0x00);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto receiver,
+      CreateGatedSource({{GatedRawBuffer::MakeHandle(raw0, tiled_shape)},
+                         {GatedRawBuffer::MakeHandle(raw1, tiled_shape)}}));
+  // Receives the source's staged logical bytes as `version`, commits them, and
+  // clears the receiver's devices.
+  auto commit = [&](const tpu_sync::rpc::StartTransferRequest& recv_req,
+                    const WeightVersion& version) {
+    ABSL_ASSERT_OK(
+        receiver->PrepareVersionedReceive(recv_req, {.version = version}));
+    ABSL_ASSERT_OK(source->PushWeightsResharded(MakeSimplePushRequest(
+        recv_req.uuid(), /*skip_d2h=*/true, *receiver, 2, kBytes)));
+    ASSERT_THAT(receiver->AwaitVersionedReceive(recv_req.uuid(), kWait,
+                                                never_cancelled_),
+                IsOkAndHolds(CommittedVersion(version)));
+    raw0->Fill(0x00);
+    raw1->Fill(0x00);
+  };
+
+  // DEFERRED: the logical bytes are tiled back into the source's device bytes.
+  TF_ASSERT_OK_AND_ASSIGN(auto deferred,
+                       WeightVersion::FromBytes("deferred", "version"));
+  ASSERT_NO_FATAL_FAILURE(
+      commit(MakeRecvReq(1301, {{0, 1}, {1, 1}}), deferred));
+  ABSL_ASSERT_OK(H2dWithVersionAndWait(*receiver, deferred));
+  EXPECT_EQ(raw0->bytes(), device_tiled0);
+  EXPECT_EQ(raw1->bytes(), device_tiled1);
+
+  // PRE_TILED: the host bytes are copied as is.
+  TF_ASSERT_OK_AND_ASSIGN(auto pre_tiled,
+                       WeightVersion::FromBytes("pre_tiled", "version"));
+  auto pre_tiled_req = MakeRecvReq(1302, {{0, 1}, {1, 1}});
+  pre_tiled_req.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+  ASSERT_NO_FATAL_FAILURE(commit(pre_tiled_req, pre_tiled));
+  ABSL_ASSERT_OK(H2dWithVersionAndWait(*receiver, pre_tiled));
+  EXPECT_EQ(raw0->bytes(), logical0);
+  EXPECT_EQ(raw1->bytes(), logical1);
+
+  // DEFERRED with skip_tiling for layer 1 only: layer 0 is tiled, and layer 1
+  // is copied as is.
+  TF_ASSERT_OK_AND_ASSIGN(auto skipped,
+                       WeightVersion::FromBytes("skip_tiling", "version"));
+  auto skipped_req = MakeRecvReq(1303, {{0, 1}, {1, 1}});
+  (*skipped_req.mutable_skip_tiling())[1] = true;
+  ASSERT_NO_FATAL_FAILURE(commit(skipped_req, skipped));
+  ABSL_ASSERT_OK(H2dWithVersionAndWait(*receiver, skipped));
+  EXPECT_EQ(raw0->bytes(), device_tiled0);
+  EXPECT_EQ(raw1->bytes(), logical1);
+}
+
+TEST_F(WeightSynchronizerTest, H2dWithVersionHoldsReadPinUntilCopyFinishes) {
+  constexpr size_t kBytes = 4096;
+  constexpr uint64_t kUuid = 1401;
+  auto raw = GatedRawBuffer::Filled(kBytes, 0x00);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver, CreateU8Source({raw}));
+  TF_ASSERT_OK_AND_ASSIGN(auto sender,
+                       WeightSynchronizerBase::Create(1, 1, kBytes, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> sender_buf,
+                       sender->GetHostBuffer(0, 0));
+  std::fill(sender_buf.begin(), sender_buf.end(), 0x7A);
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v2, WeightVersion::FromBytes("v2", "version"));
+  ABSL_ASSERT_OK(
+      receiver->PrepareVersionedReceive(MakeRecvReq(kUuid), {.version = v1}));
+  ABSL_ASSERT_OK(sender->PushWeightsResharded(
+      MakeSimplePushRequest(kUuid, /*skip_d2h=*/true, *receiver, 1, kBytes)));
+  ASSERT_THAT(receiver->AwaitVersionedReceive(kUuid, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(v1)));
+
+  auto gate = raw->ArmH2dGate();
+  std::future<absl::Status> h2d = std::async(
+      std::launch::async, [&] { return H2dWithVersionAndWait(*receiver, v1); });
+  // Runs before `h2d` waits in its destructor: dropping an unset gate fails the
+  // copy, so an early return cannot hang.
+  absl::Cleanup drop_gate = [&gate] {
+    xla::Promise<> drop(std::move(gate.promise));
+  };
+  ASSERT_TRUE(gate.started->WaitForNotificationWithTimeout(kWait));
+  // The copy in flight pins v1, so a newer receive cannot claim host staging.
+  EXPECT_THAT(receiver->PrepareVersionedReceive(
+                  MakeRecvReq(1402), {.version = v2, .drain_timeout = kShort}),
+              StatusIs(StatusCode::kDeadlineExceeded,
+                       AllOf(HasSubstr("active read pins: 1"),
+                             HasSubstr(absl::StrCat(" of ", v1)))));
+  EXPECT_EQ(raw->bytes(), std::vector<uint8_t>(kBytes, 0x00));
+  gate.promise.Set(absl::OkStatus());
+  ABSL_EXPECT_OK(h2d.get());
+  EXPECT_EQ(raw->bytes(), std::vector<uint8_t>(kBytes, 0x7A));
+  // The copy released its pin; the timed-out prepare already unstaged v1.
+  ABSL_EXPECT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(1403), {.version = v2, .drain_timeout = kShort}));
+  EXPECT_THAT(H2dWithVersionAndWait(*receiver, v1),
+              StatusIs(StatusCode::kNotFound, HasSubstr("holds no version")));
+}
+
+TEST_F(WeightSynchronizerTest, H2dWithVersionReportsCopyFailureAndReleasesPin) {
+  constexpr size_t kBytes = 4096;
+  auto raw = GatedRawBuffer::Filled(kBytes, 0x00);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver, CreateU8Source({raw}));
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(MakeRecvReq(1701, {}),
+                                                   {.version = v1}));
+  ASSERT_THAT(receiver->AwaitVersionedReceive(1701, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(v1)));
+  ABSL_ASSERT_OK(H2dWithVersionAndWait(*receiver, v1));
+  const WeightSyncMetrics before = receiver->GetMetrics();
+  ASSERT_EQ(before.total_h2d_bytes, kBytes);
+
+  auto gate = raw->ArmH2dGate();
+  std::future<absl::Status> h2d = std::async(
+      std::launch::async, [&] { return H2dWithVersionAndWait(*receiver, v1); });
+  absl::Cleanup drop_gate = [&gate] {
+    xla::Promise<> drop(std::move(gate.promise));
+  };
+  ASSERT_TRUE(gate.started->WaitForNotificationWithTimeout(kWait));
+  gate.promise.Set(absl::InternalError("injected H2D failure"));
+  EXPECT_THAT(
+      h2d.get(),
+      StatusIs(StatusCode::kInternal,
+               AllOf(HasSubstr(absl::StrCat("H2d(version=", v1,
+                                            ") of receive uuid=1701: ")),
+                     HasSubstr("injected H2D failure"))));
+  const WeightSyncMetrics after = receiver->GetMetrics();
+  EXPECT_EQ(after.last_h2d_bytes, before.last_h2d_bytes);
+  EXPECT_EQ(after.total_h2d_bytes, before.total_h2d_bytes);
+  // The failed copy released its pin.
+  ABSL_EXPECT_OK(receiver->PrepareVersionedReceive(MakeRecvReq(1702, {}),
+                                                   {.drain_timeout = kShort}));
+}
+
+TEST_F(WeightSynchronizerTest,
+       H2dWithVersionHoldsPinUntilStartedCopiesFinishWhenALayerFailsToStart) {
+  constexpr size_t kBytes = 4096;
+  auto raw0 = GatedRawBuffer::Filled(kBytes, 0x00);
+  auto raw1 = GatedRawBuffer::Filled(kBytes, 0x00);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver, CreateU8Source({raw0, raw1}));
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(MakeRecvReq(1801, {}),
+                                                   {.version = v1}));
+  ASSERT_THAT(receiver->AwaitVersionedReceive(1801, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(v1)));
+
+  // Unbinding the weights while layer 0 copies makes layer 1 fail to start.
+  auto gate = raw0->ArmH2dGate([&] { receiver->UnbindWeights(); });
+  std::future<absl::Status> h2d = std::async(
+      std::launch::async, [&] { return H2dWithVersionAndWait(*receiver, v1); });
+  absl::Cleanup drop_gate = [&gate] {
+    xla::Promise<> drop(std::move(gate.promise));
+  };
+  ASSERT_TRUE(gate.started->WaitForNotificationWithTimeout(kWait));
+  // Layer 0's copy still reads host staging, so v1 stays pinned.
+  EXPECT_THAT(receiver->PrepareVersionedReceive(MakeRecvReq(1802, {}),
+                                                {.drain_timeout = kShort}),
+              StatusIs(StatusCode::kDeadlineExceeded,
+                       AllOf(HasSubstr("active read pins: 1"),
+                             HasSubstr(absl::StrCat(" of ", v1)))));
+  gate.promise.Set(absl::OkStatus());
+  EXPECT_THAT(
+      h2d.get(),
+      StatusIs(StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr(absl::StrCat("H2d(version=", v1,
+                                            ") of receive uuid=1801: ")),
+                     HasSubstr("device weights are unbound"))));
+  ABSL_EXPECT_OK(receiver->PrepareVersionedReceive(MakeRecvReq(1803, {}),
+                                                   {.drain_timeout = kShort}));
+}
+
+TEST_F(WeightSynchronizerTest,
+       H2dWithVersionRejectsUnstagedVersionsAndUnboundWeights) {
+  auto raw = GatedRawBuffer::Filled(4096, 0x00);
+  TF_ASSERT_OK_AND_ASSIGN(auto receiver, CreateU8Source({raw}));
+  TF_ASSERT_OK_AND_ASSIGN(auto v1, WeightVersion::FromBytes("v1", "version"));
+  TF_ASSERT_OK_AND_ASSIGN(auto v2, WeightVersion::FromBytes("v2", "version"));
+  EXPECT_THAT(H2dWithVersionAndWait(*receiver, v1),
+              StatusIs(StatusCode::kNotFound,
+                       AllOf(HasSubstr(absl::StrCat("H2d(version=", v1, ")")),
+                             HasSubstr("holds no version"))));
+
+  // A pin leaked by a failed H2d() would time out the later prepare.
+  ABSL_ASSERT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(1501, {}), {.version = v1, .drain_timeout = kShort}));
+  ASSERT_THAT(receiver->AwaitVersionedReceive(1501, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(v1)));
+  ABSL_EXPECT_OK(H2dWithVersionAndWait(*receiver, v1));
+  EXPECT_THAT(
+      receiver->H2d(/*uuid=*/1, v1),
+      StatusIs(StatusCode::kInvalidArgument,
+               AllOf(HasSubstr("uuid=1"), HasSubstr(absl::StrCat(v1)))));
+  receiver->UnbindWeights();
+  EXPECT_THAT(
+      H2dWithVersionAndWait(*receiver, v1),
+      StatusIs(StatusCode::kFailedPrecondition,
+               AllOf(HasSubstr(absl::StrCat("H2d(version=", v1,
+                                            ") of receive uuid=1501: ")),
+                     HasSubstr("device weights are unbound"))));
+  // The failed H2d() released its pin.
+  ABSL_EXPECT_OK(receiver->PrepareVersionedReceive(
+      MakeRecvReq(1502, {}), {.version = v2, .drain_timeout = kShort}));
+
+  // Without device buffers, H2d(0, version) only checks the version.
+  TF_ASSERT_OK_AND_ASSIGN(auto cpu_only,
+                       LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  ABSL_ASSERT_OK(cpu_only->PrepareVersionedReceive(MakeRecvReq(1503, {}),
+                                                   {.version = v1}));
+  ASSERT_THAT(cpu_only->AwaitVersionedReceive(1503, kWait, never_cancelled_),
+              IsOkAndHolds(CommittedVersion(v1)));
+  ABSL_EXPECT_OK(H2dWithVersionAndWait(*cpu_only, v1));
+  EXPECT_THAT(H2dWithVersionAndWait(*cpu_only, v2),
+              StatusIs(StatusCode::kNotFound));
+}
+
+TEST_F(WeightSynchronizerTest,
+       PrepareVersionedReceiveRejectsAutoH2dAndHookedEngines) {
+  constexpr uint64_t kUuid = 1601;
+  const tpu_sync::rpc::StartTransferRequest req = MakeRecvReq(kUuid);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto auto_h2d_engine,
+      WeightSynchronizerBase::Create(
+          /*num_layers=*/1, /*num_shards=*/1, /*slice_byte_size=*/4096,
+          /*local_port=*/0, /*host_blocks_to_allocate=*/std::nullopt,
+          /*parallelism=*/1, /*listener_port=*/std::nullopt,
+          /*bind_ip=*/std::nullopt, /*layer_names=*/{}, /*auto_h2d=*/true));
+  EXPECT_THAT(
+      auto_h2d_engine->PrepareVersionedReceive(req, {}),
+      StatusIs(StatusCode::kUnimplemented,
+               AllOf(HasSubstr("uuid=1601"), HasSubstr("(engine has auto_h2d)"),
+                     HasSubstr("H2d(version)"))));
+  EXPECT_THAT(auto_h2d_engine->GetSession(kUuid),
+              StatusIs(StatusCode::kNotFound));
+  EXPECT_FALSE(Peer::IsActive(*auto_h2d_engine, kUuid));
+  EXPECT_FALSE(Peer::HasLiveSession(*auto_h2d_engine, kUuid));
+  EXPECT_EQ(Peer::AnySession(*auto_h2d_engine, kUuid), nullptr);
+  // A malformed request still gets InvalidArgument first.
+  EXPECT_THAT(auto_h2d_engine->PrepareVersionedReceive(MakeRecvReq(0), {}),
+              StatusIs(StatusCode::kInvalidArgument));
+
+  TF_ASSERT_OK_AND_ASSIGN(auto hooked_engine,
+                       LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  hooked_engine->RegisterH2dStartHook([] {});
+  EXPECT_THAT(hooked_engine->PrepareVersionedReceive(req, {}),
+              StatusIs(StatusCode::kUnimplemented,
+                       AllOf(HasSubstr("(engine has H2D hooks)"),
+                             HasSubstr("H2d(version)"))));
+  EXPECT_THAT(hooked_engine->GetSession(kUuid),
+              StatusIs(StatusCode::kNotFound));
+
+  // The same request prepares on an engine without auto_h2d or hooks.
+  TF_ASSERT_OK_AND_ASSIGN(auto plain_engine,
+                       LayerNotifyingSynchronizer::CreateCpu(1, 4096));
+  ABSL_EXPECT_OK(plain_engine->PrepareVersionedReceive(req, {}));
+  ABSL_EXPECT_OK(plain_engine->GetSession(kUuid));
 }
 }  // namespace
 }  // namespace weight_sync

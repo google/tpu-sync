@@ -132,6 +132,11 @@ std::vector<std::string> PushEntryPeers(
   }
   return peers;
 }
+
+// Returns `s` with `prefix` prepended to its message, keeping its code.
+absl::Status PrefixStatus(absl::string_view prefix, const absl::Status& s) {
+  return absl::Status(s.code(), absl::StrCat(prefix, s.message()));
+}
 }  // namespace
 
 WeightSynchronizerBase::WeightSynchronizerBase(
@@ -1073,9 +1078,126 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2dLayer(
           }));
 }
 
-absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2d(
-    uint64_t uuid) {
-  RAIDEN_TRACE("WeightSynchronizerBase::H2d");
+raiden::PjRtCopyFuture WeightSynchronizerBase::ScheduleH2dCopies(
+    std::vector<bool> tile_layer) {
+  using LayerCopies = xla::Future<std::vector<raiden::BufferHolder>>;
+  // Each shard has its own device and tiling scratchpad, so shards are tiled
+  // and copied concurrently on their own NUMA node. Layers of a shard stay in
+  // order because they share the scratchpad.
+  return raiden::PjRtCopyFuture::FromFuture(
+      ForEachShardNumaLocal<std::vector<raiden::BufferHolder>>(
+          *shard_pool_,
+          [this, tile_layer =
+                     std::move(tile_layer)](size_t shard_idx) -> LayerCopies {
+            std::vector<xla::Future<raiden::BufferHolder>> futures;
+            futures.reserve(num_layers_);
+            for (size_t layer_idx = 0; layer_idx < num_layers_; ++layer_idx) {
+              absl::StatusOr<xla::Future<raiden::BufferHolder>> future =
+                  H2dShard(layer_idx, shard_idx, tile_layer[layer_idx]);
+              if (!future.ok()) {
+                // Fail only once the copies already started for this shard
+                // stop reading host staging.
+                futures.push_back(
+                    xla::Future<raiden::BufferHolder>(future.status()));
+                break;
+              }
+              futures.push_back(*std::move(future));
+            }
+            return xla::JoinFutures(absl::MakeSpan(futures));
+          }));
+}
+
+absl::StatusOr<std::vector<bool>> WeightSynchronizerBase::PrepareH2dTiling(
+    uint64_t effective_uuid, const StagedVersion* absl_nullable staged) {
+  std::vector<std::shared_ptr<LayerTileReady>> tile_ready;
+  bool any_in_place = false;
+  std::vector<bool> tile_layer(num_layers_, false);
+
+  if (staged != nullptr) {
+    switch (staged->host_tiling_mode) {
+      case tpu_sync::rpc::HOST_TILING_MODE_DEFERRED:
+        // BuildReceiveSpec() sizes skip_tiling to num_layers_.
+        CHECK_EQ(staged->skip_tiling.size(), num_layers_);
+        for (size_t layer_idx = 0; layer_idx < num_layers_; ++layer_idx) {
+          tile_layer[layer_idx] = !staged->skip_tiling[layer_idx];
+        }
+        break;
+      case tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED:
+        break;
+      default:
+        return absl::InternalError(absl::StrCat(
+            "unsupported host_tiling_mode=",
+            tpu_sync::rpc::HostTilingMode_Name(staged->host_tiling_mode)));
+    }
+  } else {
+    {
+      absl::MutexLock lock(tile_ready_mu_);
+      tile_ready = layer_tile_ready_;
+    }
+    tile_ready.resize(num_layers_);
+    for (const std::shared_ptr<LayerTileReady>& ready : tile_ready) {
+      any_in_place = any_in_place || ready != nullptr;
+    }
+    // Layers whose host buffers are (or are about to be) in device layout are
+    // copied as is; the rest are tiled into the scratchpads unless skipped.
+    const std::vector<bool> active_skip = GetActiveSkipTiling(effective_uuid);
+    for (size_t layer_idx = 0; layer_idx < num_layers_; ++layer_idx) {
+      tile_layer[layer_idx] =
+          tile_ready[layer_idx] == nullptr &&
+          !(layer_idx < active_skip.size() && active_skip[layer_idx]);
+    }
+  }
+
+  VLOG(1) << "Starting H2d across " << num_layers_
+          << " layers (uuid=" << effective_uuid
+          << ", any_in_place=" << any_in_place << ")...";
+  if (!any_in_place) {
+    // All layers are tiled below; otherwise keep the metrics recorded while
+    // tiling in place on receive.
+    absl::MutexLock lock(metrics_mu_);
+    metrics_.last_tiling_time_ms = 0.0;
+    metrics_.last_tiled_bytes = 0;
+  }
+  // The transport acks before OnLayerDataReceived runs, so a layer's receive
+  // callback (and in-place tiling) may still be in flight. Wait here on the
+  // caller: that tiling runs on the shard pool used below, so a shard-pool
+  // task must never block on it.
+  for (const std::shared_ptr<LayerTileReady>& ready : tile_ready) {
+    if (ready != nullptr) {
+      ABSL_RETURN_IF_ERROR(ready->Wait());
+    }
+  }
+  return tile_layer;
+}
+
+void WeightSynchronizerBase::RecordH2dMetrics(uint64_t effective_uuid,
+                                              absl::Time start_time,
+                                              size_t h2d_bytes) {
+  const double h2d_time_ms =
+      absl::ToDoubleMilliseconds(absl::Now() - start_time);
+  double tiling_time_ms = 0.0;
+  {
+    absl::MutexLock lock(metrics_mu_);
+    metrics_.last_h2d_time_ms = h2d_time_ms;
+    metrics_.total_h2d_time_ms += h2d_time_ms;
+    metrics_.last_h2d_bytes = h2d_bytes;
+    metrics_.total_h2d_bytes += h2d_bytes;
+    tiling_time_ms = metrics_.last_tiling_time_ms;
+  }
+  auto& store = telemetry::RaidenMetricStore::GetGlobalMetricStore();
+  if (store.HasBackends()) {
+    store.ObserveHistogram(
+        telemetry::metric_names::kWeightSyncH2dTransferTimeMs, {}, h2d_time_ms);
+    if (tiling_time_ms > 0.0) {
+      store.ObserveHistogram(telemetry::metric_names::kWeightSyncTilingTimeMs,
+                             {}, tiling_time_ms);
+    }
+    store.FlushToCloudLogging("destination_h2d", effective_uuid);
+  }
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2dImpl(
+    uint64_t effective_uuid, const StagedVersion* absl_nullable staged) {
   ABSL_RETURN_IF_ERROR(RefreshDeviceBuffers());
   {
     absl::MutexLock lock(buffer_holds_mu_);
@@ -1089,105 +1211,60 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2d(
     }
   }
   ABSL_RETURN_IF_ERROR(WaitForAllExplicitD2h());
-  const auto start_time = absl::Now();
-  std::vector<std::shared_ptr<LayerTileReady>> tile_ready;
-  {
-    absl::MutexLock lock(tile_ready_mu_);
-    tile_ready = layer_tile_ready_;
-  }
-  tile_ready.resize(num_layers_);
-  bool any_in_place = false;
-  for (const std::shared_ptr<LayerTileReady>& ready : tile_ready) {
-    any_in_place = any_in_place || ready != nullptr;
-  }
-  VLOG(1) << "Starting H2d across " << num_layers_ << " layers (uuid=" << uuid
-          << ", any_in_place=" << any_in_place << ")...";
-  if (!any_in_place) {
-    // All layers are tiled below; otherwise keep the metrics recorded while
-    // tiling in place on receive.
-    absl::MutexLock lock(metrics_mu_);
-    metrics_.last_tiling_time_ms = 0.0;
-    metrics_.last_tiled_bytes = 0;
-  }
-  // Layers whose host buffers are (or are about to be) in device layout are
-  // copied as is; the rest are tiled into the scratchpads unless skipped.
-  const std::vector<bool> active_skip = GetActiveSkipTiling(uuid);
-  std::vector<bool> tile_layer(num_layers_);
-  for (size_t layer_idx = 0; layer_idx < num_layers_; ++layer_idx) {
-    tile_layer[layer_idx] =
-        tile_ready[layer_idx] == nullptr &&
-        !(layer_idx < active_skip.size() && active_skip[layer_idx]);
-  }
-  // The transport acks before OnLayerDataReceived runs, so a layer's receive
-  // callback (and in-place tiling) may still be in flight. Wait here on the
-  // caller: that tiling runs on the shard pool used below, so a shard-pool
-  // task must never block on it.
-  for (const std::shared_ptr<LayerTileReady>& ready : tile_ready) {
-    if (ready != nullptr) {
-      TF_RETURN_IF_ERROR(ready->Wait());
-    }
-  }
-  using LayerCopies = xla::Future<std::vector<raiden::BufferHolder>>;
-  // Each shard has its own device and tiling scratchpad, so shards are tiled
-  // and copied concurrently on their own NUMA node. Layers of a shard stay in
-  // order because they share the scratchpad.
-  raiden::PjRtCopyFuture joined = raiden::PjRtCopyFuture::FromFuture(
-      ForEachShardNumaLocal<std::vector<raiden::BufferHolder>>(
-          *shard_pool_,
-          [this, tile_layer =
-                     std::move(tile_layer)](size_t shard_idx) -> LayerCopies {
-            std::vector<xla::Future<raiden::BufferHolder>> futures;
-            futures.reserve(num_layers_);
-            for (size_t layer_idx = 0; layer_idx < num_layers_; ++layer_idx) {
-              TF_ASSIGN_OR_RETURN(
-                  xla::Future<raiden::BufferHolder> future,
-                  H2dShard(layer_idx, shard_idx, tile_layer[layer_idx]));
-              futures.push_back(std::move(future));
-            }
-            return xla::JoinFutures(absl::MakeSpan(futures));
-          }));
+
+  const absl::Time start_time = absl::Now();
+  ABSL_ASSIGN_OR_RETURN(std::vector<bool> tile_layer,
+                        PrepareH2dTiling(effective_uuid, staged));
+  raiden::PjRtCopyFuture joined = ScheduleH2dCopies(std::move(tile_layer));
   VLOG(1) << "Done with scheduling H2d across " << num_layers_ << " layers x "
-          << num_shards_ << " shards (uuid=" << uuid << ") in "
+          << num_shards_ << " shards (uuid=" << effective_uuid << ") in "
           << absl::ToDoubleMilliseconds(absl::Now() - start_time) << " ms.";
+
   size_t h2d_bytes = 0;
   for (size_t layer_idx = 0; layer_idx < num_layers_; ++layer_idx) {
     h2d_bytes += LayerDeviceBytes(layer_idx);
   }
-  // `this` outlives in-flight copies; see the telemetry callback below.
-  joined = RunOnCopySuccess(std::move(joined), [this, start_time, h2d_bytes]() {
-    const double h2d_time_ms =
-        absl::ToDoubleMilliseconds(absl::Now() - start_time);
-    absl::MutexLock lock(metrics_mu_);
-    metrics_.last_h2d_time_ms = h2d_time_ms;
-    metrics_.total_h2d_time_ms += h2d_time_ms;
-    metrics_.last_h2d_bytes = h2d_bytes;
-    metrics_.total_h2d_bytes += h2d_bytes;
-  });
-  auto& store = telemetry::RaidenMetricStore::GetGlobalMetricStore();
-  if (store.HasBackends()) {
-    // Tiling runs on the shard pool after this returns, so sample its metric
-    // once the copies are done. `this` outlives in-flight copies.
-    joined.OnReady([this, start_time, uuid](const auto& result) {
-      if (result.ok()) {
-        auto& store = telemetry::RaidenMetricStore::GetGlobalMetricStore();
-        store.ObserveHistogram(
-            telemetry::metric_names::kWeightSyncH2dTransferTimeMs, {},
-            absl::ToDoubleMilliseconds(absl::Now() - start_time));
-        double tiling_time_ms = 0.0;
-        {
-          absl::MutexLock lock(metrics_mu_);
-          tiling_time_ms = metrics_.last_tiling_time_ms;
-        }
-        if (tiling_time_ms > 0.0) {
-          store.ObserveHistogram(
-              telemetry::metric_names::kWeightSyncTilingTimeMs, {},
-              tiling_time_ms);
-        }
-        store.FlushToCloudLogging("destination_h2d", uuid);
-      }
-    });
+  // `this` outlives in-flight copies.
+  joined = RunOnCopySuccess(
+      std::move(joined), [this, effective_uuid, start_time, h2d_bytes]() {
+        RecordH2dMetrics(effective_uuid, start_time, h2d_bytes);
+      });
+
+  if (staged != nullptr) {
+    ABSL_RETURN_IF_ERROR(joined.Await());
+    LOG(INFO) << "Copied receive uuid=" << effective_uuid << " of "
+              << staged->version << " to device in "
+              << absl::ToDoubleMilliseconds(absl::Now() - start_time) << " ms";
+    return raiden::PjRtCopyFuture(std::vector<raiden::BufferHolder>{});
   }
   return joined;
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2d(
+    uint64_t uuid, std::optional<WeightVersion> version) {
+  RAIDEN_TRACE("WeightSynchronizerBase::H2d");
+  if (version.has_value() && uuid != 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("H2d(uuid=", uuid, ", version=", *version,
+                     "): cannot specify both non-zero uuid and version"));
+  }
+  if (!version.has_value()) {
+    return H2dImpl(uuid, /*staged=*/nullptr);
+  }
+  absl::StatusOr<StagingReadPin> pin = StagingReadPin::Acquire(*this, *version);
+  if (!pin.ok()) {
+    return PrefixStatus(absl::StrCat("H2d(version=", *version, "): "),
+                        pin.status());
+  }
+  const StagedVersion& staged = pin->staged();
+  absl::StatusOr<raiden::PjRtCopyFuture> result = H2dImpl(staged.uuid, &staged);
+  if (!result.ok()) {
+    return PrefixStatus(
+        absl::StrCat("H2d(version=", *version,
+                     ") of receive uuid=", staged.uuid, ": "),
+        result.status());
+  }
+  return result;
 }
 
 absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::D2hLayer(
@@ -3063,28 +3140,32 @@ absl::StatusOr<WeightSynchronizerBase::StagingReadPin>
 WeightSynchronizerBase::StagingReadPin::Acquire(WeightSynchronizerBase& owner,
                                                 const WeightVersion& version) {
   absl::MutexLock lock(owner.receive_state_mu_);
-  if (!owner.staged_version_.has_value() || *owner.staged_version_ != version) {
+  if (owner.staged_version_ == nullptr ||
+      owner.staged_version_->version != version) {
     return absl::NotFoundError(absl::StrCat(
         "staged version ", version, " is not held: staging buffer holds ",
-        owner.staged_version_.has_value() ? absl::StrCat(*owner.staged_version_)
-                                          : std::string("no version")));
+        owner.staged_version_ != nullptr
+            ? absl::StrCat(owner.staged_version_->version)
+            : std::string("no version")));
   }
   if (owner.active_read_pins_ == 0) {
-    owner.pinned_version_ = *owner.staged_version_;
+    owner.pinned_version_ = owner.staged_version_;
   }
   ++owner.active_read_pins_;
-  return StagingReadPin(&owner, *owner.staged_version_);
+  return StagingReadPin(&owner, owner.staged_version_);
 }
 
 void WeightSynchronizerBase::StagingReadPin::Release() {
   WeightSynchronizerBase* owner = std::exchange(owner_, nullptr);
+  std::shared_ptr<const StagedVersion> dropped_pin = std::move(staged_);
   if (owner == nullptr) return;
+  std::shared_ptr<const StagedVersion> dropped_pinned;
   absl::MutexLock lock(owner->receive_state_mu_);
   DCHECK_GT(owner->active_read_pins_, 0)
       << "StagingReadPin::Release() without matching pin";
   if (owner->active_read_pins_ == 0) return;
   if (--owner->active_read_pins_ == 0) {
-    owner->pinned_version_.reset();
+    dropped_pinned = std::move(owner->pinned_version_);
     owner->receive_event_signal_->Notify();
   }
 }
@@ -3164,8 +3245,12 @@ void WeightSynchronizerBase::FailActiveLocked(
 void WeightSynchronizerBase::CommitActiveLocked(
     ReceiveEntry& e, std::vector<RetiredSession>& retired) {
   DCHECK(e.phase == ReceivePhase::kReady && active_receive_uuid_ == e.uuid &&
-         active_read_pins_ == 0 && !staged_version_.has_value());
-  staged_version_ = e.spec.version;
+         active_read_pins_ == 0 && staged_version_ == nullptr);
+  staged_version_ = std::make_shared<const StagedVersion>(
+      StagedVersion{.uuid = e.uuid,
+                    .version = e.spec.version,
+                    .host_tiling_mode = e.spec.host_tiling_mode,
+                    .skip_tiling = e.spec.skip_tiling});
   e.phase = ReceivePhase::kCommitted;
   e.outcome = absl::OkStatus();
   active_receive_uuid_ = 0;
@@ -3276,8 +3361,8 @@ absl::Status WeightSynchronizerBase::FormatDrainTimeoutErrorLocked(
   // staged_version_ cleared); keep both branches defensively.
   if (active_read_pins_ > 0) {
     absl::StrAppend(&msg, "; active read pins: ", active_read_pins_);
-    if (pinned_version_.has_value()) {
-      absl::StrAppend(&msg, " of ", *pinned_version_);
+    if (pinned_version_ != nullptr) {
+      absl::StrAppend(&msg, " of ", pinned_version_->version);
     }
   }
   if (!undrained.empty()) {
@@ -3404,6 +3489,14 @@ absl::Status WeightSynchronizerBase::PrepareVersionedReceive(
     const VersionedReceiveOptions& options) {
   ABSL_ASSIGN_OR_RETURN(VersionedReceiveSpec spec,
                         BuildReceiveSpec(request, options, num_layers_));
+  if (auto_h2d_ || HasH2dHooks()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "PrepareVersionedReceive(uuid=", request.uuid(),
+        "): versioned receives do not run automatic or hooked H2D (engine has ",
+        auto_h2d_ ? "auto_h2d" : "H2D hooks",
+        "); use an engine without auto_h2d or H2D hooks and call H2d(version) "
+        "after the receive commits"));
+  }
   const uint64_t uuid = static_cast<uint64_t>(request.uuid());
   const absl::Duration drain_wait =
       (options.receive_timeout > absl::ZeroDuration() &&

@@ -304,19 +304,22 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Returns the list of layer names associated with the weight synchronizer.
   const std::vector<std::string>& layer_names() const { return layer_names_; }
 
-  // Copies the host staging buffers of all layers to device. For each layer:
-  // - If the layer was armed with HOST_TILING_MODE_ON_ARRIVAL or
-  //   HOST_TILING_MODE_PRE_TILED (see StartTransferRequest.host_tiling_mode),
-  //   waits until the layer has been received (and, for ON_ARRIVAL, tiled
-  //   in place by TileLayer()) and copies the host bytes as is. The
-  //   transport acks the final chunk before running the receive callbacks,
-  //   so this wait covers callers that start H2D as soon as the sender
-  //   reports completion.
-  // - Otherwise the host buffers hold logical-layout bytes; tiles them into
-  //   the per-shard scratchpads and copies those.
-  // Must not be called from the receive path (OnLayerDataReceived /
-  // OnDataReceived) since it may block on tiling scheduled there.
-  virtual absl::StatusOr<raiden::PjRtCopyFuture> H2d(uint64_t uuid = 0);
+  // Copies all layers from host staging buffers to device. Must not be called
+  // from receive callbacks or shard-pool tasks.
+  //
+  // - Legacy mode (`version` unset): schedules the copy asynchronously using
+  //   `uuid`'s tiling state.
+  // - Versioned mode (`version` set, `uuid == 0`): pins the committed staged
+  //   `version`, copies using its recorded tiling mode, waits until the copy
+  //   finishes, and returns a ready future (does not commit or run H2D hooks).
+  //
+  // Fails with `InvalidArgument` if both `uuid` and `version` are set,
+  // `NotFound` if `version` is not staged, or `FailedPrecondition` if weights
+  // are unbound. Do not mix legacy and versioned writes on one synchronizer.
+  absl::StatusOr<raiden::PjRtCopyFuture> H2d(
+      uint64_t uuid = 0, std::optional<WeightVersion> version = std::nullopt)
+      ABSL_LOCKS_EXCLUDED(receive_state_mu_);
+
   // Tiles the host staging buffers of `layer_idx` into device layout and
   // copies the tiled bytes back into the same host buffers. No-op for shards
   // without tiled layouts or when skip_tiling is set for `layer_idx` under
@@ -472,7 +475,9 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // pushes are refused) and waits until active read pins and earlier receive
   // sessions drain before calling Start(). A prepare (or waiting joiner) for a
   // receive that already committed gets FailedPrecondition.
-  // HOST_TILING_MODE_ON_ARRIVAL gets Unimplemented. Returns once the session is
+  // HOST_TILING_MODE_ON_ARRIVAL and engines with auto_h2d or H2D hooks get
+  // Unimplemented (versioned receives stage host memory only; call
+  // H2d(/*uuid=*/0, version) to copy to device). Returns once the session is
   // ready to accept pushes (does not wait for transfer data to arrive).
   //
   // A synchronizer runs either V1 legacy transfers or versioned receives: do
@@ -492,9 +497,9 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
 
   // Waits up to `timeout` for transfer `uuid` to commit all received data into
-  // host staging (not yet copied to device; a newer receive may overwrite it
-  // later). Each call also settles the ready receive; nothing does this in the
-  // background.
+  // host staging (not copied to device until H2d(/*uuid=*/0, version); a newer
+  // receive may overwrite it later). Each call also settles the ready receive;
+  // nothing does this in the background.
   //
   // Returns:
   //   1. `{kCommitted, version}` once the receive commits.
@@ -987,6 +992,14 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     absl::Mutex mu;
     uint64_t counter ABSL_GUARDED_BY(mu) = 0;
   };
+  // Committed version currently residing in host staging buffers.
+  struct StagedVersion {
+    uint64_t uuid = 0;
+    WeightVersion version;
+    tpu_sync::rpc::HostTilingMode host_tiling_mode =
+        tpu_sync::rpc::HOST_TILING_MODE_DEFERRED;
+    std::vector<bool> skip_tiling;
+  };
   // Move-only RAII pin keeping staged host buffers protected from new versioned
   // receives while a reader copies from them. Must not outlive its
   // WeightSynchronizerBase.
@@ -998,12 +1011,12 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     StagingReadPin() = default;
     StagingReadPin(StagingReadPin&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)),
-          version_(std::move(other.version_)) {}
+          staged_(std::move(other.staged_)) {}
     StagingReadPin& operator=(StagingReadPin&& other) noexcept {
       if (this != &other) {
         Release();
         owner_ = std::exchange(other.owner_, nullptr);
-        version_ = std::move(other.version_);
+        staged_ = std::move(other.staged_);
       }
       return *this;
     }
@@ -1011,19 +1024,43 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     StagingReadPin(const StagingReadPin&) = delete;
     StagingReadPin& operator=(const StagingReadPin&) = delete;
 
-    const WeightVersion& version() const {
-      DCHECK(owner_ != nullptr);
-      return version_;
+    const StagedVersion& staged() const {
+      DCHECK(staged_ != nullptr);
+      return *staged_;
     }
 
    private:
-    StagingReadPin(WeightSynchronizerBase* owner, WeightVersion version)
-        : owner_(owner), version_(std::move(version)) {}
+    StagingReadPin(WeightSynchronizerBase* owner,
+                   std::shared_ptr<const StagedVersion> staged)
+        : owner_(owner), staged_(std::move(staged)) {}
     void Release();
 
     WeightSynchronizerBase* owner_ = nullptr;
-    WeightVersion version_;
+    std::shared_ptr<const StagedVersion> staged_;
   };
+
+  // Starts the host-to-device copy of every layer of every shard via
+  // H2dShard(), tiling layer `layer_idx` iff `tile_layer[layer_idx]`
+  // (num_layers_ entries). Shards are tiled and copied concurrently on
+  // `shard_pool_`. If a layer of a shard fails to start, the returned future
+  // fails only once the copies already started for that shard have finished.
+  raiden::PjRtCopyFuture ScheduleH2dCopies(std::vector<bool> tile_layer);
+
+  // Resolves the per-layer tiling mask for H2d(), resetting tiling metrics
+  // when no in-place tiling is active and waiting for any in-flight legacy
+  // in-place tiling to finish.
+  absl::StatusOr<std::vector<bool>> PrepareH2dTiling(
+      uint64_t effective_uuid, const StagedVersion* absl_nullable staged);
+
+  // Updates H2D metrics and flushes telemetry after copies complete.
+  void RecordH2dMetrics(uint64_t effective_uuid, absl::Time start_time,
+                        size_t h2d_bytes);
+
+  // Runs H2d() after argument validation and (when `staged` is non-null)
+  // read-pin acquisition. When `staged` is non-null, awaits copy completion
+  // before returning so the caller's pin stays held across the copy.
+  absl::StatusOr<raiden::PjRtCopyFuture> H2dImpl(
+      uint64_t effective_uuid, const StagedVersion* absl_nullable staged);
 
   // If `e` is inactive and its session is settled, schedules push-progress
   // cleanup in `retired` and removes `e.uuid` from live tracking.
@@ -1132,16 +1169,16 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Currently staged version available to new readers. Set by
   // CommitActiveLocked; cleared immediately when a new PrepareVersionedReceive
   // claims the buffer.
-  std::optional<WeightVersion> staged_version_
+  std::shared_ptr<const StagedVersion> staged_version_
       ABSL_GUARDED_BY(receive_state_mu_);
   // Count of live StagingReadPins reading host staging (a refcount rather than
   // a bool because concurrent async H2d calls can read the same staged
   // version). New receives wait for this to reach 0 before calling Start().
   int64_t active_read_pins_ ABSL_GUARDED_BY(receive_state_mu_) = 0;
-  // Copy of the staged version held by active_read_pins_ (engaged iff
+  // Copy of the staged version held by active_read_pins_ (non-null iff
   // active_read_pins_ > 0). Kept for drain-timeout error diagnostics after
   // staged_version_ has been cleared by a waiting PrepareVersionedReceive.
-  std::optional<WeightVersion> pinned_version_
+  std::shared_ptr<const StagedVersion> pinned_version_
       ABSL_GUARDED_BY(receive_state_mu_);
 };
 

@@ -14,7 +14,7 @@
 
 """Raiden KV Cache Store API for PyTorch."""
 
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from tpu_sync.api.torch import torch_tpu_common_loader
 

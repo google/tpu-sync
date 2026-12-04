@@ -597,3 +597,35 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "host_staging_store",
+    srcs = ["host_staging_store.cc"],
+    hdrs = ["host_staging_store.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_test(
+    name = "host_staging_store_test",
+    srcs = ["host_staging_store_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":host_staging_store",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)

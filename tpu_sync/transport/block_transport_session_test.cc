@@ -372,9 +372,6 @@ TEST(BlockTransportServerPushSessionTest,
     tsl::Future<> GetDataReadyFuture(size_t) override {
       return tsl::Future<>(absl::OkStatus());
     }
-    absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-      return absl::nullopt;
-    }
     std::chrono::steady_clock::time_point deadline() const override {
       return std::chrono::steady_clock::time_point::max();
     }

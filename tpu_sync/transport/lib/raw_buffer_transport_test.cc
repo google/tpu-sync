@@ -2860,9 +2860,6 @@ class FakePushSession final : public TransferSession {
   tsl::Future<> GetDataReadyFuture(size_t unit) override {
     return tsl::Future<>(absl::OkStatus());
   }
-  std::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    return std::nullopt;
-  }
   std::chrono::steady_clock::time_point deadline() const override {
     return deadline_;
   }
@@ -3622,9 +3619,6 @@ class FakeSendSession final : public TransferSession {
   }
   tsl::Future<> GetDataReadyFuture(size_t unit) override {
     return tsl::Future<>(absl::OkStatus());
-  }
-  std::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    return std::nullopt;
   }
   std::chrono::steady_clock::time_point deadline() const override {
     return deadline_;

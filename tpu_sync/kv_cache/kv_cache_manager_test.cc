@@ -60,6 +60,7 @@
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache_offload/backends/backend.h"
 #include "tpu_sync/kv_cache_offload/backends/plugin/mock_storage_plugin_loader.h"
 #include "tpu_sync/kv_cache_offload/backends/storage/posix_backend.h"
@@ -3447,7 +3448,7 @@ TEST(KVCacheManagerTest, NumStagingLayersBoundsHostLayerBuffers) {
   EXPECT_THROW(rig.CreateManager(1), std::invalid_argument);
 }
 
-class StubTransferSession : public TransferSession {
+class StubTransferSession : public KVTransferSession {
  public:
   StubTransferSession() {
     auto [promise, future] = tsl::MakePromise<>();
@@ -3494,7 +3495,7 @@ TEST(KVCacheManagerTest, GetSessionDefaultsToNotFoundAndDelegatesToHook) {
   KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session =
       [expected_session](
-          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<TransferSession>> {
+          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<KVTransferSession>> {
     if (uuid == 42) {
       return expected_session;
     }

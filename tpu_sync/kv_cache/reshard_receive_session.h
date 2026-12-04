@@ -22,8 +22,8 @@
 #include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -38,7 +38,7 @@ class StagingBlockAllocator;
 // completed pools to |chip_blocks| on device in order-rank order. Validates
 // |plan| and acquires bounded pool staging leases per storage via
 // |staging_allocator|. The returned session is thread-safe.
-absl::StatusOr<std::shared_ptr<TransferSession>> CreateReshardReceiveSession(
+absl::StatusOr<std::shared_ptr<KVTransferSession>> CreateReshardReceiveSession(
     kv_cache::KVCacheManagerBase* base,
     StagingBlockAllocator* absl_nullable staging_allocator,
     const ::tpu_sync::rpc::StartTransferRequest& plan,

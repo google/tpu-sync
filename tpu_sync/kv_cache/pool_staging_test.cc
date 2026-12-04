@@ -38,11 +38,11 @@
 #include "xla/tsl/platform/statusor.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 namespace kv_cache {
@@ -754,7 +754,7 @@ TEST(PoolStagingTest, BoundedHostLayersPoolStaging) {
   ABSL_ASSERT_OK(plan);
 
   // A session that carries the plan and leases host layer 1 for pool 3.
-  class StubPoolTransferSession : public TransferSession {
+  class StubPoolTransferSession : public KVTransferSession {
    public:
     absl::Status Start() override { return absl::OkStatus(); }
     explicit StubPoolTransferSession(std::shared_ptr<const TransferPlan> plan)
@@ -796,7 +796,7 @@ TEST(PoolStagingTest, BoundedHostLayersPoolStaging) {
       std::make_shared<const TransferPlan>(*std::move(plan)));
   KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session = [session](uint64_t uuid)
-      -> absl::StatusOr<std::shared_ptr<TransferSession>> { return session; };
+      -> absl::StatusOr<std::shared_ptr<KVTransferSession>> { return session; };
   manager.SetTransferEventHooks(std::move(hooks));
 
   // Lease blocks 2 and 4 on storage 3 under uuid 42.
@@ -859,7 +859,7 @@ TEST(PoolStagingTest, BoundedHostLayersUnboundedPoolBlocksHostPointerAndSize) {
   ABSL_ASSERT_OK(manager.RegisterPools(pools, /*staging_leases=*/0));
   ASSERT_FALSE(manager.PoolStorageStagingBounded(3));
 
-  class StubPoolTransferSession : public TransferSession {
+  class StubPoolTransferSession : public KVTransferSession {
    public:
     StubPoolTransferSession() {
       auto [promise, future] = tsl::MakePromise<>();
@@ -899,7 +899,7 @@ TEST(PoolStagingTest, BoundedHostLayersUnboundedPoolBlocksHostPointerAndSize) {
   KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session =
       [session](
-          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<TransferSession>> {
+          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<KVTransferSession>> {
     if (uuid == 42) {
       return session;
     }

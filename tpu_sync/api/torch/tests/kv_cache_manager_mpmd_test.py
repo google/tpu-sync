@@ -150,14 +150,15 @@ def _mpmd_worker_fn(rank: int, world_size: int, master_port: int) -> None:
     t = cpu_initial_data.to(device)
     expected_ref = cpu_initial_data.numpy()
 
-    # 2. Instantiate KVCacheManager per rank with an extreme 32GB host memory
-    # buffer pool (8388608 blocks = 32GB per rank -> 256GB total pinned DMA
-    # memory across 8 ranks)
+    # 2. Instantiate KVCacheManager per rank with a 16GB host memory buffer pool
+    # (4194304 blocks = 16GB per rank -> 128GB total pinned DMA memory across
+    # 8 ranks, exceeding default premapped pool sizes while fitting within
+    # 220 GiB host RAM).
     start_alloc = time.perf_counter()
     manager = _kv_cache_manager.KVCacheManager(
         [[t]],
         local_port=0,
-        host_blocks_to_allocate=8388608,
+        host_blocks_to_allocate=4194304,
         parallelism=1,
     )
     alloc_latency = time.perf_counter() - start_alloc
@@ -251,7 +252,7 @@ def _mpmd_worker_fn(rank: int, world_size: int, master_port: int) -> None:
     np.testing.assert_allclose(actual_data, expected_ref, atol=1e-5)
 
     print(
-        f"[Rank {rank}] 32GB Alloc: {alloc_latency:.4f}s | "
+        f"[Rank {rank}] 16GB Alloc: {alloc_latency:.4f}s | "
         f"D2H Rank Time: {d2h_rank_time*1000:.2f}ms (Rank BW:"
         f" {d2h_rank_bw:.2f} GB/s) | "
         f"H2D Rank Time: {h2d_rank_time*1000:.2f}ms (Rank BW:"

@@ -273,43 +273,84 @@ inline void ValidatePartialAlignment(const xla::Shape& shape,
   }
 }
 
-inline std::vector<RawCopyChunk> ComputeAndValidateChunks(
+// Returns the byte ranges to copy between a TPU buffer of `physical_size` bytes
+// and a CPU tensor of `max_cpu_size` bytes. A full copy is one chunk covering
+// the whole TPU buffer; a partial copy has one chunk per segment, converted
+// from major-dimension slices to bytes with `slice_byte_size`.
+//
+// Returns InvalidArgumentError if a size, offset or `slice_byte_size` is
+// negative, the segment lists differ in length, a byte computation overflows
+// int64_t, or the CPU tensor is too small for a full copy; returns
+// OutOfRangeError if a partial-copy chunk does not fit in its source or
+// destination buffer.
+inline absl::StatusOr<std::vector<RawCopyChunk>> ComputeAndValidateChunks(
     int64_t slice_byte_size, int64_t physical_size, int64_t max_cpu_size,
     bool is_partial, const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
     const std::vector<int64_t>& copy_sizes_major_dim, bool is_d2h) {
+  if (physical_size < 0 || max_cpu_size < 0) {
+    return absl::InvalidArgumentError("Buffer sizes must be non-negative");
+  }
   std::vector<RawCopyChunk> chunks;
   if (!is_partial) {
     if (is_d2h) {
       if (max_cpu_size < physical_size) {
-        throw std::invalid_argument("Destination CPU tensor is too small");
+        return absl::InvalidArgumentError(
+            "Destination CPU tensor is too small");
       }
     } else {
       if (max_cpu_size < physical_size) {
-        throw std::invalid_argument("Source CPU tensor is too small");
+        return absl::InvalidArgumentError("Source CPU tensor is too small");
       }
     }
     chunks.push_back({0, 0, physical_size});
   } else {
+    if (src_offsets_major_dim.size() != dst_offsets_major_dim.size() ||
+        src_offsets_major_dim.size() != copy_sizes_major_dim.size()) {
+      return absl::InvalidArgumentError(
+          "src_offsets_major_dim, dst_offsets_major_dim, and "
+          "copy_sizes_major_dim must have the same length");
+    }
+    if (slice_byte_size < 0) {
+      return absl::InvalidArgumentError("Slice byte size must be non-negative");
+    }
     chunks.reserve(src_offsets_major_dim.size());
     for (size_t i = 0; i < src_offsets_major_dim.size(); ++i) {
-      const int64_t src_offset = src_offsets_major_dim[i] * slice_byte_size;
-      const int64_t dst_offset = dst_offsets_major_dim[i] * slice_byte_size;
-      const int64_t size_to_copy = copy_sizes_major_dim[i] * slice_byte_size;
+      if (src_offsets_major_dim[i] < 0 || dst_offsets_major_dim[i] < 0 ||
+          copy_sizes_major_dim[i] < 0) {
+        return absl::InvalidArgumentError(
+            "raw copy offsets and sizes must be non-negative");
+      }
+      int64_t src_offset = 0;
+      int64_t dst_offset = 0;
+      int64_t size_to_copy = 0;
+      int64_t src_end = 0;
+      int64_t dst_end = 0;
+      if (__builtin_mul_overflow(src_offsets_major_dim[i], slice_byte_size,
+                                 &src_offset) ||
+          __builtin_mul_overflow(dst_offsets_major_dim[i], slice_byte_size,
+                                 &dst_offset) ||
+          __builtin_mul_overflow(copy_sizes_major_dim[i], slice_byte_size,
+                                 &size_to_copy) ||
+          __builtin_add_overflow(src_offset, size_to_copy, &src_end) ||
+          __builtin_add_overflow(dst_offset, size_to_copy, &dst_end)) {
+        return absl::InvalidArgumentError(
+            "raw copy offset or size overflows int64_t");
+      }
       if (is_d2h) {
-        if (src_offset + size_to_copy > physical_size) {
-          throw std::invalid_argument("Copy range exceeds source TPU buffer");
+        if (src_end > physical_size) {
+          return absl::OutOfRangeError("Copy range exceeds source TPU buffer");
         }
-        if (dst_offset + size_to_copy > max_cpu_size) {
-          throw std::invalid_argument(
+        if (dst_end > max_cpu_size) {
+          return absl::OutOfRangeError(
               "Copy range exceeds destination CPU tensor");
         }
       } else {
-        if (src_offset + size_to_copy > max_cpu_size) {
-          throw std::invalid_argument("Copy range exceeds source CPU tensor");
+        if (src_end > max_cpu_size) {
+          return absl::OutOfRangeError("Copy range exceeds source CPU tensor");
         }
-        if (dst_offset + size_to_copy > physical_size) {
-          throw std::invalid_argument(
+        if (dst_end > physical_size) {
+          return absl::OutOfRangeError(
               "Copy range exceeds destination TPU buffer");
         }
       }

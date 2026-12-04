@@ -1020,6 +1020,29 @@ cc_test(
 )
 
 cc_test(
+    name = "raw_transfer_bounds_test",
+    srcs = ["raw_transfer_bounds_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    tags = ["no_oss"],
+    deps = [
+        ":buffer_utils",
+        ":raw_transfer_core",
+        ":raw_transfer_impl",
+        ":tsl_platform_headers",
+        ":utils",
+        ":xla_pjrt_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
+    ],
+)
+
+cc_test(
     name = "raw_transfer_impl_test",
     srcs = ["raw_transfer_impl_test.cc"],
     copts = [

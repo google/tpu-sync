@@ -153,6 +153,17 @@ T ValueOrThrow(absl::string_view context, absl::StatusOr<T> value_or) {
   return std::move(value_or).value();
 }
 
+// A rejected chunk spec is a caller error, so it is raised as
+// std::invalid_argument (ValueError in Python) rather than through
+// ValueOrThrow, which raises std::runtime_error.
+std::vector<tpu_raiden::RawCopyChunk> ChunksOrThrowInvalidArgument(
+    absl::StatusOr<std::vector<tpu_raiden::RawCopyChunk>> chunks_or) {
+  if (!chunks_or.ok()) {
+    throw std::invalid_argument(std::string(chunks_or.status().message()));
+  }
+  return std::move(chunks_or).value();
+}
+
 void ValidateCpuTensor(const at::Tensor& tensor, absl::string_view role) {
   if (!tensor.device().is_cpu()) {
     throw std::invalid_argument(absl::StrCat(role, " must be a CPU tensor"));
@@ -294,10 +305,10 @@ PjRtCopyFuture IssueD2HCopy(const RaidenBufferHandle& src_buffer,
   }
 
   std::vector<tpu_raiden::RawCopyChunk> chunks =
-      tpu_raiden::ComputeAndValidateChunks(
+      ChunksOrThrowInvalidArgument(tpu_raiden::ComputeAndValidateChunks(
           slice_byte_size, physical_size, dst_size, is_partial,
           src_offsets_major_dim, dst_offsets_major_dim, copy_sizes_major_dim,
-          /*is_d2h=*/true);
+          /*is_d2h=*/true));
 
   // Raw DMA is paced so it cannot park ahead of the TensorCore's program
   // launches for long; see raw_dma_pacer.h.
@@ -346,10 +357,10 @@ PjRtCopyFuture IssueH2DCopy(const uint8_t* src_data, size_t src_size,
   }
 
   std::vector<tpu_raiden::RawCopyChunk> chunks =
-      tpu_raiden::ComputeAndValidateChunks(
+      ChunksOrThrowInvalidArgument(tpu_raiden::ComputeAndValidateChunks(
           slice_byte_size, physical_size, src_size, is_partial,
           src_offsets_major_dim, dst_offsets_major_dim, copy_sizes_major_dim,
-          /*is_d2h=*/false);
+          /*is_d2h=*/false));
 
   // See IssueD2HCopy: raw DMA goes through the process-wide pacer.
   auto handle = std::make_shared<const RaidenBufferHandle>(dst_buffer);

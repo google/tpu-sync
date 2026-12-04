@@ -48,6 +48,7 @@
 #include "tpu_sync/core/utils.h"
 #include "tpu_sync/kv_cache/data_connection_policy.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/staging_manager.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
@@ -55,7 +56,6 @@
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/block_transport_session.h"
 #include "tpu_sync/transport/peer_endpoint.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -70,7 +70,7 @@ namespace {
 // at construction time and read without locking. Mutable state is protected
 // by internal |mu_|.
 class ReshardSendSession final
-    : public TransferSession,
+    : public KVTransferSession,
       public std::enable_shared_from_this<ReshardSendSession> {
  public:
   // Built only by CreateReshardSendSession(), which validates |transfer_plan|
@@ -289,7 +289,7 @@ absl::Status ReshardSendSession::ValidatePlan(
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::shared_ptr<TransferSession>> CreateReshardSendSession(
+absl::StatusOr<std::shared_ptr<KVTransferSession>> CreateReshardSendSession(
     kv_cache::KVCacheManagerBase* base,
     StagingBlockAllocator* absl_nullable staging_allocator,
     absl::Span<const int64_t> src_block_ids, int parallelism,

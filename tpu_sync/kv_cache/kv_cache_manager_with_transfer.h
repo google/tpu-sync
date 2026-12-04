@@ -40,7 +40,7 @@
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
-#include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 
 namespace tpu_sync {
 namespace rpc {
@@ -281,9 +281,9 @@ class KVCacheManagerWithTransfer {
   virtual int local_control_port() const { return local_control_port_; }
   virtual int64_t node_id() const { return node_id_; }
 
-  // Returns the active transfer session registered under |uuid|, or kNotFound
-  // when no session holds it. Thread-safe.
-  absl::StatusOr<std::shared_ptr<TransferSession>> GetSession(
+  // Returns the active KV transfer session registered under |uuid|, or
+  // kNotFound when no session holds it. Thread-safe.
+  absl::StatusOr<std::shared_ptr<KVTransferSession>> GetSession(
       uint64_t uuid) const;
 
  protected:
@@ -312,7 +312,7 @@ class KVCacheManagerWithTransfer {
   // Every construction states |role| explicitly; an omitted |role| would
   // value-initialize to kTransfer.
   struct SessionEntry {
-    std::shared_ptr<TransferSession> session;
+    std::shared_ptr<KVTransferSession> session;
     std::string req_id;
     SessionRole role;
   };
@@ -412,7 +412,7 @@ class KVCacheManagerWithTransfer {
   struct SubPlanChainProgress {
     // Indexed by sub_plan_index; nullptr slots await registration. Cleared
     // once the chain's terminal is reported.
-    std::vector<std::shared_ptr<TransferSession>> sub_sessions;
+    std::vector<std::shared_ptr<KVTransferSession>> sub_sessions;
     bool completed = false;
     bool failed = false;
     std::chrono::steady_clock::time_point last_activity;
@@ -426,14 +426,14 @@ class KVCacheManagerWithTransfer {
   // sub-plan chain (clears any stale chain entry for single-plan requests).
   void NoteSubPlanRegisteredLocked(
       const std::string& req_id,
-      const std::shared_ptr<TransferSession>& session, int32_t sub_plan_index,
+      const std::shared_ptr<KVTransferSession>& session, int32_t sub_plan_index,
       int32_t sub_plan_count) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Records a settled pool-reshard |session| of plan `uuid` (`is_recv` selects
   // the role) into the terminal sets, aggregating per request across its
   // sub-plans.
   void RecordPoolReshardTerminalLocked(
       bool is_recv, const std::string& req_id, uint64_t uuid,
-      const std::shared_ptr<TransferSession>& session,
+      const std::shared_ptr<KVTransferSession>& session,
       const absl::Status& status) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Fails stalled sub-plan chains and expires reported ones.
   void SweepSubPlanChainsLocked(std::chrono::steady_clock::time_point now)

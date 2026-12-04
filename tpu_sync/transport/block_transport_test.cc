@@ -142,9 +142,6 @@ class StubReceiveSession : public TransferSession {
   }
 
   absl::Status Start() override { return absl::OkStatus(); }
-  absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-    return std::nullopt;
-  }
   std::chrono::steady_clock::time_point deadline() const override {
     return std::chrono::steady_clock::time_point::max();
   }
@@ -3061,9 +3058,6 @@ TEST(PeregrineRecvCompleteTest, RejectsSenderSession) {
       done_future_ = std::move(future);
     }
     absl::Status Start() override { return absl::OkStatus(); }
-    absl::optional<std::shared_ptr<const TransferPlan>> plan() const override {
-      return std::nullopt;
-    }
     std::chrono::steady_clock::time_point deadline() const override {
       return std::chrono::steady_clock::time_point::max();
     }

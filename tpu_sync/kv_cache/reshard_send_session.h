@@ -22,8 +22,8 @@
 #include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -39,7 +39,7 @@ class StagingBlockAllocator;
 // plan's peers. Validates the sender schedule in |plan|, resolves the data
 // connection policy (TPU_RAIDEN_DATA_CONN_REUSE) and initializes the transport
 // server. The returned session is thread-safe.
-absl::StatusOr<std::shared_ptr<TransferSession>> CreateReshardSendSession(
+absl::StatusOr<std::shared_ptr<KVTransferSession>> CreateReshardSendSession(
     kv_cache::KVCacheManagerBase* base,
     StagingBlockAllocator* absl_nullable staging_allocator,
     absl::Span<const int64_t> src_block_ids, int parallelism,

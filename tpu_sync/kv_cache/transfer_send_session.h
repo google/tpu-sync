@@ -41,11 +41,11 @@
 #include "tpu_sync/kv_cache/data_connection_policy.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/staging_manager.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/peer_endpoint.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -61,7 +61,7 @@ namespace tpu_raiden {
 // acquired, |KVCacheManagerWithTransfer::mu_| must be acquired first. |mu_| is
 // a leaf lock and is never held across callbacks or manager calls.
 class TransferSendSession
-    : public TransferSession,
+    : public KVTransferSession,
       public std::enable_shared_from_this<TransferSendSession> {
  public:
   // Resolves the data connection policy (TPU_RAIDEN_DATA_CONN_REUSE) and

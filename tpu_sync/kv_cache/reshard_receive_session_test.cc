@@ -38,10 +38,10 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -572,13 +572,13 @@ TEST(ReshardReceiveSessionTest,
       /*uuid=*/kUuid, /*dtype_tags=*/{"bf16", "bf16"},
       /*transferred_pools=*/{0, 1});
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardReceiveSession(
           &base, allocator.get(), plan, std::vector<int64_t>{0},
           std::chrono::steady_clock::now() + std::chrono::seconds(2)));
   kv_cache::KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session = [session](uint64_t uuid)
-      -> absl::StatusOr<std::shared_ptr<TransferSession>> { return session; };
+      -> absl::StatusOr<std::shared_ptr<KVTransferSession>> { return session; };
   base.SetTransferEventHooks(std::move(hooks));
 
   // Pool 1 arrives before Pool 0 and leases host slot 0 (even though
@@ -678,15 +678,15 @@ TEST(ReshardReceiveSessionTest, FullHostMirrorAddressesPoolsInPlace) {
       /*uuid=*/1303, /*dtype_tags=*/{"bf16", "bf16"},
       /*transferred_pools=*/{0, 1});
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardReceiveSession(
           &base, allocator.get(), plan, std::vector<int64_t>{0},
           std::chrono::steady_clock::now() + std::chrono::seconds(10)));
   kv_cache::KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session =
-      [weak = std::weak_ptr<TransferSession>(session)](
-          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<TransferSession>> {
-    if (std::shared_ptr<TransferSession> live = weak.lock()) return live;
+      [weak = std::weak_ptr<KVTransferSession>(session)](
+          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<KVTransferSession>> {
+    if (std::shared_ptr<KVTransferSession> live = weak.lock()) return live;
     return absl::NotFoundError("session gone");
   };
   base.SetTransferEventHooks(std::move(hooks));

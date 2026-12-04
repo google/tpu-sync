@@ -41,9 +41,9 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/staging_manager.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_sync {
 namespace rpc {
@@ -62,7 +62,7 @@ namespace tpu_raiden {
 //
 // Thread-safe: all mutable session state is synchronized via internal |mu_|.
 class TransferReceiveSession
-    : public TransferSession,
+    : public KVTransferSession,
       public std::enable_shared_from_this<TransferReceiveSession> {
  public:
   // Creates a pulled receive: Start() sends its pull request for

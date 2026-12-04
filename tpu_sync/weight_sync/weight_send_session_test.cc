@@ -43,6 +43,8 @@
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
 #include "tpu_sync/weight_sync/weight_receive_session.h"
+#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -55,6 +57,14 @@ using ::testing::Gt;
 using ::testing::UnorderedElementsAre;
 
 using BufferShardKey = std::pair<uint64_t, uint32_t>;
+
+std::vector<WeightTransferSpec> MakeSingleBundleSpecs(
+    ::tpu_sync::rpc::StartTransferRequest request) {
+  std::vector<WeightTransferSpec> specs;
+  specs.push_back(
+      WeightTransferSpec{.bundle_id = 0, .request = std::move(request)});
+  return specs;
+}
 
 class TestSendTransportRouter final : public GrpcTransportDelegate {
  public:
@@ -162,7 +172,7 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveWholeModelEndToEnd) {
   };
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
       recv_session_or = WeightReceiveSession::CreatePushReceiveSession(
-          recv_spec, std::move(recv_options));
+          MakeSingleBundleSpecs(std::move(recv_spec)), std::move(recv_options));
   ASSERT_THAT(recv_session_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
       *std::move(recv_session_or);
@@ -349,9 +359,14 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveWholeModelEndToEnd) {
     return absl::NotFoundError("Unknown dst buffer");
   };
 
+  std::vector<WeightTransferSpec> recv_specs =
+      MakeSingleBundleSpecs(std::move(recv_spec));
+  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
+      CreateStaticPeerControllerClient(/*uuid=*/2002, recv_specs);
+  ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
       recv_session_or = WeightReceiveSession::CreatePullReceiveSession(
-          &client, recv_spec, dst_provider);
+          &client, controller->get(), recv_specs, dst_provider);
   ASSERT_THAT(recv_session_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
       *std::move(recv_session_or);
@@ -403,15 +418,25 @@ TEST(WeightSendSessionTest, PullSendFanoutServesMultipleReceivers) {
   std::vector<uint8_t> dst_a(4, 0);
   std::vector<uint8_t> dst_b(4, 0);
 
-  auto make_recv = [&](absl::Span<uint8_t> dst) {
+  std::vector<std::unique_ptr<WeightTransferControllerClient>> controllers;
+  auto make_recv = [&](absl::Span<uint8_t> dst)
+      -> absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> {
     ::tpu_sync::rpc::StartTransferRequest recv_spec;
     recv_spec.set_uuid(3003);
     auto* entry = (*recv_spec.mutable_shard_push_schedules())[0].add_entries();
     entry->add_dst_peers(server.address());
     entry->set_layer_idx(0);
     entry->set_dst_shard_idx(0);
+    std::vector<WeightTransferSpec> recv_specs =
+        MakeSingleBundleSpecs(std::move(recv_spec));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<WeightTransferControllerClient> controller,
+        CreateStaticPeerControllerClient(/*uuid=*/3003, recv_specs));
+    WeightTransferControllerClient* controller_ptr = controller.get();
+    controllers.push_back(std::move(controller));
     return WeightReceiveSession::CreatePullReceiveSession(
-        &client, recv_spec, [dst](uint64_t, uint32_t) { return dst; });
+        &client, controller_ptr, recv_specs,
+        [dst](uint64_t, uint32_t) { return dst; });
   };
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_a_or =
@@ -584,7 +609,6 @@ TEST(WeightSendSessionTest, TransferSessionInterfaceContracts) {
           WeightSendSessionOptions{.deadline = past});
   ASSERT_THAT(send_or, IsOk());
   ::tpu_raiden::TransferSession* send_iface = send_or->get();
-  EXPECT_EQ(send_iface->plan(), absl::nullopt);
   EXPECT_EQ(send_iface->deadline(), past);
   EXPECT_FALSE(send_iface->TryBeginOp());
   EXPECT_THAT(send_iface->ResolveStagingSlot(0),
@@ -606,7 +630,8 @@ TEST(WeightSendSessionTest, PushSendWaitsForDataReadyFutureBeforeSending) {
   recv_spec.set_uuid(8001);
   (*recv_spec.mutable_expected_layer_chunk_counts())[0] = 1;
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
-      WeightReceiveSession::CreatePushReceiveSession(recv_spec);
+      WeightReceiveSession::CreatePushReceiveSession(
+          MakeSingleBundleSpecs(std::move(recv_spec)));
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
       *std::move(recv_or);
@@ -728,9 +753,14 @@ TEST(WeightSendSessionTest, PullSendWaitsForDataReadyFutureBeforeServing) {
       .mutable_entries(0)
       ->add_dst_peers(server.address());
 
+  std::vector<WeightTransferSpec> recv_specs =
+      MakeSingleBundleSpecs(std::move(recv_spec));
+  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
+      CreateStaticPeerControllerClient(/*uuid=*/8003, recv_specs);
+  ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, recv_spec,
+          &client, controller->get(), recv_specs,
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); });
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
@@ -787,9 +817,14 @@ TEST(WeightSendSessionTest, PullSendFailsOnDataReadyError) {
   (*recv_spec.mutable_shard_push_schedules())[0]
       .mutable_entries(0)
       ->add_dst_peers(server.address());
+  std::vector<WeightTransferSpec> recv_specs =
+      MakeSingleBundleSpecs(std::move(recv_spec));
+  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
+      CreateStaticPeerControllerClient(/*uuid=*/8004, recv_specs);
+  ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, recv_spec,
+          &client, controller->get(), recv_specs,
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); });
   ASSERT_THAT(recv_or, IsOk());
   ASSERT_THAT((*recv_or)->Start(), IsOk());

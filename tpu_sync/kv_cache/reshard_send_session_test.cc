@@ -49,6 +49,7 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/reshard_receive_session.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
@@ -67,7 +68,7 @@ using ::testing::HasSubstr;
 using ::tpu_sync::rpc::MEMORY_TYPE_HBM;
 using ::tpu_sync::rpc::StartTransferRequest;
 
-class StubRecvSession : public TransferSession {
+class StubRecvSession : public KVTransferSession {
  public:
   StubRecvSession() {
     auto [promise, future] = tsl::MakePromise<>();
@@ -439,12 +440,12 @@ class FakeD2hBase : public kv_cache::KVCacheManagerBase {
 // Routes `sender`'s transport session lookups to `session`, as the manager
 // that registers a session does, so pushes address its leased staging slots.
 void RouteSessionLookups(kv_cache::KVCacheManagerBase& sender,
-                         const std::shared_ptr<TransferSession>& session) {
+                         const std::shared_ptr<KVTransferSession>& session) {
   kv_cache::KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session =
-      [weak = std::weak_ptr<TransferSession>(session)](
-          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<TransferSession>> {
-    if (std::shared_ptr<TransferSession> live = weak.lock()) return live;
+      [weak = std::weak_ptr<KVTransferSession>(session)](
+          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<KVTransferSession>> {
+    if (std::shared_ptr<KVTransferSession> live = weak.lock()) return live;
     return absl::NotFoundError(absl::StrCat("no session for uuid ", uuid));
   };
   sender.SetTransferEventHooks(std::move(hooks));
@@ -452,11 +453,11 @@ void RouteSessionLookups(kv_cache::KVCacheManagerBase& sender,
 
 // Makes `receiver` accept every push into `recv_session`.
 void AcceptPushes(kv_cache::KVCacheManagerBase& receiver,
-                  const std::shared_ptr<TransferSession>& recv_session) {
+                  const std::shared_ptr<KVTransferSession>& recv_session) {
   kv_cache::KVCacheManagerBase::TransferEventHooks hooks;
   hooks.get_session =
       [recv_session](
-          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<TransferSession>> {
+          uint64_t uuid) -> absl::StatusOr<std::shared_ptr<KVTransferSession>> {
     return recv_session;
   };
   receiver.SetTransferEventHooks(std::move(hooks));
@@ -502,7 +503,7 @@ TEST(ReshardSendSessionTest,
   (*plan.mutable_shard_push_schedules())[0].mutable_entries(0)->set_dst_peer(
       peer);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -542,7 +543,7 @@ TEST(ReshardSendSessionTest,
   (*plan.mutable_shard_push_schedules())[0].mutable_entries(0)->set_dst_peer(
       peer);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -590,7 +591,7 @@ TEST(ReshardSendSessionTest, CancelPoolReshardSendWaitsForACopyInFlight) {
   ABSL_ASSERT_OK(manager.PoolReshardPush(
       ValidPlan(/*uuid=*/1501, /*dtype_tags=*/{""}), std::vector<int64_t>{0}));
   ASSERT_TRUE(manager.fake().WaitForCopies(/*pool_idx=*/0, /*count=*/1));
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransferSession> session,
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<KVTransferSession> session,
                           manager.GetSession(/*uuid=*/1501));
 
   // A copy is in flight: the send is cancelled, but not stopped yet.
@@ -627,7 +628,7 @@ TEST(ReshardSendSessionTest, ConcurrentStartsOfOneSendAcceptOnlyOne) {
   EXPECT_EQ(accepted.load(), 1);
   ASSERT_TRUE(manager.fake().WaitForCopies(/*pool_idx=*/0, /*count=*/1));
   EXPECT_EQ(manager.fake().CopiesIssued(/*pool_idx=*/0), 1);
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<TransferSession> session,
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<KVTransferSession> session,
                           manager.GetSession(/*uuid=*/1502));
   EXPECT_FALSE(manager.CancelPoolReshardSend(/*uuid=*/1502));
   manager.fake().CompleteCopy(/*pool_idx=*/0);
@@ -654,7 +655,7 @@ TEST(ReshardSendSessionTest, PooledPolicyKeepsIdlePeerConnections) {
   (*plan.mutable_shard_push_schedules())[0].mutable_entries(0)->set_dst_peer(
       peer);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -724,7 +725,7 @@ TEST(ReshardSendSessionTest, BoundedStagingSlotAcquisitionAndRelease) {
   (*plan.mutable_shard_push_schedules())[0].mutable_entries(0)->set_dst_peer(
       peer);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -765,7 +766,7 @@ TEST(ReshardSendSessionTest, BoundedStagingSlotAcquisitionAndRelease) {
       /*uuid=*/1302, /*dtype_tags=*/{"bf16", "bf16", "bf16"},
       /*transferred_pools=*/{0, 1, 2});
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> timeout_session,
+      std::shared_ptr<KVTransferSession> timeout_session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -794,7 +795,7 @@ TEST(ReshardSendSessionTest, StartFailsFastWithoutTransportServer) {
                                   /*max_blocks=*/0);
   StartTransferRequest plan = ValidPlan(/*uuid=*/1401, /*dtype_tags=*/{""});
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           manager.base(), allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -839,7 +840,7 @@ TEST(ReshardSendSessionTest, PipelineSlotWaitTimeoutSettlesSendOutOfBand) {
       /*uuid=*/1402, /*dtype_tags=*/{"bf16", "bf16"},
       /*transferred_pools=*/{0, 1});
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -897,7 +898,7 @@ TEST(ReshardSendSessionTest, StagingSlotReleasedAfterLastPeerPush) {
   *schedule->add_entries() = schedule->entries(0);
   schedule->mutable_entries(1)->set_dst_peer(peer_b);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,
@@ -1018,14 +1019,14 @@ TEST(ReshardSendSessionTest,
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> recv_session,
+      std::shared_ptr<KVTransferSession> recv_session,
       CreateReshardReceiveSession(&receiver, recv_allocator.get(), plan,
                                   std::vector<int64_t>{0}, deadline));
   RouteSessionLookups(receiver, recv_session);
   ABSL_ASSERT_OK(recv_session->Start());
 
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> send_session,
+      std::shared_ptr<KVTransferSession> send_session,
       CreateReshardSendSession(&sender, send_allocator.get(),
                                std::vector<int64_t>{0}, /*parallelism=*/2,
                                deadline, plan));
@@ -1082,14 +1083,14 @@ TEST(ReshardSendSessionTest, PushesOverPeregrineWithScheduleEntryEndpoint) {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> recv_session,
+      std::shared_ptr<KVTransferSession> recv_session,
       CreateReshardReceiveSession(&receiver, recv_allocator.get(), plan,
                                   std::vector<int64_t>{0}, deadline));
   RouteSessionLookups(receiver, recv_session);
   ABSL_ASSERT_OK(recv_session->Start());
 
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> send_session,
+      std::shared_ptr<KVTransferSession> send_session,
       CreateReshardSendSession(&sender, send_allocator.get(),
                                std::vector<int64_t>{0}, /*parallelism=*/1,
                                deadline, plan));
@@ -1140,14 +1141,14 @@ TEST(ReshardSendSessionTest,
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> recv_session,
+      std::shared_ptr<KVTransferSession> recv_session,
       CreateReshardReceiveSession(&receiver, recv_allocator.get(), plan,
                                   std::vector<int64_t>{0}, deadline));
   RouteSessionLookups(receiver, recv_session);
   ABSL_ASSERT_OK(recv_session->Start());
 
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> send_session,
+      std::shared_ptr<KVTransferSession> send_session,
       CreateReshardSendSession(&sender, send_allocator.get(),
                                std::vector<int64_t>{0}, /*parallelism=*/1,
                                deadline, plan));
@@ -1196,7 +1197,7 @@ TEST(ReshardSendSessionTest, FullHostMirrorStagesPoolsInPlace) {
   (*plan.mutable_shard_push_schedules())[0].mutable_entries(0)->set_dst_peer(
       peer);
   TF_ASSERT_OK_AND_ASSIGN(
-      std::shared_ptr<TransferSession> session,
+      std::shared_ptr<KVTransferSession> session,
       CreateReshardSendSession(
           &sender, allocator.get(), std::vector<int64_t>{0},
           /*parallelism=*/1,

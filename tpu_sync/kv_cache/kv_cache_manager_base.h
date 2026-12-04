@@ -42,6 +42,7 @@
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
 #include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
@@ -156,9 +157,9 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // pool-reshard / plan lifecycle events without inheriting from
   // KVCacheManagerBase.
   struct TransferEventHooks {
-    // Returns the active transfer session registered under |uuid|, or
+    // Returns the active KV transfer session registered under |uuid|, or
     // kNotFound when no session holds it.
-    std::function<absl::StatusOr<std::shared_ptr<TransferSession>>(
+    std::function<absl::StatusOr<std::shared_ptr<KVTransferSession>>(
         uint64_t uuid)>
         get_session;
   };
@@ -923,6 +924,9 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
       size_t storage_idx, uint64_t uuid) const;
 
   HostBufferAllocator host_allocator_ = nullptr;
+
+  absl::StatusOr<std::shared_ptr<KVTransferSession>> GetKVSession(
+      uint64_t uuid) const;
 
   absl::StatusOr<std::shared_ptr<const TransferPlan>> GetTransferPlan(
       uint64_t uuid) const;

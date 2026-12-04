@@ -150,6 +150,7 @@ cc_library(
         ":shard_push_entry",
         ":tiling_utils",
         ":weight_receive_session",
+        ":weight_transfer_spec",
         ":weight_version",
         "//tpu_sync/common:cancel_scope",
         "//tpu_sync/common:trace",
@@ -438,11 +439,52 @@ py_test(
 )
 
 cc_library(
+    name = "weight_transfer_spec",
+    hdrs = ["weight_transfer_spec.h"],
+    features = ["-use_header_modules"],
+    deps = ["//tpu_sync/rpc:raiden_service_cc_proto"],
+)
+
+cc_library(
+    name = "weight_transfer_controller_client",
+    srcs = ["weight_transfer_controller_client.cc"],
+    hdrs = ["weight_transfer_controller_client.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "weight_transfer_controller_client_test",
+    srcs = ["weight_transfer_controller_client_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "weight_receive_session",
     srcs = ["weight_receive_session.cc"],
     hdrs = ["weight_receive_session.h"],
     features = ["-use_header_modules"],
     deps = [
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -457,7 +499,6 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
-        "@com_google_absl//absl/types:optional",
         "@com_google_absl//absl/types:span",
         "@xla//xla/tsl/concurrency:future",
     ],
@@ -469,6 +510,8 @@ cc_test(
     features = ["-use_header_modules"],
     deps = [
         ":weight_receive_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -510,7 +553,6 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
-        "@com_google_absl//absl/types:optional",
         "@com_google_absl//absl/types:span",
         "@xla//xla/tsl/concurrency:future",
     ],
@@ -523,6 +565,8 @@ cc_test(
     deps = [
         ":weight_receive_session",
         ":weight_send_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -573,6 +617,8 @@ cc_test(
         ":weight_grpc_transport_delegate",
         ":weight_receive_session",
         ":weight_send_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",
@@ -585,6 +631,91 @@ cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "weight_transfer_session_manager",
+    srcs = ["weight_transfer_session_manager.cc"],
+    hdrs = ["weight_transfer_session_manager.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_grpc_transport_delegate",
+        ":weight_receive_session",
+        ":weight_send_session",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_spec",
+        "//tpu_sync/transport:transfer_session",
+        "//tpu_sync/weight_sync/lib:grpc_transport_client",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:optional",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_test(
+    name = "weight_transfer_session_manager_test",
+    srcs = ["weight_transfer_session_manager_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_grpc_transport_delegate",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_session_manager",
+        ":weight_transfer_spec",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/transport:transfer_session",
+        "//tpu_sync/weight_sync/lib:grpc_transport_client",
+        "//tpu_sync/weight_sync/lib:grpc_transport_service",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_library(
+    name = "weight_bundle_registry",
+    srcs = ["weight_bundle_registry.cc"],
+    hdrs = ["weight_bundle_registry.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/random",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:optional",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "weight_bundle_registry_test",
+    srcs = ["weight_bundle_registry_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_bundle_registry",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:optional",
         "@com_google_googletest//:gtest_main",
     ],
 )

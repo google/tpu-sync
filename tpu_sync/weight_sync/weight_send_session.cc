@@ -36,7 +36,6 @@
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -585,11 +584,6 @@ tsl::Future<> WeightSendSession::GetDataReadyFuture(
                      major_dimension_idx)));
   }
   return tsl::Future<>(absl::OkStatus());
-}
-
-absl::optional<std::shared_ptr<const ::tpu_raiden::TransferPlan>>
-WeightSendSession::plan() const {
-  return absl::nullopt;
 }
 
 std::chrono::steady_clock::time_point WeightSendSession::deadline() const {

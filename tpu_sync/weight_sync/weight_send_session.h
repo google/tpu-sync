@@ -25,7 +25,6 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -96,8 +95,6 @@ class WeightSendSession : public ::tpu_raiden::TransferSession {
                               absl::Span<const int> minor_dimension_indices,
                               absl::Span<const int> shard_ids) override;
   tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) override;
-  absl::optional<std::shared_ptr<const ::tpu_raiden::TransferPlan>> plan()
-      const override;
   std::chrono::steady_clock::time_point deadline() const override;
 
  protected:

@@ -117,11 +117,11 @@ cc_test(
     deps = [
         ":kv_cache_manager_base",
         ":kv_cache_manager_with_transfer",
+        ":kv_transfer_session",
         ":pool_layout",
         ":transfer_plan",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:block_transport_delegate",
-        "//tpu_sync/transport:transfer_session",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
@@ -152,6 +152,16 @@ cc_test(
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/tsl/platform:statusor",
+    ],
+)
+
+cc_library(
+    name = "kv_transfer_session",
+    hdrs = ["kv_transfer_session.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//tpu_sync/transport:transfer_session",
+        "@com_google_absl//absl/types:optional",
     ],
 )
 
@@ -218,6 +228,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":host_meminfo",
+        ":kv_transfer_session",
         ":logical_block_manager",
         ":pool_layout",
         ":transfer_plan",
@@ -318,6 +329,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":kv_cache_manager_base",
+        ":kv_transfer_session",
         ":pool_layout",
         ":staging_manager",
         ":transfer_plan",
@@ -339,7 +351,6 @@ cc_library(
         "//tpu_sync/transport:block_transport",
         "//tpu_sync/transport:block_transport_session",
         "//tpu_sync/transport:peer_endpoint",
-        "//tpu_sync/transport:transfer_session",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
@@ -407,6 +418,7 @@ cc_test(
     deps = [
         ":kv_cache_manager_base",
         ":kv_cache_manager_with_transfer",
+        ":kv_transfer_session",
         ":pool_layout",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/fault_injection:hooks",
@@ -445,12 +457,12 @@ cc_test(
     deps = [
         ":kv_cache_manager_base",
         ":kv_cache_manager_with_transfer",
+        ":kv_transfer_session",
         ":pool_layout",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:staging_arena",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:block_transport_delegate",
-        "//tpu_sync/transport:transfer_session",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
@@ -478,6 +490,7 @@ cc_test(
     deps = [
         ":kv_cache_manager_base",
         ":kv_cache_manager_with_transfer",
+        ":kv_transfer_session",
         ":pool_layout",
         ":transfer_plan",
         "//tpu_sync/core:raw_transfer_core",
@@ -539,6 +552,7 @@ cc_test(
     deps = [
         ":kv_cache_manager_base",
         ":kv_cache_manager_with_transfer",
+        ":kv_transfer_session",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:staging_arena",
         "//tpu_sync/transport:block_transport",

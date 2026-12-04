@@ -48,6 +48,7 @@
 #include "tpu_sync/fault_injection/fault_injector.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/reshard_send_session.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -138,7 +139,7 @@ class TestManager : public KVCacheManagerWithTransfer {
   }
   absl::Status AddPoolReshardSend(const StartTransferRequest& plan,
                                   absl::Span<const int64_t> src_block_ids) {
-    absl::StatusOr<std::shared_ptr<TransferSession>> session =
+    absl::StatusOr<std::shared_ptr<KVTransferSession>> session =
         CreateReshardSendSession(base(), staging_allocator_.get(),
                                  src_block_ids,
                                  /*parallelism=*/1, DeadlineFromNow(), plan);
@@ -146,7 +147,7 @@ class TestManager : public KVCacheManagerWithTransfer {
       return session.status();
     }
     absl::MutexLock lock(mu_);
-    std::shared_ptr<TransferSession> send_session = *std::move(session);
+    std::shared_ptr<KVTransferSession> send_session = *std::move(session);
     sessions_[plan.uuid()] = SessionEntry{send_session, plan.req_id(),
                                           SessionRole::kPoolReshardSend};
     NoteSubPlanRegisteredLocked(plan.req_id(), send_session,

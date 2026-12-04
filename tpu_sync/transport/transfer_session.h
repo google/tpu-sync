@@ -17,19 +17,15 @@
 
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
-#include <memory>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 
 namespace tpu_raiden {
 
-class TransferPlan;
-
-// Base interface for producer and consumer KV-cache transfer sessions.
+// Base interface for producer and consumer transfer sessions.
 //
 // Implementations are thread-safe and synchronize session lifecycle state
 // internally.
@@ -104,10 +100,6 @@ class TransferSession {
   // up or whose staging was released) returns an already-OK future.
   // Thread-safe.
   virtual tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) = 0;
-
-  // Returns the session's active transfer plan, or absl::nullopt if this
-  // session is planless or done.
-  virtual absl::optional<std::shared_ptr<const TransferPlan>> plan() const = 0;
 
   // Returns the session's completion deadline, or
   // std::chrono::steady_clock::time_point::max() if the session tracks no

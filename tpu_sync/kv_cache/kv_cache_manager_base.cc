@@ -72,6 +72,7 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/kv_cache/host_meminfo.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
@@ -2898,18 +2899,25 @@ bool KVCacheManagerBase::AcceptsPlanlessExplicitPush(uint64_t uuid) const {
   return HasActivePlan(uuid);
 }
 
-absl::StatusOr<std::shared_ptr<TransferSession>> KVCacheManagerBase::GetSession(
-    uint64_t uuid) const {
+absl::StatusOr<std::shared_ptr<KVTransferSession>>
+KVCacheManagerBase::GetKVSession(uint64_t uuid) const {
   if (transfer_hooks_.get_session) {
     return transfer_hooks_.get_session(uuid);
   }
   return absl::NotFoundError(absl::StrCat("Session ", uuid, " not found"));
 }
 
+absl::StatusOr<std::shared_ptr<TransferSession>> KVCacheManagerBase::GetSession(
+    uint64_t uuid) const {
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<KVTransferSession> session,
+                        GetKVSession(uuid));
+  return session;
+}
+
 absl::StatusOr<std::shared_ptr<const TransferPlan>>
 KVCacheManagerBase::GetTransferPlan(uint64_t uuid) const {
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<TransferSession> session,
-                        GetSession(uuid));
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<KVTransferSession> session,
+                        GetKVSession(uuid));
   absl::optional<std::shared_ptr<const TransferPlan>> plan = session->plan();
   if (!plan.has_value()) {
     return absl::NotFoundError(
@@ -3223,14 +3231,14 @@ KVCacheManagerBase::GetBlockChunks(size_t layer_idx, size_t shard_idx,
                                    int64_t sender_node_id,
                                    absl::string_view peer, int64_t src_block_id,
                                    int64_t dst_block_id) {
-  std::shared_ptr<TransferSession> session;
+  std::shared_ptr<KVTransferSession> session;
   std::shared_ptr<const TransferPlan> plan;
   if (uuid != 0) {
-    absl::StatusOr<std::shared_ptr<TransferSession>> session_or =
-        GetSession(uuid);
-    if (session_or.ok()) {
-      session = *std::move(session_or);
-    } else if (!absl::IsNotFound(session_or.status())) {
+    absl::StatusOr<std::shared_ptr<KVTransferSession>> session_lookup =
+        GetKVSession(uuid);
+    if (session_lookup.ok()) {
+      session = *std::move(session_lookup);
+    } else if (!absl::IsNotFound(session_lookup.status())) {
       return {};
     }
     if (session != nullptr) {

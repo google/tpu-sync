@@ -47,13 +47,13 @@
 #include "tpu_sync/core/utils.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/staging_manager.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/telemetry/metrics_api.h"
 #include "tpu_sync/telemetry/metrics_backend.h"
-#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 
@@ -66,7 +66,7 @@ namespace {
 //
 // Thread-safe: all mutable session state is synchronized via internal |mu_|.
 class ReshardReceiveSession final
-    : public TransferSession,
+    : public KVTransferSession,
       public std::enable_shared_from_this<ReshardReceiveSession> {
  public:
   // Built only by CreateReshardReceiveSession(), which validates the plan
@@ -551,7 +551,7 @@ absl::Status ReshardReceiveSession::ValidateReceiverCoverage(
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::shared_ptr<TransferSession>> CreateReshardReceiveSession(
+absl::StatusOr<std::shared_ptr<KVTransferSession>> CreateReshardReceiveSession(
     kv_cache::KVCacheManagerBase* base,
     StagingBlockAllocator* absl_nullable staging_allocator,
     const ::tpu_sync::rpc::StartTransferRequest& plan,

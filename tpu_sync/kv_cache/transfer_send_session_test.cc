@@ -42,6 +42,7 @@
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/kv_transfer_session.h"
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/peer_endpoint.h"
 #include "tpu_sync/transport/transfer_session.h"
@@ -392,7 +393,9 @@ TEST(TransferSendSessionTest, SendSessionImplementsTransferSessionInterface) {
       &base, allocator.get(), /*uuid=*/42, /*block_ids=*/{0, 1},
       /*deadline=*/expected_deadline, /*register_start=*/now);
   TransferSession* base_session = session.get();
+  KVTransferSession* kv_session = session.get();
   EXPECT_EQ(base_session->deadline(), expected_deadline);
+  EXPECT_EQ(kv_session->plan(), std::nullopt);
 
   session->ValidateAndBeginPull({0, 1}, now);
   session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{0, 1},

@@ -80,7 +80,8 @@ ReshardService::ReshardService(const Options& options)
   registry_ = std::make_unique<RequestBlockRegistry>(
       directory_.get(), options.request_registry_ttl_s, std::move(clock));
   coordinator_ = std::make_unique<ReshardCoordinator>(
-      directory_.get(), registry_.get(), client_, delivery_);
+      directory_.get(), registry_.get(), client_, delivery_,
+      options.chain_budget);
 }
 
 ReshardService::~ReshardService() { StopServer(); }
@@ -116,6 +117,10 @@ absl::Status ReshardService::StartServer() {
 }
 
 void ReshardService::StopServer() {
+  // A coordination runs its whole sub-transfer chain on its handler thread,
+  // and the server waits for its handlers: tell the coordinator first, so
+  // that wait ends with the sub-transfer in flight, not with the chain.
+  coordinator_->Shutdown();
   if (server_ != nullptr) server_->Stop();
 }
 

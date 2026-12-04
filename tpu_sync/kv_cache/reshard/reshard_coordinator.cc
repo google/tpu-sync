@@ -28,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
@@ -307,23 +309,19 @@ tpu_sync::rpc::ControlRequest BuildStartTransferControlRequest(
 ReshardCoordinator::ReshardCoordinator(WorkUnitDirectory* directory,
                                        RequestBlockRegistry* registry,
                                        ControlPipeClient* client,
-                                       WorkerDelivery delivery)
+                                       WorkerDelivery delivery,
+                                       absl::Duration chain_budget)
     : directory_(directory),
       registry_(registry),
       client_(client),
-      delivery_(delivery) {}
-
-ReshardCoordinator::~ReshardCoordinator() {
-  stopping_.store(true);
-  std::vector<std::pair<std::shared_ptr<ChainContext>, std::thread>> chains;
-  {
-    absl::MutexLock lock(chains_mu_);
-    chains.swap(chains_);
-  }
-  for (auto& [ctx, thread] : chains) {
-    if (thread.joinable()) thread.join();
-  }
+      delivery_(delivery),
+      chain_budget_(chain_budget) {
+  CHECK(chain_budget_ > absl::ZeroDuration())
+      << "chain_budget must be positive, got "
+      << absl::FormatDuration(chain_budget_);
 }
+
+void ReshardCoordinator::Shutdown() { stopping_.store(true); }
 
 // Everything a request's sub-transfers share: the decoded request, the
 // metadata fetched once for the whole chain, the request uuid (registry
@@ -339,7 +337,8 @@ struct ReshardCoordinator::ChainContext {
   std::vector<int64_t> tag_starts;
   std::vector<int64_t> tag_counts;
   int64_t controller_start_ns = 0;
-  std::atomic<bool> finished{false};
+  // MonotonicNs() after which the chain is not extended (chain_budget_).
+  int64_t chain_deadline_ns = 0;
 };
 
 absl::StatusOr<std::vector<tpu_sync::rpc::RegisterWorkUnitRequest>>
@@ -537,25 +536,27 @@ absl::Status ReshardCoordinator::StartPoolReshard(const PoolReshardArgs& args,
   {
     absl::MutexLock lock(status_mu_);
     transfer_status_[args.req_id] = Status::kInProgress;
+    ++calls_in_flight_;
   }
-  bool chain_started = false;
+  bool chain_failed = false;
   absl::Status status =
-      ExecutePoolReshard(args, &chain_started, rollback ? released : nullptr);
-  // A chained request stays kInProgress until its chain thread has run the
-  // remaining sub-transfers; that thread records the final status.
-  if (!chain_started) {
+      ExecutePoolReshard(args, &chain_failed, rollback ? released : nullptr);
+  // A chained request stays kInProgress until its last sub-transfer has been
+  // dispatched, which is also when this call returns.
+  {
     absl::MutexLock lock(status_mu_);
     transfer_status_[args.req_id] =
-        status.ok() ? Status::kCompleted : Status::kFailed;
+        (status.ok() && !chain_failed) ? Status::kCompleted : Status::kFailed;
+    --calls_in_flight_;
   }
   if (status.ok()) *released = false;
   return status;
 }
 
 absl::Status ReshardCoordinator::ExecutePoolReshard(const PoolReshardArgs& args,
-                                                    bool* chain_started,
+                                                    bool* chain_failed,
                                                     bool* released) {
-  *chain_started = false;
+  *chain_failed = false;
   if (!args.is_sender) {
     return absl::InvalidArgumentError(
         "Pool reshard coordination must target the source controller: "
@@ -603,6 +604,10 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(const PoolReshardArgs& args,
   ctx->claim_owner = claim_owner;
   ctx->chain = *std::move(chain);
   ctx->controller_start_ns = controller_start_ns;
+  // absl::Time arithmetic saturates, so the deadline of an infinite (or huge)
+  // budget is the int64 maximum instead of a sum wrapped into the past.
+  ctx->chain_deadline_ns = absl::ToUnixNanos(
+      absl::FromUnixNanos(controller_start_ns) + chain_budget_);
   if (ctx->chain.count > 1) {
     // Chained requests have validated per-tag counts (PlanSubTransfers).
     std::vector<int64_t> counts = args.dst_block_counts;
@@ -619,72 +624,49 @@ absl::Status ReshardCoordinator::ExecutePoolReshard(const PoolReshardArgs& args,
 
   absl::Status first = RunSubPlan(ctx, 0, released);
   if (!first.ok()) return first;
-  if (ctx->chain.count > 1) {
-    *chain_started = true;
-    StartChain(ctx);
-  } else {
-    ctx->finished.store(true);
+  if (ctx->chain.count == 1) return absl::OkStatus();
+
+  // The rest of the chain runs before the call returns (see the class
+  // comment). A failure from here on does not fail the call: sub-transfer 0
+  // is dispatched, so the request settles through its receivers' and
+  // senders' sub-plan chain deadline.
+  for (int32_t index = 1; index < ctx->chain.count; ++index) {
+    if (stopping_.load()) {
+      LOG(WARNING) << "Pool reshard sub-transfer chain for req_id="
+                   << args.req_id << " abandoned at sub-plan " << index
+                   << " of " << ctx->chain.count
+                   << ": coordinator shutting down";
+      *chain_failed = true;
+      break;
+    }
+    if (MonotonicNs() >= ctx->chain_deadline_ns) {
+      LOG(ERROR) << "Pool reshard sub-transfer chain for req_id=" << args.req_id
+                 << " uuid=" << ctx->uuid << " abandoned at sub-plan " << index
+                 << " of " << ctx->chain.count << ": its budget of "
+                 << absl::FormatDuration(chain_budget_) << " is spent";
+      *chain_failed = true;
+      break;
+    }
+    absl::Status status = RunSubPlan(ctx, index);
+    if (!status.ok()) {
+      LOG(ERROR) << "Pool reshard sub-transfer " << index << " of "
+                 << ctx->chain.count << " failed for req_id=" << args.req_id
+                 << " uuid=" << ctx->uuid << ": " << status
+                 << " (the request's receivers and senders settle through "
+                    "their sub-plan chain deadline)";
+      *chain_failed = true;
+      break;
+    }
   }
   return absl::OkStatus();
 }
 
-void ReshardCoordinator::ReapFinishedChainsLocked() {
-  for (auto it = chains_.begin(); it != chains_.end();) {
-    if (it->first->finished.load()) {
-      if (it->second.joinable()) it->second.join();
-      it = chains_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void ReshardCoordinator::StartChain(std::shared_ptr<ChainContext> ctx) {
-  absl::MutexLock lock(chains_mu_);
-  ReapFinishedChainsLocked();
-  std::shared_ptr<ChainContext> shared = ctx;
-  std::thread thread([this, shared]() {
-    bool ok = true;
-    for (int32_t index = 1; index < shared->chain.count; ++index) {
-      if (stopping_.load()) {
-        LOG(WARNING) << "Pool reshard sub-transfer chain for req_id="
-                     << shared->args.req_id << " abandoned at sub-plan "
-                     << index << " of " << shared->chain.count
-                     << ": coordinator shutting down";
-        ok = false;
-        break;
-      }
-      absl::Status status = RunSubPlan(shared, index);
-      if (!status.ok()) {
-        LOG(ERROR) << "Pool reshard sub-transfer " << index << " of "
-                   << shared->chain.count << " failed for req_id="
-                   << shared->args.req_id << " uuid=" << shared->uuid << ": "
-                   << status
-                   << " (the request's receivers and senders settle through "
-                      "their sub-plan chain deadline)";
-        ok = false;
-        break;
-      }
-    }
-    {
-      absl::MutexLock status_lock(status_mu_);
-      transfer_status_[shared->args.req_id] =
-          ok ? Status::kCompleted : Status::kFailed;
-    }
-    shared->finished.store(true);
-  });
-  chains_.emplace_back(std::move(ctx), std::move(thread));
-}
-
 void ReshardCoordinator::WaitForSubTransferChains() {
-  std::vector<std::pair<std::shared_ptr<ChainContext>, std::thread>> chains;
-  {
-    absl::MutexLock lock(chains_mu_);
-    chains.swap(chains_);
-  }
-  for (auto& [ctx, thread] : chains) {
-    if (thread.joinable()) thread.join();
-  }
+  absl::MutexLock lock(status_mu_);
+  auto no_call_running = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(status_mu_) {
+    return calls_in_flight_ == 0;
+  };
+  status_mu_.Await(absl::Condition(&no_call_running));
 }
 
 namespace {
@@ -863,7 +845,7 @@ absl::Status ReshardCoordinator::RunSubPlan(
       for (size_t i = 0; i < plan.dst_units.size(); ++i) {
         if (armed[i]) continue;
         if (attempt + 1 < attempts && ArmRefusedForBusyStaging(arm_status[i]) &&
-            !stopping_.load()) {
+            !stopping_.load() && MonotonicNs() < ctx->chain_deadline_ns) {
           retry = true;
           continue;
         }

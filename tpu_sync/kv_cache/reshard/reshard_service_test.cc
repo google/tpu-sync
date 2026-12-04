@@ -14,7 +14,13 @@
 
 #include "tpu_sync/kv_cache/reshard/reshard_service.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +30,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>  // NOLINT(build/c++11)
 #include <utility>
 #include <vector>
 
@@ -38,6 +45,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
@@ -62,6 +70,7 @@ namespace kv_cache {
 namespace reshard {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -302,13 +311,31 @@ class FakeTransport final : public ControlPipeClient {
   }
 };
 
+// How long a test waits for the worker calls it expects before failing.
+constexpr absl::Duration kWorkerCallTimeout = absl::Seconds(30);
+// How long a test watches a coordination that must still be running.
+constexpr absl::Duration kStillRunningWindow = absl::Milliseconds(200);
+// A chain budget that a test spends by holding one arm for longer.
+constexpr absl::Duration kShortChainBudget = absl::Seconds(1);
+// How long and how often a test probes a stopping server for refused connects.
+constexpr absl::Duration kConnectionRefusedTimeout = absl::Seconds(30);
+constexpr absl::Duration kConnectionProbeInterval = absl::Milliseconds(10);
+
 class ReshardStackTest : public ::testing::Test {
  protected:
   ReshardStackTest() {
+    RebuildService([](ReshardService::Options&) {});
+  }
+
+  // Replaces the service with one built from the fixture's options as
+  // changed by `adjust`. Call before registering anything.
+  void RebuildService(
+      const std::function<void(ReshardService::Options&)>& adjust) {
     ReshardService::Options options;
     options.port = 0;
     options.client = &transport_;
     options.clock = [this]() { return now_; };
+    adjust(options);
     service_ = std::make_unique<ReshardService>(options);
   }
 
@@ -772,9 +799,16 @@ class ReshardStackTest : public ::testing::Test {
     return HandleController(req.SerializeAsString());
   }
 
-  // Waits for the request's chained sub-transfers (the first one runs inside
-  // the coordination RPC; the rest on a coordinator thread).
-  void WaitForChains() { service_->coordinator()->WaitForSubTransferChains(); }
+  // Blocks until the transport has recorded `count` worker calls; a held call
+  // (HoldAfterCalls) is recorded before it blocks. False on a timeout.
+  bool AwaitWorkerCalls(size_t count) {
+    absl::MutexLock lock(transport_.mu_);
+    auto recorded = [this, count]() {
+      return transport_.calls_.size() >= count;
+    };
+    return transport_.mu_.AwaitWithTimeout(absl::Condition(&recorded),
+                                           kWorkerCallTimeout);
+  }
 
   // Parses worker call `index` as a START_TRANSFER control request.
   tpu_sync::rpc::StartTransferRequest WorkerStartTransfer(size_t index) {
@@ -1236,7 +1270,6 @@ TEST_F(ReshardStackTest, WindowedRequestChainsOneSubTransferPerWindow) {
       Coordinate("req-win", 60, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
                  /*num_dst=*/1, /*dst_window=*/{1});
   ASSERT_TRUE(resp.success()) << resp.message();
-  WaitForChains();
 
   // Per sub-transfer: one arm plus the one sender owning that page.
   ASSERT_EQ(transport_.calls_.size(), 8u);
@@ -1308,7 +1341,6 @@ TEST_F(ReshardStackTest, WindowClipsStraddlingSpansAtWindowBoundaries) {
       Coordinate("req-win2", 61, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
                  /*num_dst=*/1, /*dst_window=*/{3});
   ASSERT_TRUE(resp.success()) << resp.message();
-  WaitForChains();
 
   // Sub-transfer 0: arm + two senders; sub-transfer 1: arm + rank 1 only.
   ASSERT_EQ(transport_.calls_.size(), 5u);
@@ -1385,7 +1417,6 @@ TEST_F(ReshardStackTest, WindowComposesWithPrefixClip) {
       Coordinate("req-win3", 62, 2, {8, 9, 10}, /*dst_skip=*/{1024},
                  /*num_dst=*/1, /*dst_window=*/{2});
   ASSERT_TRUE(resp.success()) << resp.message();
-  WaitForChains();
 
   ASSERT_EQ(transport_.calls_.size(), 5u);
   const tpu_sync::rpc::StartTransferRequest arm0 = WorkerStartTransfer(0);
@@ -1424,7 +1455,6 @@ TEST_F(ReshardStackTest, ChainedArmRetriesWhileReceiverStagingIsBusy) {
       Coordinate("req-win4", 63, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
                  /*num_dst=*/1, /*dst_window=*/{2});
   ASSERT_TRUE(resp.success()) << resp.message();
-  WaitForChains();
 
   // Sub-transfer 0 (pages 7, 8 = rank 0's pages): arm + rank 0's dispatch.
   // Sub-transfer 1: 2 refused arms, the accepted arm, then rank 1's
@@ -1440,28 +1470,322 @@ TEST_F(ReshardStackTest, ChainedArmRetriesWhileReceiverStagingIsBusy) {
             ReshardCoordinator::Status::kCompleted);
 }
 
-TEST_F(ReshardStackTest, ChainedRequestStaysInProgressUntilTheChainEnds) {
+TEST_F(ReshardStackTest, ChainedCoordinationReturnsAfterTheLastSubTransfer) {
   RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
                    /*num_blocks=*/16);
   RegisterTwoPagesPerRank("req-win6", 65);
-  // Hold the second sub-transfer's arm: the coordination RPC returns after
-  // sub-transfer 0, while sub-transfer 1 is still on the chain thread.
+  // Hold the arm of the second and last sub-transfer: the coordination RPC
+  // must stay open until that receiver is armed and its sender dispatched.
   absl::Notification release;
   transport_.HoldAfterCalls("10.0.0.2:9600", /*after_calls=*/1, &release);
-  absl::Cleanup release_on_exit = [&release] {
+  tpu_sync::rpc::ControllerResponse resp;
+  absl::Notification returned;
+  std::thread coordination([this, &resp, &returned] {
+    resp = Coordinate("req-win6", 65, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                      /*num_dst=*/1, /*dst_window=*/{2});
+    returned.Notify();
+  });
+  absl::Cleanup join_coordination = [&release, &coordination] {
     if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
   };
-  tpu_sync::rpc::ControllerResponse resp =
-      Coordinate("req-win6", 65, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
-                 /*num_dst=*/1, /*dst_window=*/{2});
-  ASSERT_TRUE(resp.success()) << resp.message();
+
+  // Sub-transfer 0's arm and dispatch, then the held arm of sub-transfer 1.
+  ASSERT_TRUE(AwaitWorkerCalls(3));
+  EXPECT_FALSE(returned.WaitForNotificationWithTimeout(kStillRunningWindow));
   EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win6"),
             ReshardCoordinator::Status::kInProgress);
 
   release.Notify();
-  WaitForChains();
+  coordination.join();
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // The held arm went through and sub-transfer 1 was dispatched.
+  EXPECT_EQ(transport_.calls_.size(), 4u);
   EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win6"),
             ReshardCoordinator::Status::kCompleted);
+}
+
+// The shape the deadlock needs: a chain whose sub-transfers each arm two
+// destination units (TP2 head shards). The RPC stays open until both units
+// of the last sub-transfer are armed and its sender is dispatched.
+TEST_F(ReshardStackTest,
+       ChainedCoordinationArmsEveryDestinationBeforeReturning) {
+  RegisterShardedPair();
+  RegisterHeadSplitPages("req-win8", 67);
+  // A one-page window: sub-transfer 0 moves page 7 (rank 0), sub-transfer 1
+  // page 9 (rank 1). Hold destination 1's arm of sub-transfer 1.
+  absl::Notification release;
+  transport_.HoldAfterCalls("10.0.0.2:9601", /*after_calls=*/1, &release);
+  tpu_sync::rpc::ControllerResponse resp;
+  absl::Notification returned;
+  std::thread coordination([this, &resp, &returned] {
+    resp = Coordinate("req-win8", 67, 2, {7, 9}, /*dst_skip=*/{},
+                      /*num_dst=*/2, /*dst_window=*/{1});
+    returned.Notify();
+  });
+  absl::Cleanup join_coordination = [&release, &coordination] {
+    if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
+  };
+
+  // Sub-transfer 0: two arms and rank 0's dispatch. Sub-transfer 1: both
+  // arms recorded, destination 1's still held.
+  ASSERT_TRUE(AwaitWorkerCalls(5));
+  EXPECT_FALSE(returned.WaitForNotificationWithTimeout(kStillRunningWindow));
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win8"),
+            ReshardCoordinator::Status::kInProgress);
+
+  release.Notify();
+  coordination.join();
+  ASSERT_TRUE(resp.success()) << resp.message();
+  ASSERT_EQ(transport_.calls_.size(), 6u);
+  for (size_t i : {size_t{3}, size_t{4}}) {
+    EXPECT_EQ(WorkerStartTransfer(i).sub_plan_index(), 1);
+    EXPECT_FALSE(WorkerStartTransfer(i).is_sender());
+  }
+  EXPECT_EQ(transport_.calls_[5].first, "10.0.0.1:9102");
+  EXPECT_TRUE(WorkerStartTransfer(5).is_sender());
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win8"),
+            ReshardCoordinator::Status::kCompleted);
+}
+
+TEST_F(ReshardStackTest, WaitingForChainsWaitsForACoordinationOnAnotherThread) {
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RegisterTwoPagesPerRank("req-win11", 70);
+  absl::Notification release;
+  transport_.HoldAfterCalls("10.0.0.2:9600", /*after_calls=*/1, &release);
+  std::thread coordination([this] {
+    EXPECT_TRUE(Coordinate("req-win11", 70, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                           /*num_dst=*/1, /*dst_window=*/{2})
+                    .success());
+  });
+  absl::Notification waited;
+  std::thread waiter;
+  absl::Cleanup join_threads = [&release, &coordination, &waiter] {
+    if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
+    if (waiter.joinable()) waiter.join();
+  };
+
+  // The coordination is on sub-transfer 1's held arm before the wait starts.
+  ASSERT_TRUE(AwaitWorkerCalls(3));
+  waiter = std::thread([this, &waited] {
+    service_->coordinator()->WaitForSubTransferChains();
+    waited.Notify();
+  });
+  EXPECT_FALSE(waited.WaitForNotificationWithTimeout(kStillRunningWindow));
+  release.Notify();
+  waiter.join();
+  // The wait ends after the final status is recorded, not before.
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win11"),
+            ReshardCoordinator::Status::kCompleted);
+}
+
+// True once nothing accepts a TCP connection on 127.0.0.1:`port`.
+bool AwaitConnectionRefused(int port) {
+  const absl::Time deadline = absl::Now() + kConnectionRefusedTimeout;
+  while (absl::Now() < deadline) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int rc =
+        connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    const int connect_errno = errno;
+    close(fd);
+    if (rc != 0 && connect_errno == ECONNREFUSED) return true;
+    absl::SleepFor(kConnectionProbeInterval);
+  }
+  return false;
+}
+
+// StopServer() must stop the chain before it waits for the server's request
+// handlers: the coordination served over TCP finishes the sub-transfer it is
+// on and returns, so the shutdown waits for one sub-transfer, not the chain.
+TEST_F(ReshardStackTest,
+       StoppingTheServerEndsAChainAfterItsCurrentSubTransfer) {
+  RebuildService([](ReshardService::Options& options) {
+    options.backend_type = ControlPipeBackendType::kTcp;
+  });
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RegisterTwoPagesPerRank("req-win7", 66);
+  ABSL_ASSERT_OK(service_->StartServer());
+  std::unique_ptr<ControlPipeClient> client =
+      CreateReshardControlPipeClient(ControlPipeBackendType::kTcp);
+  ReshardClient reshard_client(absl::StrCat("127.0.0.1:", service_->port()),
+                               client.get());
+  StartTransferArgs args;
+  args.src_units = {Unit(0), Unit(1)};
+  args.dst_units = {DstUnit(0)};
+  args.req_id = "req-win7";
+  args.uuid = 66;
+  args.use_block_chunks = true;
+  args.dst_mem_type = tpu_sync::rpc::MEMORY_TYPE_HBM;
+  args.has_dst_device_block_ids = true;
+  args.dst_device_block_ids = {7, 8, 9, 10};
+  args.has_transfer_pool_tags = true;
+  args.transfer_pool_tags = {"fa"};
+  // A one-page window makes four sub-transfers. Hold the second one's arm.
+  args.dst_window_blocks = {1};
+  absl::Notification release;
+  transport_.HoldAfterCalls("10.0.0.2:9600", /*after_calls=*/1, &release);
+  absl::StatusOr<bool> started;
+  std::thread coordination(
+      [&] { started = reshard_client.StartTransfer(args); });
+  std::thread stopper;
+  absl::Cleanup join_threads = [&release, &coordination, &stopper] {
+    if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
+    if (stopper.joinable()) stopper.join();
+  };
+
+  ASSERT_TRUE(AwaitWorkerCalls(3));
+  stopper = std::thread([this] { service_->StopServer(); });
+  // The server has begun stopping; release the held arm only now.
+  ASSERT_TRUE(AwaitConnectionRefused(service_->port()));
+  release.Notify();
+  stopper.join();
+  coordination.join();
+
+  // The first sub-transfer was dispatched, so the coordination succeeded; the
+  // abandoned chain shows in the transfer status.
+  ASSERT_THAT(started, IsOkAndHolds(true));
+  // Sub-transfers 0 and 1: an arm and a dispatch each.
+  ASSERT_EQ(transport_.calls_.size(), 4u);
+  EXPECT_EQ(WorkerStartTransfer(2).sub_plan_index(), 1);
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win7"),
+            ReshardCoordinator::Status::kFailed);
+}
+
+TEST_F(ReshardStackTest, ShutdownStopsReArmingABusyReceiver) {
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RegisterTwoPagesPerRank("req-win9", 68);
+  // Sub-transfer 1's first arm is held, then refused as busy; every later
+  // arm would be refused too.
+  transport_.RefuseArmsBusy("10.0.0.2:9600", /*after_calls=*/1, /*times=*/12);
+  absl::Notification release;
+  transport_.HoldAfterCalls("10.0.0.2:9600", /*after_calls=*/1, &release);
+  tpu_sync::rpc::ControllerResponse resp;
+  std::thread coordination([this, &resp] {
+    resp = Coordinate("req-win9", 68, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                      /*num_dst=*/1, /*dst_window=*/{2});
+  });
+  absl::Cleanup join_coordination = [&release, &coordination] {
+    if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
+  };
+
+  ASSERT_TRUE(AwaitWorkerCalls(3));
+  service_->coordinator()->Shutdown();
+  release.Notify();
+  coordination.join();
+
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // The refused arm is not retried.
+  EXPECT_EQ(transport_.calls_.size(), 3u);
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win9"),
+            ReshardCoordinator::Status::kFailed);
+}
+
+TEST_F(ReshardStackTest, ChainStopsWhenItsBudgetIsSpent) {
+  RebuildService([](ReshardService::Options& options) {
+    options.chain_budget = kShortChainBudget;
+  });
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RegisterTwoPagesPerRank("req-win10", 69);
+  // A one-page window makes four sub-transfers. The second one's arm is held
+  // past the budget, so the chain stops after that sub-transfer.
+  absl::Notification release;
+  transport_.HoldAfterCalls("10.0.0.2:9600", /*after_calls=*/1, &release);
+  tpu_sync::rpc::ControllerResponse resp;
+  std::thread coordination([this, &resp] {
+    resp = Coordinate("req-win10", 69, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                      /*num_dst=*/1, /*dst_window=*/{1});
+  });
+  absl::Cleanup join_coordination = [&release, &coordination] {
+    if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
+  };
+
+  ASSERT_TRUE(AwaitWorkerCalls(3));
+  absl::SleepFor(kShortChainBudget);
+  release.Notify();
+  coordination.join();
+
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // Sub-transfers 0 and 1: an arm and a dispatch each; nothing after.
+  ASSERT_EQ(transport_.calls_.size(), 4u);
+  EXPECT_EQ(WorkerStartTransfer(2).sub_plan_index(), 1);
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win10"),
+            ReshardCoordinator::Status::kFailed);
+}
+
+TEST_F(ReshardStackTest, BusyReArmsStopWhenTheChainBudgetIsSpent) {
+  RebuildService([](ReshardService::Options& options) {
+    options.chain_budget = kShortChainBudget;
+  });
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RegisterTwoPagesPerRank("req-win12", 71);
+  // Sub-transfer 1's first arm is held past the budget, then refused as
+  // busy; every later arm would be refused too.
+  transport_.RefuseArmsBusy("10.0.0.2:9600", /*after_calls=*/1, /*times=*/12);
+  absl::Notification release;
+  transport_.HoldAfterCalls("10.0.0.2:9600", /*after_calls=*/1, &release);
+  tpu_sync::rpc::ControllerResponse resp;
+  std::thread coordination([this, &resp] {
+    resp = Coordinate("req-win12", 71, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                      /*num_dst=*/1, /*dst_window=*/{2});
+  });
+  absl::Cleanup join_coordination = [&release, &coordination] {
+    if (!release.HasBeenNotified()) release.Notify();
+    if (coordination.joinable()) coordination.join();
+  };
+
+  ASSERT_TRUE(AwaitWorkerCalls(3));
+  absl::SleepFor(kShortChainBudget);
+  release.Notify();
+  coordination.join();
+
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // The refused arm is not retried.
+  EXPECT_EQ(transport_.calls_.size(), 3u);
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win12"),
+            ReshardCoordinator::Status::kFailed);
+}
+
+// An infinite budget never runs out: its deadline must saturate rather than
+// wrap into the past, which would stop every chain at sub-transfer 1.
+TEST_F(ReshardStackTest, AnInfiniteChainBudgetNeverStopsTheChain) {
+  RebuildService([](ReshardService::Options& options) {
+    options.chain_budget = absl::InfiniteDuration();
+  });
+  RegisterAllUnits(/*num_src=*/2, /*live=*/1024, /*stride=*/1024,
+                   /*num_blocks=*/16);
+  RegisterTwoPagesPerRank("req-win13", 72);
+  tpu_sync::rpc::ControllerResponse resp =
+      Coordinate("req-win13", 72, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
+                 /*num_dst=*/1, /*dst_window=*/{1});
+  ASSERT_TRUE(resp.success()) << resp.message();
+  // Four sub-transfers, an arm and a dispatch each.
+  EXPECT_EQ(transport_.calls_.size(), 8u);
+  EXPECT_EQ(service_->coordinator()->GetTransferStatus("req-win13"),
+            ReshardCoordinator::Status::kCompleted);
+}
+
+TEST(ReshardCoordinatorDeathTest, NonPositiveChainBudgetIsRejected) {
+  auto construct = [](absl::Duration budget) {
+    ReshardCoordinator(/*directory=*/nullptr, /*registry=*/nullptr,
+                       /*client=*/nullptr, WorkerDelivery{}, budget);
+  };
+  EXPECT_DEATH(construct(absl::ZeroDuration()), "must be positive, got 0");
+  EXPECT_DEATH(construct(absl::Seconds(-1)), "must be positive, got -1s");
 }
 
 TEST_F(ReshardStackTest, ChainedArmFailureMarksTheTransferFailed) {
@@ -1475,7 +1799,6 @@ TEST_F(ReshardStackTest, ChainedArmFailureMarksTheTransferFailed) {
       Coordinate("req-win5", 64, 2, {7, 8, 9, 10}, /*dst_skip=*/{},
                  /*num_dst=*/1, /*dst_window=*/{2});
   ASSERT_TRUE(resp.success()) << resp.message();
-  WaitForChains();
 
   // Sub-transfer 0: arm + rank 0's dispatch; sub-transfer 1: the refused
   // arm and nothing after it.

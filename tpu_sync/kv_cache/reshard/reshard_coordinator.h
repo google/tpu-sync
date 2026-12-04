@@ -21,14 +21,13 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>  // NOLINT(build/c++11)
-#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/raiden_id.h"
 #include "tpu_sync/kv_cache/reshard/pool_reshard_planner.h"
@@ -130,19 +129,33 @@ int64_t SubPlanUuid(int64_t uuid, int32_t index);
 // senders in parallel → milestone JSON on stderr.
 //
 // A request whose tags exceed their bounded-staging windows is executed as a
-// chain of sub-transfers: the first one runs inline exactly like a whole
-// request (the RPC returns once its senders are dispatched); the rest run in
-// destination order on a coordinator thread, each armed (the receivers'
-// staging leases pace the chain) and dispatched like the first, all under
-// the request's single registry claim.
+// chain of sub-transfers, in destination order and all under the request's
+// single registry claim, each armed (the receivers' staging leases pace the
+// chain) and dispatched like a whole request. The whole chain runs inline, so
+// the RPC returns where it does for a whole request: once the senders of the
+// last sub-transfer are dispatched. It must not return earlier: a multi-rank
+// consumer submits one request at a time so that no two requests arm its
+// units concurrently, since each arm takes a bounded-staging lease per unit
+// and two requests arming the units in different orders can each hold the
+// lease the other waits for. It must also answer before the consumer stops
+// waiting for it, so a chain is extended only within `chain_budget`, counted
+// from the start of the call: once that runs out, no further sub-transfer is
+// started and no busy receiver is re-armed.
 class ReshardCoordinator {
  public:
+  // The consumer gives a coordination 300 s, connect retries (10 s by default)
+  // included (ReshardClient's call timeout). A sub-transfer started just
+  // before the budget runs out still arms and dispatches, each bounded by the
+  // 60 s worker RPC timeout with framed delivery: the call then ends within
+  // 290 s of its start, 300 s with the retries. Controller delivery's dispatch
+  // has no deadline of its own, so there the budget bounds the common case.
+  static constexpr absl::Duration kDefaultChainBudget = absl::Seconds(170);
+
+  // `chain_budget` must be positive (CHECKed); an infinite one never runs out.
   ReshardCoordinator(WorkUnitDirectory* directory,
                      RequestBlockRegistry* registry, ControlPipeClient* client,
-                     WorkerDelivery delivery = WorkerDelivery{});
-  // Joins every sub-transfer chain still running (a chain checks for
-  // shutdown between sub-transfers).
-  ~ReshardCoordinator();
+                     WorkerDelivery delivery = WorkerDelivery{},
+                     absl::Duration chain_budget = kDefaultChainBudget);
 
   // GetTransferStatusResponse::Status values.
   enum class Status : int {
@@ -155,22 +168,34 @@ class ReshardCoordinator {
   // With TPU_RAIDEN_ROLLBACK_FAILED_TRANSFERS set, a failed call cancels the
   // receivers it prepared. `*released` is then true when the failed call left
   // no receive on any destination unit.
+  //
+  // A chained request returns once its last sub-transfer is dispatched; when
+  // its budget runs out first (or on Shutdown), it ends the sub-transfer it is
+  // on, re-arming no busy receiver, and starts no other. A failure after the
+  // first sub-transfer was dispatched (such a cut, too) does not fail the
+  // call: the transfer status reads kFailed, and the request's running
+  // receivers and senders settle through their sub-plan chain deadline.
   absl::Status StartPoolReshard(const PoolReshardArgs& args, bool* released);
 
   Status GetTransferStatus(const std::string& req_id) const;
 
-  // Blocks until every sub-transfer chain started so far has finished
-  // (tests; a chain ends by completing or by failing a sub-transfer).
+  // Stops extending sub-transfer chains, as a spent budget does (see
+  // StartPoolReshard). For the owner's shutdown, which waits for the calls in
+  // flight.
+  void Shutdown();
+
+  // Blocks until no StartPoolReshard call (chain included) is running and each
+  // has set its final transfer status. For tests coordinating from threads.
   void WaitForSubTransferChains();
 
  private:
   struct ChainContext;
 
-  // Sets `*chain_started` when the request continues as a sub-transfer
-  // chain on a coordinator thread; that thread then owns the request's
-  // final transfer status. `released`: see RunSubPlan.
+  // Runs every sub-transfer of the request, in order. Sets `*chain_failed`
+  // when one after the first failed or was not started (Shutdown, spent
+  // budget); see StartPoolReshard. `released`: see RunSubPlan.
   absl::Status ExecutePoolReshard(const PoolReshardArgs& args,
-                                  bool* chain_started, bool* released);
+                                  bool* chain_failed, bool* released);
 
   // Plans, arms and dispatches sub-transfer `index` of `ctx`'s request and
   // emits its milestone event. Sub-transfer 0 abandons the request's claim
@@ -187,12 +212,6 @@ class ReshardCoordinator {
   bool CancelUnits(const PoolReshardPlan& plan,
                    const std::vector<RaidenId>& units, bool is_sender);
 
-  // Runs sub-transfers 1..count-1 of `ctx` on a coordinator thread, which
-  // sets the request's transfer status to kCompleted once every sub-transfer
-  // has been dispatched, or kFailed at the first failure or on shutdown.
-  void StartChain(std::shared_ptr<ChainContext> ctx);
-  void ReapFinishedChainsLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(chains_mu_);
-
   // GET_METADATA against the destination controller (dst_controller_address
   // path), recorded shape-identical to Python's _query_remote_metadata.
   absl::StatusOr<std::vector<tpu_sync::rpc::RegisterWorkUnitRequest>>
@@ -207,14 +226,15 @@ class ReshardCoordinator {
   RequestBlockRegistry* registry_;
   ControlPipeClient* client_;
   WorkerDelivery delivery_;
+  const absl::Duration chain_budget_;
 
   mutable absl::Mutex status_mu_;
   std::map<std::string, Status> transfer_status_ ABSL_GUARDED_BY(status_mu_);
+  // StartPoolReshard calls between setting kInProgress and their final status.
+  int calls_in_flight_ ABSL_GUARDED_BY(status_mu_) = 0;
 
+  // Set by Shutdown().
   std::atomic<bool> stopping_{false};
-  absl::Mutex chains_mu_;
-  std::vector<std::pair<std::shared_ptr<ChainContext>, std::thread>>
-      chains_ ABSL_GUARDED_BY(chains_mu_);
 };
 
 }  // namespace reshard

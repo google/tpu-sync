@@ -23,6 +23,7 @@
 
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
@@ -51,6 +52,9 @@ class ReshardService {
     std::optional<ControlPipeBackendType> backend_type = std::nullopt;
     RequestBlockRegistry::Clock clock;  // defaults to steady_clock seconds
     WorkerDelivery delivery = WorkerDelivery{};
+    // How long a coordination may extend its sub-transfer chain (see
+    // ReshardCoordinator). Shortened by unit tests.
+    absl::Duration chain_budget = ReshardCoordinator::kDefaultChainBudget;
   };
 
   explicit ReshardService(const Options& options);
@@ -68,7 +72,12 @@ class ReshardService {
   // Legacy raw frame fallback (raw request body in, raw response body out).
   std::string HandleFrame(const std::string& request_bytes);
 
-  // ControlPipeServer hosting (sidecar mode).
+  // ControlPipeServer hosting (sidecar mode). StopServer() also stops chain
+  // extension (ReshardCoordinator::Shutdown), so the coordinations it waits
+  // for end with the sub-transfer they are on. A chained coordination holds
+  // its request handler for the whole chain: the TCP server (the default) and
+  // the gRPC server serve other requests on other threads meanwhile, but the
+  // ZMQ server, which gets no executor here, serves one request at a time.
   absl::Status StartServer();
   void StopServer();
   int port() const;

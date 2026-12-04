@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -44,6 +46,7 @@
 #include "xla/future.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
+#include "xla/shape.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
@@ -55,6 +58,9 @@
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
 #include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/weight_sync/delta/segment_format.h"
+#include "tpu_sync/weight_sync/delta/segment_reader.h"
+#include "tpu_sync/weight_sync/delta/tiling/tiled_index_mapper.h"
 #include "tpu_sync/weight_sync/weight_version.h"
 
 namespace tpu_sync {
@@ -112,6 +118,65 @@ struct WeightSyncMetrics {
 
   uint64_t d2h_call_count = 0;
   uint64_t push_resharded_call_count = 0;
+
+  // Number of elements applied by the most recent completed DELTA round
+  // (0 for FULL rounds or when delta sync is off).
+  uint64_t last_delta_applied_elements = 0;
+  // Time spent validating delta segments, applying patches to host staging, and
+  // executing patched-layer H2D copies in the most recent completed DELTA round
+  // (0.0 for FULL rounds):
+  // - With auto_h2d=true: cumulative per-layer max-shard work time (sum across
+  //   patched layers, not wall-clock span), since layers run concurrently and
+  //   overlap with network receive.
+  // - With auto_h2d=false: wall-clock span of the round's validation and apply
+  //   phases, with `last_delta_h2d_ms == 0.0` (H2D runs via explicit H2d()).
+  double last_delta_validate_ms = 0.0;
+  double last_delta_apply_ms = 0.0;
+  double last_delta_h2d_ms = 0.0;
+};
+
+// Delta sync settings of one delta-encoded weight layer; see DeltaSyncOptions.
+struct DeltaLayerOptions {
+  // Index of the weight layer whose changes arrive as patches.
+  size_t weight_layer_idx = 0;
+  // Number of entries each patch segment can hold. Must be positive and equal
+  // to the sender's.
+  uint32_t patch_capacity = 0;
+  // Shape of the whole (unsharded) tensor.
+  std::vector<int64_t> global_dimensions;
+  // Number of shards the sender splits each dimension of the tensor into. The
+  // sender produces one patch segment per shard, so every dimension must be
+  // divisible by its shard count.
+  std::vector<int64_t> sender_shards_per_dimension;
+  // For each local shard, in shard order, the slice of the tensor it holds.
+  // Each must be a union of whole sender shards.
+  std::vector<delta::tiling::ElementBox> shard_boxes;
+};
+
+// Turns on delta weight sync for a receiving synchronizer. A sender may then
+// send, instead of a delta-encoded weight layer, a patch layer that holds the
+// elements that changed since the generation the receiver's host staging
+// buffer holds; the receiver applies it to that buffer and copies the layer to
+// device.
+//
+// One patch layer is appended after all weight layers for each entry of
+// `layers`, in order, so weight layer indices do not change. Patch layers have
+// host staging only and no device buffer. An empty `layers` turns delta sync
+// off.
+struct DeltaSyncOptions {
+  // In strictly ascending order of weight_layer_idx.
+  std::vector<DeltaLayerOptions> layers;
+};
+
+// Describes one patch layer of a synchronizer created with DeltaSyncOptions.
+struct DeltaPatchLayerInfo {
+  size_t patch_layer_idx = 0;
+  size_t weight_layer_idx = 0;
+  uint32_t patch_capacity = 0;
+  // Size of one patch segment in 32-bit words.
+  uint64_t segment_words = 0;
+  // Number of segments in the patch-layer staging buffer of each local shard.
+  std::vector<size_t> segments_per_shard;
 };
 
 class WeightSynchronizerListener;
@@ -166,6 +231,23 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       std::optional<std::string> bind_ip = std::nullopt,
       std::vector<std::string> layer_names = {}, bool auto_h2d = false);
 
+  // As Create() for device buffers, with delta sync turned on as described by
+  // `delta` (see DeltaSyncOptions). `layer_names`, when given, names the weight
+  // layers only. Also returns InvalidArgument if `delta` is malformed: it names
+  // a layer that does not exist or is not ascending, a capacity is 0, a
+  // delta-encoded layer does not have 1-byte or 2-byte elements, or a shard box
+  // does not match its device buffer's shape or is not a union of equal sender
+  // shards.
+  static absl::StatusOr<std::unique_ptr<WeightSynchronizerBase>>
+  CreateWithDelta(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+      const DeltaSyncOptions& delta,
+      std::optional<int> local_port = std::nullopt,
+      bool unsafe_skip_buffer_lock = false, int parallelism = 1,
+      std::optional<int> listener_port = std::nullopt,
+      std::optional<std::string> bind_ip = std::nullopt,
+      std::vector<std::string> layer_names = {}, bool auto_h2d = false);
+
   // Creates a CPU-only synchronizer (no device buffers) for remote workers and
   // mock E2E testing, with `slice_byte_size` bytes per layer. Returns
   // ResourceExhausted if a host staging buffer cannot be allocated.
@@ -201,6 +283,30 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // restarted worker gets a distinct ID; compared only for equality, never
   // interpreted as a timestamp or ordered.
   int64_t incarnation_id() const { return incarnation_id_; }
+
+  // Number of weight layers. Layers at or above this index are the patch
+  // layers of delta sync; without delta sync it equals num_layers().
+  size_t num_weight_layers() const { return num_weight_layers_; }
+
+  // True if this synchronizer was created with delta sync turned on.
+  bool delta_enabled() const { return !delta_layers_.empty(); }
+
+  // Returns the patch layers, in layer order. Empty without delta sync.
+  std::vector<DeltaPatchLayerInfo> delta_patch_layers() const;
+
+  // Returns the generation (the uuid of the transfer) whose weights the host
+  // staging buffers of weight layer `layer_idx` hold completely, or 0 if that
+  // is not known: nothing was received yet, a receive is in progress or
+  // failed, or a D2H overwrote the buffers. Only maintained with delta sync
+  // turned on; otherwise always 0.
+  uint64_t StagingGeneration(size_t layer_idx) const
+      ABSL_LOCKS_EXCLUDED(staging_state_mu_);
+
+  // Returns true if the host staging buffers of weight layer `layer_idx` hold
+  // the layer in device layout (as tiled on arrival or relayed pre-tiled), and
+  // false if they hold it in logical row-major order.
+  bool StagingHoldsDeviceLayout(size_t layer_idx) const
+      ABSL_LOCKS_EXCLUDED(staging_state_mu_);
 
   ~WeightSynchronizerBase() override;
 
@@ -304,11 +410,17 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Returns the list of layer names associated with the weight synchronizer.
   const std::vector<std::string>& layer_names() const { return layer_names_; }
 
-  // Copies all layers from host staging buffers to device. Must not be called
-  // from receive callbacks or shard-pool tasks.
+  // Copies all weight layers from host staging buffers to device (host-only
+  // delta patch layers are skipped). Must not be called from receive callbacks
+  // or shard-pool tasks since it may block on tiling or patching scheduled
+  // there.
   //
   // - Legacy mode (`version` unset): schedules the copy asynchronously using
-  //   `uuid`'s tiling state.
+  //   `uuid`'s tiling state, waiting on in-flight in-place tiling
+  //   (`HOST_TILING_MODE_ON_ARRIVAL` / `HOST_TILING_MODE_PRE_TILED`) and any
+  //   armed delta patch application (in any tiling mode; when `auto_h2d=true`,
+  //   waits until the overlapped copy finishes), returning any validation,
+  //   apply, or cancellation error.
   // - Versioned mode (`version` set, `uuid == 0`): pins the committed staged
   //   `version`, copies using its recorded tiling mode, waits until the copy
   //   finishes, and returns a ready future (does not commit or run H2D hooks).
@@ -319,7 +431,6 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   absl::StatusOr<raiden::PjRtCopyFuture> H2d(
       uint64_t uuid = 0, std::optional<WeightVersion> version = std::nullopt)
       ABSL_LOCKS_EXCLUDED(receive_state_mu_);
-
   // Tiles the host staging buffers of `layer_idx` into device layout and
   // copies the tiled bytes back into the same host buffers. No-op for shards
   // without tiled layouts or when skip_tiling is set for `layer_idx` under
@@ -396,6 +507,15 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   }
   size_t GetPipelineGroupSize() const;
 
+  // Marks layers `[first_patch_layer, num_layers())` as delta patch layers on a
+  // sender-only synchronizer (such as JAX FFI) constructed via Create() rather
+  // than CreateWithDelta(). Enables variable-length short-send clamping in
+  // PushWeightsResharded() for those layers.
+  void SetPatchLayers(size_t first_patch_layer) {
+    first_sender_patch_layer_.store(first_patch_layer,
+                                    std::memory_order_release);
+  }
+
   // Block-push completion. Counts the shards reported for `uuid` and runs the
   // auto H2D (which copies every layer and shard) only once the count reaches
   // num_shards(); see block_push_shards_.
@@ -420,6 +540,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
                                    uint64_t uuid = 0) override;
   absl::Status OnDataReceived(uint64_t uuid = 0) override;
 
+  // Blocks until the transfer `uuid` (or, for 0, any transfer) has completed.
+  // With delta sync turned on, returns the error of a transfer that failed,
+  // for example because a patch was rejected; layers rejected during validation
+  // keep their prior generation, while layers whose staging was overwritten or
+  // mutated hold no known generation (0) and must be sent in full.
   virtual absl::Status WaitForTransferCompletion(uint64_t uuid = 0);
   virtual void DrainPendingH2d();
 
@@ -475,10 +600,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // pushes are refused) and waits until active read pins and earlier receive
   // sessions drain before calling Start(). A prepare (or waiting joiner) for a
   // receive that already committed gets FailedPrecondition.
-  // HOST_TILING_MODE_ON_ARRIVAL and engines with auto_h2d or H2D hooks get
-  // Unimplemented (versioned receives stage host memory only; call
-  // H2d(/*uuid=*/0, version) to copy to device). Returns once the session is
-  // ready to accept pushes (does not wait for transfer data to arrive).
+  // HOST_TILING_MODE_ON_ARRIVAL and engines with auto_h2d, H2D hooks, or delta
+  // weight sync enabled get Unimplemented (versioned receives stage host memory
+  // only; call H2d(/*uuid=*/0, version) to copy to device). Returns once the
+  // session is ready to accept pushes (does not wait for transfer data to
+  // arrive).
   //
   // A synchronizer runs either V1 legacy transfers or versioned receives: do
   // not mix legacy host-staging writers (D2H, legacy pushes, TileLayer, direct
@@ -537,7 +663,7 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
       const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
       std::optional<int> local_port, int parallelism,
       std::optional<std::string> bind_ip, std::vector<std::string> layer_names,
-      bool auto_h2d);
+      bool auto_h2d, size_t num_patch_layers = 0);
   // CPU-only variant; follow with InitHostBuffers().
   WeightSynchronizerBase(
       size_t num_layers, size_t num_shards,
@@ -554,7 +680,7 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   absl::Status InitDeviceBuffers(
       const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
       const std::optional<std::vector<const uint8_t*>>& external_host_ptrs,
-      std::optional<int> listener_port);
+      std::optional<int> listener_port, const DeltaSyncOptions& delta = {});
   // Allocates one host staging buffer per shard sized by `slice_byte_sizes`
   // (falling back to slice_byte_size() for missing entries). Starts the
   // listener on `listener_port` when set.
@@ -609,6 +735,79 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // on `listener_port` when set, creates the auto-H2D pool and per-shard
   // scratchpads, and records the initial host-buffer occupancy metric.
   void FinishInit(std::optional<int> listener_port);
+
+  // One local shard of a patch layer.
+  struct DeltaShardPlan {
+    // The slice of the tensor the weight shard holds.
+    delta::tiling::ElementBox destination_box;
+    // The sender shard each segment of the patch buffer was encoded from, in
+    // buffer order.
+    std::vector<delta::tiling::ElementBox> source_boxes;
+  };
+  // One patch layer and the weight layer it patches.
+  struct DeltaPatchLayer {
+    size_t weight_layer_idx = 0;
+    size_t patch_layer_idx = 0;
+    delta::SegmentLayout segment_layout;
+    std::vector<int64_t> global_dimensions;
+    // Indexed by local shard.
+    std::vector<DeltaShardPlan> shards;
+  };
+  // Validated segments, index mappers, and staging layout for one local shard
+  // of a patch layer.
+  struct ValidatedDeltaShard {
+    std::optional<delta::tiling::StagingLayout> layout;
+    std::vector<delta::ValidatedSegment> segments;
+    std::vector<delta::tiling::TiledIndexMapper> mappers;
+  };
+
+  // Validates `delta` against `layer_buffers`, fills delta_layers_ and appends
+  // one host-only layer per patch layer to `layers`.
+  absl::Status InitDeltaLayers(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+      const DeltaSyncOptions& delta, std::vector<LayerInfoBase>& layers);
+
+  // Validates all segments of `patch` for local `shard_idx` against
+  // `base_generation` and `uuid` without mutating host staging.
+  absl::StatusOr<ValidatedDeltaShard> ValidateDeltaShard(
+      const DeltaPatchLayer& patch, size_t shard_idx, const xla::Shape& shape,
+      uint64_t uuid, uint64_t base_generation,
+      delta::tiling::StagingFormat format) const;
+  // Applies previously validated segments for `shard_idx` to its weight host
+  // staging buffer and returns the number of elements written.
+  absl::StatusOr<uint64_t> ApplyValidatedDeltaShard(
+      const DeltaPatchLayer& patch, size_t shard_idx,
+      const ValidatedDeltaShard& validated);
+
+  // Body of OnDataReceived(), which records its failure for waiters.
+  absl::Status OnDataReceivedInternal(uint64_t uuid);
+  // Makes WaitForTransferCompletion(uuid) return `status`.
+  void RecordTransferFailure(uint64_t uuid, const absl::Status& status)
+      ABSL_LOCKS_EXCLUDED(completed_transfers_mu_);
+  // True if receiver `uuid` was armed with chunks for a patch layer.
+  bool IsDeltaRound(uint64_t uuid) ABSL_LOCKS_EXCLUDED(pending_h2d_mu_);
+  // Completes a host-only (auto_h2d=false) DELTA round whose layers
+  // `received_layers` are all in host staging: validates every segment of every
+  // received patch layer against the generation its weight layer's staging
+  // holds, applies them all in place, and records `uuid` as the generation of
+  // those layers. The caller's explicit H2d() copies staging to device. If
+  // validation fails, nothing has been modified. After an apply failure the
+  // affected layers hold no known generation.
+  absl::Status ApplyDeltaRound(uint64_t uuid,
+                               const std::vector<size_t>& received_layers)
+      ABSL_LOCKS_EXCLUDED(staging_state_mu_, buffer_holds_mu_);
+  // Runs fn(0) ... fn(count - 1) on this thread and helper tasks queued on the
+  // H2D pool, blocking until all queued helpers have run. Returns the first
+  // error; items not yet started are then skipped.
+  absl::Status RunInParallel(
+      size_t count, absl::FunctionRef<absl::Status(size_t)> fn);
+  // Records `generation` as what the staging of `layers` holds; patch layers
+  // in `layers` are ignored.
+  void SetStagingGeneration(absl::Span<const size_t> layers,
+                            uint64_t generation)
+      ABSL_LOCKS_EXCLUDED(staging_state_mu_);
+  void SetStagingDeviceLayout(size_t layer_idx, bool device_layout)
+      ABSL_LOCKS_EXCLUDED(staging_state_mu_);
 
   // True if RegisterH2dStartHook() or RegisterH2dEndHook() has been called.
   bool HasH2dHooks() const ABSL_LOCKS_EXCLUDED(h2d_hook_mu_);
@@ -677,6 +876,22 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     absl::Status status_ ABSL_GUARDED_BY(mu_);
   };
 
+  // Per-round shared runtime state for overlapped delta apply+H2D under
+  // auto_h2d=true. Held via shared_ptr so per-layer tasks and OnReady callbacks
+  // never dangle even if a round fails or is drained.
+  struct DeltaRoundRuntime {
+    std::atomic<bool> aborted{false};
+    std::atomic<uint64_t> applied_elements{0};
+    // Cumulative per-layer work time in microseconds (sum across patched
+    // layers, not wall-clock span).
+    std::atomic<int64_t> validate_us{0};
+    std::atomic<int64_t> apply_us{0};
+    std::atomic<int64_t> h2d_us{0};
+    // Set during RegisterExpectedLayerChunksLocal if a round illegally arms
+    // both a weight layer and its patch layer.
+    absl::Status conflict_status;
+  };
+
   struct PendingH2dState {
     // Number of layers with a non-zero expected chunk count, set by
     // RegisterExpectedLayerChunksLocal. OnDataReceived waits until
@@ -691,14 +906,55 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     // takes each one and sets it once the layer is ready for a raw H2D;
     // signals still here when the uuid is dropped are cancelled.
     absl::flat_hash_map<size_t, std::shared_ptr<LayerTileReady>> tile_ready;
+    // Per-weight-layer patch-application signals created when a patch layer is
+    // armed (in any tiling mode), keyed by weight layer index. Set once patch
+    // validation/application (and overlapped copy under auto_h2d=true) settles;
+    // signals still here when the uuid is dropped are cancelled.
+    absl::flat_hash_map<size_t, std::shared_ptr<LayerTileReady>> patch_applied;
+    // True if the uuid was armed with chunks for a patch layer.
+    bool delta_round = false;
+    // All layers armed with non-zero expected chunks for this uuid (persists
+    // across tree-broadcast re-arms to detect weight+patch conflicts).
+    absl::flat_hash_set<size_t> armed_layers;
+    // Non-null for delta rounds; shared with per-layer overlapped apply tasks.
+    std::shared_ptr<DeltaRoundRuntime> delta_runtime;
   };
 
+  struct TakenPendingH2d {
+    absl::flat_hash_map<size_t,
+                        std::future<absl::StatusOr<raiden::PjRtCopyFuture>>>
+        layer_futures;
+    absl::flat_hash_map<size_t, std::shared_ptr<LayerTileReady>> patch_applied;
+    bool delta_round = false;
+    std::shared_ptr<DeltaRoundRuntime> delta_runtime;
+  };
+
+  // Checks whether `state.armed_layers` carries both a weight layer and its
+  // patch layer; if so, records `conflict_status` and marks the round aborted.
+  void CheckDeltaLayerConflictLocked(uint64_t uuid, PendingH2dState& state)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(pending_h2d_mu_);
+
   // Blocks until every expected layer of `uuid` has scheduled its future via
-  // OnLayerDataReceived, then removes and returns those futures.
-  absl::flat_hash_map<size_t,
-                      std::future<absl::StatusOr<raiden::PjRtCopyFuture>>>
-  TakeLayerFuturesWhenScheduled(uint64_t uuid)
+  // OnLayerDataReceived, then removes and returns those futures and delta
+  // runtime state.
+  TakenPendingH2d TakeLayerFuturesWhenScheduled(uint64_t uuid)
       ABSL_LOCKS_EXCLUDED(pending_h2d_mu_);
+
+  // Validates, applies, and issues H2D for a single arrived patch layer on
+  // shard_pool_ (under auto_h2d=true), overlapping with network receive of
+  // remaining layers. Never holds mutexes across .Await(). `runtime` must be
+  // non-null; `patch_ready` (when non-null) is set when the async copy settles.
+  absl::StatusOr<raiden::PjRtCopyFuture> ApplyDeltaPatchLayerOnArrival(
+      size_t patch_layer_idx, uint64_t uuid,
+      std::shared_ptr<DeltaRoundRuntime> runtime,
+      std::shared_ptr<LayerTileReady> patch_ready);
+
+  // Clamps push tasks for delta patch layers to their active RDLT segment
+  // bytes (trainer 1-segment or PRE_TILED relay N-segment strided v2) after
+  // staging is ready and verified for `uuid`.
+  void ClampPatchLayerPushTasks(
+      size_t layer_idx, uint64_t uuid, bool pre_tiled,
+      std::vector<transport::BufferPushTask>& tasks) const;
 
   // Returns true if skip_tiling is set for `layer_idx` under `uuid`, falling
   // back to the latest stored skip_tiling when `uuid` is unknown.
@@ -713,6 +969,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // host buffers as holding logical-layout bytes.
   void SetLayerTileReady(size_t layer_idx,
                          std::shared_ptr<LayerTileReady> ready)
+      ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
+  // Sets the delta patch-application signal of weight layer `weight_layer_idx`;
+  // nullptr clears any pending signal (e.g. when a FULL round arms the layer).
+  void SetLayerPatchReady(size_t weight_layer_idx,
+                          std::shared_ptr<LayerTileReady> ready)
       ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
   // Marks the host staging buffers of all layers as holding logical-layout
   // bytes, so that the next H2d() tiles them.
@@ -880,6 +1141,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   absl::Mutex tile_ready_mu_;
   std::vector<std::shared_ptr<LayerTileReady>> layer_tile_ready_
       ABSL_GUARDED_BY(tile_ready_mu_);
+  // Per-weight-layer delta patch-application signals (indexed by weight layer).
+  // Kept separate from `layer_tile_ready_` so tiling-mode selection and
+  // PRE_TILED relay release on patch arrival stay independent of host patching.
+  std::vector<std::shared_ptr<LayerTileReady>> layer_patch_ready_
+      ABSL_GUARDED_BY(tile_ready_mu_);
 
   mutable absl::Mutex skip_tiling_mu_;
   absl::flat_hash_map<uint64_t, std::vector<bool>> uuid_to_skip_tiling_
@@ -920,6 +1186,32 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   mutable absl::Mutex completed_transfers_mu_;
   absl::flat_hash_set<uint64_t> completed_transfers_
       ABSL_GUARDED_BY(completed_transfers_mu_);
+  // Transfers in completed_transfers_ that failed, with their error. Only
+  // filled with delta sync turned on.
+  absl::flat_hash_map<uint64_t, absl::Status> failed_transfers_
+      ABSL_GUARDED_BY(completed_transfers_mu_);
+  // Status and uuid of the most recently completed (or failed) transfer,
+  // returned by WaitForTransferCompletion(0) so a later successful round clears
+  // an earlier failure.
+  absl::Status last_completed_transfer_status_
+      ABSL_GUARDED_BY(completed_transfers_mu_);
+  uint64_t last_completed_transfer_uuid_
+      ABSL_GUARDED_BY(completed_transfers_mu_) = 0;
+
+  // Number of weight layers; layers_ holds the patch layers after them.
+  size_t num_weight_layers_ = 0;
+  // First delta patch layer index on a sender-only synchronizer (set via
+  // SetPatchLayers); SIZE_MAX when unset.
+  std::atomic<size_t> first_sender_patch_layer_{
+      std::numeric_limits<size_t>::max()};
+  // The patch layers, in layer order. Not modified after initialization.
+  std::vector<DeltaPatchLayer> delta_layers_;
+  // Leaf mutex guarding the per-layer records of what host staging holds.
+  mutable absl::Mutex staging_state_mu_;
+  // See StagingGeneration(). Indexed by layer.
+  std::vector<uint64_t> staging_generation_ ABSL_GUARDED_BY(staging_state_mu_);
+  // See StagingHoldsDeviceLayout(). Indexed by layer.
+  std::vector<bool> staging_device_layout_ ABSL_GUARDED_BY(staging_state_mu_);
 
   // Number of shards reported by OnBlockShardsReceived per block-push uuid. A
   // routed push delivers a block range over several streams that each carry a
@@ -1039,16 +1331,17 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     std::shared_ptr<const StagedVersion> staged_;
   };
 
-  // Starts the host-to-device copy of every layer of every shard via
+  // Starts the host-to-device copy of every weight layer of every shard via
   // H2dShard(), tiling layer `layer_idx` iff `tile_layer[layer_idx]`
-  // (num_layers_ entries). Shards are tiled and copied concurrently on
-  // `shard_pool_`. If a layer of a shard fails to start, the returned future
-  // fails only once the copies already started for that shard have finished.
+  // (`num_weight_layers_` entries; host-only delta patch layers are skipped).
+  // Shards are tiled and copied concurrently on `shard_pool_`. If a layer of a
+  // shard fails to start, the returned future fails only once the copies
+  // already started for that shard have finished.
   raiden::PjRtCopyFuture ScheduleH2dCopies(std::vector<bool> tile_layer);
 
-  // Resolves the per-layer tiling mask for H2d(), resetting tiling metrics
-  // when no in-place tiling is active and waiting for any in-flight legacy
-  // in-place tiling to finish.
+  // Resolves the per-weight-layer tiling mask for H2d(), resetting tiling
+  // metrics when no in-place tiling is active and waiting for any in-flight
+  // legacy in-place tiling and delta patch application to finish.
   absl::StatusOr<std::vector<bool>> PrepareH2dTiling(
       uint64_t effective_uuid, const StagedVersion* absl_nullable staged);
 

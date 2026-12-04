@@ -160,10 +160,11 @@ absl::Status WeightSynchronizer::BindWeights(
       UnbindWeights();
       return absl::OkStatus();
     }
-    if (layer_buffers.size() != num_layers()) {
+    if (layer_buffers.size() != base_->num_weight_layers()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Layer count mismatch in BindWeights: expected ",
-                       num_layers(), ", got ", layer_buffers.size()));
+                       base_->num_weight_layers(), ", got ",
+                       layer_buffers.size()));
     }
     if (layer_buffers[0].size() != num_shards()) {
       return absl::InvalidArgumentError(

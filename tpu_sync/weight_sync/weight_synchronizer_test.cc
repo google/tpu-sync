@@ -28,7 +28,9 @@
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>  // NOLINT
 #include <utility>
@@ -68,6 +70,7 @@
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 #include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/core/raiden_manager_base.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
@@ -78,6 +81,9 @@
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
 #include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/weight_sync/delta/segment_encoder.h"
+#include "tpu_sync/weight_sync/delta/segment_format.h"
+#include "tpu_sync/weight_sync/tiling_utils.h"
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
 #include "tpu_sync/weight_sync/weight_version.h"
 
@@ -4964,6 +4970,1732 @@ TEST_F(WeightSynchronizerTest,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Delta weight sync, receiving side.
+// ---------------------------------------------------------------------------
+
+// A receiver with two weight layers on the CPU PJRT client:
+// - layer 0, delta-encoded: 1-byte elements, this device's slice
+//   [4, 16, 32] of a tensor [8, 16, 32] that the sender splits into 2 x 4 x 1
+//   shards of [4, 4, 32]; device layout (8,16)(4,1), so staging is tiled.
+// - layer 1, not delta-encoded: F32 [8, 8], device layout (4,4).
+// Layer 2 is the patch layer of layer 0: four segments, one per sender shard
+// of the slice.
+class DeltaReceiver {
+ public:
+  static constexpr size_t kWeightBytes = 4 * 16 * 32;
+  static constexpr size_t kGlobalBytes = 8 * 16 * 32;
+  static constexpr size_t kDenseFloats = 64;
+  static constexpr uint32_t kCapacity = 64;
+  static constexpr size_t kSegments = 4;
+  static constexpr size_t kSourceElements = 4 * 4 * 32;
+  static constexpr size_t kPatchLayer = 2;
+
+  // Null on failure, which is reported as a test failure.
+  static std::unique_ptr<DeltaReceiver> Create(xla::PjRtClient* client,
+                                               bool auto_h2d) {
+    auto receiver = absl::WrapUnique(new DeltaReceiver());
+    absl::StatusOr<xla::PjRtMemorySpace*> memory_space =
+        client->addressable_devices()[0]->default_memory_space();
+    if (!memory_space.ok()) {
+      ADD_FAILURE() << memory_space.status();
+      return nullptr;
+    }
+    std::vector<int8_t> zero_weight(kWeightBytes, 0);
+    std::vector<float> zero_dense(kDenseFloats, 0.0f);
+    absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> weight_buffer =
+        client->BufferFromHostBuffer(
+            zero_weight.data(), xla::PrimitiveType::S8, {4, 16, 32},
+            /*byte_strides=*/std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            /*on_done_with_host_buffer=*/nullptr, *memory_space,
+            /*device_layout=*/nullptr);
+    absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> dense_buffer =
+        client->BufferFromHostBuffer(
+            zero_dense.data(), xla::PrimitiveType::F32, {8, 8},
+            /*byte_strides=*/std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            /*on_done_with_host_buffer=*/nullptr, *memory_space,
+            /*device_layout=*/nullptr);
+    if (!weight_buffer.ok() || !dense_buffer.ok()) {
+      ADD_FAILURE() << weight_buffer.status() << " " << dense_buffer.status();
+      return nullptr;
+    }
+    receiver->weight_buffer_ = *std::move(weight_buffer);
+    receiver->dense_buffer_ = *std::move(dense_buffer);
+    absl::StatusOr<raiden::RaidenBufferHandle> weight_handle =
+        raiden::RaidenBufferHandle::Acquire(receiver->weight_buffer_.get());
+    absl::StatusOr<raiden::RaidenBufferHandle> dense_handle =
+        raiden::RaidenBufferHandle::Acquire(receiver->dense_buffer_.get());
+    if (!weight_handle.ok() || !dense_handle.ok()) {
+      ADD_FAILURE() << weight_handle.status() << " " << dense_handle.status();
+      return nullptr;
+    }
+    weight_handle->shape = WeightShape();
+    dense_handle->shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+        xla::PrimitiveType::F32, {8, 8}, {1, 0}, {xla::Tile({4, 4})});
+    receiver->weight_handle_ = *std::move(weight_handle);
+    receiver->dense_handle_ = *std::move(dense_handle);
+
+    absl::StatusOr<std::unique_ptr<WeightSynchronizerBase>> ws =
+        WeightSynchronizerBase::CreateWithDelta(
+            {{*receiver->weight_handle_}, {*receiver->dense_handle_}},
+            Options(), /*local_port=*/0, /*unsafe_skip_buffer_lock=*/false,
+            /*parallelism=*/4, /*listener_port=*/std::nullopt,
+            /*bind_ip=*/std::nullopt,
+            /*layer_names=*/std::vector<std::string>{}, auto_h2d);
+    if (!ws.ok()) {
+      ADD_FAILURE() << ws.status();
+      return nullptr;
+    }
+    receiver->ws_ = *std::move(ws);
+    return receiver;
+  }
+
+  static xla::Shape WeightShape() {
+    return xla::ShapeUtil::MakeShapeWithDenseLayout(
+        xla::PrimitiveType::S8, {4, 16, 32}, {2, 1, 0},
+        {xla::Tile({8, 16}), xla::Tile({4, 1})});
+  }
+
+  static DeltaSyncOptions Options() {
+    DeltaLayerOptions layer;
+    layer.weight_layer_idx = 0;
+    layer.patch_capacity = kCapacity;
+    layer.global_dimensions = {8, 16, 32};
+    layer.sender_shards_per_dimension = {2, 4, 1};
+    layer.shard_boxes = {{.start = {4, 0, 0}, .size = {4, 16, 32}}};
+    DeltaSyncOptions options;
+    options.layers.push_back(std::move(layer));
+    return options;
+  }
+
+  // This device's slice of `global`, a row-major [8, 16, 32] tensor.
+  static std::vector<uint8_t> DeviceSlice(const std::vector<uint8_t>& global) {
+    return std::vector<uint8_t>(global.begin() + kGlobalBytes / 2,
+                                global.end());
+  }
+
+  // The bytes of sender shard `segment` (0..3) of this device's slice: rows
+  // [4 * segment, 4 * segment + 4) of dimension 1.
+  static std::vector<uint8_t> SenderShard(const std::vector<uint8_t>& global,
+                                          size_t segment) {
+    std::vector<uint8_t> bytes;
+    bytes.reserve(kSourceElements);
+    for (size_t a = 4; a < 8; ++a) {
+      for (size_t b = 4 * segment; b < 4 * segment + 4; ++b) {
+        for (size_t c = 0; c < 32; ++c) {
+          bytes.push_back(global[(a * 16 + b) * 32 + c]);
+        }
+      }
+    }
+    return bytes;
+  }
+
+  // `logical` (this device's slice, row-major) in device layout.
+  static std::vector<uint8_t> Tiled(const std::vector<uint8_t>& logical) {
+    const xla::Shape shape = WeightShape();
+    std::vector<uint8_t> tiled(kWeightBytes, 0);
+    CHECK_OK(TileBuffer(logical.data(), tiled.data(), shape, shape.layout()));
+    return tiled;
+  }
+
+  // Encodes the patches that turn `old_global` into `new_global`, as the
+  // sender's four shards would, into the patch layer's staging.
+  void WritePatches(const std::vector<uint8_t>& old_global,
+                    const std::vector<uint8_t>& new_global,
+                    std::optional<uint64_t> base_generation,
+                    uint64_t new_generation) {
+    absl::StatusOr<delta::SegmentLayout> layout = delta::SegmentLayout::Create(
+        kSourceElements, /*element_size=*/1, kCapacity);
+    ASSERT_OK(layout);
+    absl::StatusOr<absl::Span<uint8_t>> patch_buffer =
+        ws_->GetHostBuffer(kPatchLayer, 0);
+    ASSERT_OK(patch_buffer);
+    ASSERT_EQ(patch_buffer->size(),
+              kSegments * layout->total_words() * sizeof(uint32_t));
+    for (size_t j = 0; j < kSegments; ++j) {
+      std::vector<uint8_t> staging = SenderShard(old_global, j);
+      const std::vector<uint8_t> new_bytes = SenderShard(new_global, j);
+      std::vector<uint32_t> segment(layout->total_words(), 0);
+      ASSERT_OK(delta::EncodeSegment(*layout,
+                                     {.base_generation = base_generation,
+                                      .new_generation = new_generation},
+                                     new_bytes, absl::MakeSpan(staging),
+                                     absl::MakeSpan(segment)));
+      std::memcpy(patch_buffer->data() +
+                      j * layout->total_words() * sizeof(uint32_t),
+                  segment.data(), segment.size() * sizeof(uint32_t));
+    }
+  }
+
+  // The patch layer's staging as 32-bit words.
+  absl::Span<uint32_t> PatchWords() {
+    absl::StatusOr<absl::Span<uint8_t>> bytes =
+        ws_->GetHostBuffer(kPatchLayer, 0);
+    CHECK_OK(bytes);
+    return absl::MakeSpan(reinterpret_cast<uint32_t*>(bytes->data()),
+                          bytes->size() / sizeof(uint32_t));
+  }
+
+  // Delivers a FULL round `uuid`: both weight layers arrive in logical layout
+  // and are handled in `tiling` mode. Returns OnDataReceived()'s status.
+  absl::Status ReceiveFull(uint64_t uuid, const std::vector<uint8_t>& global,
+                           const std::vector<float>& dense,
+                           tpu_sync::rpc::HostTilingMode tiling) {
+    const std::vector<uint8_t> slice = DeviceSlice(global);
+    ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> weight_buf,
+                          ws_->GetHostBuffer(0, 0));
+    ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> dense_buf,
+                          ws_->GetHostBuffer(1, 0));
+    std::memcpy(weight_buf.data(), slice.data(), slice.size());
+    std::memcpy(dense_buf.data(), dense.data(), dense.size() * sizeof(float));
+    tpu_sync::rpc::StartTransferRequest request;
+    request.set_host_tiling_mode(tiling);
+    ws_->StoreSkipTiling(uuid, request);
+    ABSL_RETURN_IF_ERROR(
+        ws_->RegisterExpectedLayerChunks(uuid, {{0, 1}, {1, 1}}));
+    ABSL_RETURN_IF_ERROR(ws_->OnLayerDataReceived(0, uuid));
+    ABSL_RETURN_IF_ERROR(ws_->OnLayerDataReceived(1, uuid));
+    return ws_->OnDataReceived(uuid);
+  }
+
+  // Delivers a DELTA round `uuid`: the patch layer, whose staging the caller
+  // filled, and optionally layer 1 in full. Returns OnDataReceived()'s status.
+  absl::Status ReceiveDelta(uint64_t uuid, const std::vector<float>* dense,
+                            tpu_sync::rpc::HostTilingMode tiling) {
+    absl::flat_hash_map<size_t, uint32_t> counts = {{kPatchLayer, 1}};
+    if (dense != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> dense_buf,
+                            ws_->GetHostBuffer(1, 0));
+      std::memcpy(dense_buf.data(), dense->data(),
+                  dense->size() * sizeof(float));
+      counts[1] = 1;
+    }
+    tpu_sync::rpc::StartTransferRequest request;
+    request.set_host_tiling_mode(tiling);
+    ws_->StoreSkipTiling(uuid, request);
+    ABSL_RETURN_IF_ERROR(ws_->RegisterExpectedLayerChunks(uuid, counts));
+    ABSL_RETURN_IF_ERROR(ws_->OnLayerDataReceived(kPatchLayer, uuid));
+    if (dense != nullptr) {
+      ABSL_RETURN_IF_ERROR(ws_->OnLayerDataReceived(1, uuid));
+    }
+    return ws_->OnDataReceived(uuid);
+  }
+
+  std::vector<uint8_t> WeightStaging() {
+    absl::StatusOr<absl::Span<uint8_t>> bytes = ws_->GetHostBuffer(0, 0);
+    CHECK_OK(bytes);
+    return std::vector<uint8_t>(bytes->begin(), bytes->begin() + kWeightBytes);
+  }
+
+  std::vector<uint8_t> WeightOnDevice() {
+    std::vector<uint8_t> bytes(kWeightBytes, 0xEE);
+    CHECK_OK(
+        weight_handle_->CopyRawDeviceToHost(bytes.data(), 0, kWeightBytes)
+            .Await());
+    return bytes;
+  }
+
+  std::vector<float> DenseOnDevice() {
+    std::vector<float> values(kDenseFloats, -1.0f);
+    CHECK_OK(dense_handle_
+                 ->CopyRawDeviceToHost(values.data(), 0,
+                                       kDenseFloats * sizeof(float))
+                 .Await());
+    return values;
+  }
+
+  WeightSynchronizerBase& ws() { return *ws_; }
+  const raiden::RaidenBufferHandle* weight_handle_for_test() const {
+    return &*weight_handle_;
+  }
+  const raiden::RaidenBufferHandle* dense_handle_for_test() const {
+    return &*dense_handle_;
+  }
+
+ private:
+  DeltaReceiver() = default;
+
+  std::unique_ptr<xla::PjRtBuffer> weight_buffer_;
+  std::unique_ptr<xla::PjRtBuffer> dense_buffer_;
+  std::optional<raiden::RaidenBufferHandle> weight_handle_;
+  std::optional<raiden::RaidenBufferHandle> dense_handle_;
+  std::unique_ptr<WeightSynchronizerBase> ws_;
+};
+
+// A [8, 16, 32] tensor of pseudo-random bytes.
+std::vector<uint8_t> RandomGlobalWeights(uint32_t seed) {
+  std::mt19937 generator(seed);
+  std::vector<uint8_t> bytes(DeltaReceiver::kGlobalBytes);
+  for (uint8_t& byte : bytes) {
+    byte = static_cast<uint8_t>(generator());
+  }
+  return bytes;
+}
+
+// `weights` with `changes` bytes changed, spread over the whole tensor.
+std::vector<uint8_t> ChangeWeights(std::vector<uint8_t> weights, size_t changes,
+                                   uint32_t seed) {
+  std::mt19937 generator(seed);
+  for (size_t i = 0; i < changes; ++i) {
+    weights[generator() % weights.size()] ^=
+        static_cast<uint8_t>(1 + generator() % 255);
+  }
+  return weights;
+}
+
+// [8, 8] floats of the dense layer in logical order, and in the (4,4)-tiled
+// order the device holds them in.
+std::vector<float> DenseValues(float first) {
+  std::vector<float> values(DeltaReceiver::kDenseFloats);
+  std::iota(values.begin(), values.end(), first);
+  return values;
+}
+std::vector<float> DenseTiled(const std::vector<float>& logical) {
+  const xla::Shape shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::PrimitiveType::F32, {8, 8}, {1, 0}, {xla::Tile({4, 4})});
+  std::vector<float> tiled(logical.size());
+  CHECK_OK(TileBuffer(reinterpret_cast<const uint8_t*>(logical.data()),
+                      reinterpret_cast<uint8_t*>(tiled.data()), shape,
+                      shape.layout()));
+  return tiled;
+}
+
+std::unique_ptr<xla::PjRtClient> CpuClient() {
+  absl::StatusOr<std::unique_ptr<xla::PjRtClient>> client =
+      xla::GetXlaPjrtCpuClient(xla::CpuClientOptions());
+  CHECK_OK(client);
+  return *std::move(client);
+}
+
+constexpr tpu_sync::rpc::HostTilingMode kOnArrival =
+    tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL;
+constexpr tpu_sync::rpc::HostTilingMode kDeferred =
+    tpu_sync::rpc::HOST_TILING_MODE_DEFERRED;
+
+TEST_F(WeightSynchronizerTest, DeltaOffLeavesLayersAndRecordsUnchanged) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
+                       WeightSynchronizerBase::Create(
+                           /*num_layers=*/2, /*num_shards=*/1,
+                           /*slice_byte_size=*/4096, /*local_port=*/0,
+                           /*host_blocks_to_allocate=*/1));
+
+  EXPECT_FALSE(ws->delta_enabled());
+  EXPECT_EQ(ws->num_weight_layers(), 2);
+  EXPECT_THAT(ws->delta_patch_layers(), ::testing::IsEmpty());
+  ASSERT_OK(ws->RegisterExpectedLayerChunks(/*uuid=*/5, {{0, 1}, {1, 1}}));
+  ASSERT_OK(ws->OnLayerDataReceived(0, /*uuid=*/5));
+  ASSERT_OK(ws->OnLayerDataReceived(1, /*uuid=*/5));
+  ASSERT_OK(ws->OnDataReceived(/*uuid=*/5));
+  EXPECT_OK(ws->WaitForTransferCompletion(5));
+  EXPECT_EQ(ws->StagingGeneration(0), 0);
+}
+
+TEST_F(WeightSynchronizerTest, DeltaCreateAppendsHostOnlyPatchLayer) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+
+  EXPECT_TRUE(ws.delta_enabled());
+  EXPECT_EQ(ws.num_weight_layers(), 2);
+  EXPECT_EQ(ws.num_layers(), 3);
+  const std::vector<DeltaPatchLayerInfo> patches = ws.delta_patch_layers();
+  ASSERT_THAT(patches, ::testing::SizeIs(1));
+  EXPECT_EQ(patches[0].patch_layer_idx, 2);
+  EXPECT_EQ(patches[0].weight_layer_idx, 0);
+  EXPECT_EQ(patches[0].patch_capacity, DeltaReceiver::kCapacity);
+  // 16 header words, one directory word, and the entries.
+  EXPECT_EQ(patches[0].segment_words, 16 + 1 + DeltaReceiver::kCapacity);
+  EXPECT_THAT(patches[0].segments_per_shard, ::testing::ElementsAre(4));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> patch_buffer,
+                       ws.GetHostBuffer(DeltaReceiver::kPatchLayer, 0));
+  EXPECT_EQ(patch_buffer.size(), 4 * patches[0].segment_words * 4);
+  EXPECT_THAT(ws.layer_names(),
+              ::testing::ElementsAre("weights_0", "weights_1",
+                                     "delta_patch_0"));
+}
+
+TEST_F(WeightSynchronizerTest, DeltaCreateRejectsMalformedOptions) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  // Reuses the receiver's device buffers through fresh handles.
+  auto create = [&](const DeltaSyncOptions& options) {
+    return WeightSynchronizerBase::CreateWithDelta(
+               {{*receiver->weight_handle_for_test()},
+                {*receiver->dense_handle_for_test()}},
+               options, /*local_port=*/0)
+        .status();
+  };
+  DeltaSyncOptions zero_capacity = DeltaReceiver::Options();
+  zero_capacity.layers[0].patch_capacity = 0;
+  DeltaSyncOptions unknown_layer = DeltaReceiver::Options();
+  unknown_layer.layers[0].weight_layer_idx = 2;
+  DeltaSyncOptions repeated_layer = DeltaReceiver::Options();
+  repeated_layer.layers.push_back(repeated_layer.layers[0]);
+  DeltaSyncOptions four_byte_layer = DeltaReceiver::Options();
+  four_byte_layer.layers[0].weight_layer_idx = 1;
+  DeltaSyncOptions no_shard_box = DeltaReceiver::Options();
+  no_shard_box.layers[0].shard_boxes.clear();
+  DeltaSyncOptions wrong_box_size = DeltaReceiver::Options();
+  wrong_box_size.layers[0].shard_boxes[0].size = {4, 8, 32};
+  DeltaSyncOptions splits_sender_shard = DeltaReceiver::Options();
+  splits_sender_shard.layers[0].sender_shards_per_dimension = {1, 4, 1};
+  DeltaSyncOptions uneven_sender_shards = DeltaReceiver::Options();
+  uneven_sender_shards.layers[0].sender_shards_per_dimension = {2, 3, 1};
+  // Remainder shard [4, 9) lies outside this host's slice [0, 4), so all local
+  // source boxes have size [4, 4, 32] even though global_dimensions[0] % 2 !=0.
+  DeltaSyncOptions uneven_global_outside_slice = DeltaReceiver::Options();
+  uneven_global_outside_slice.layers[0].global_dimensions = {9, 16, 32};
+  uneven_global_outside_slice.layers[0].sender_shards_per_dimension = {2, 4, 1};
+  uneven_global_outside_slice.layers[0].shard_boxes[0].start = {0, 0, 0};
+
+  EXPECT_OK(create(DeltaReceiver::Options()));
+  for (const DeltaSyncOptions& options :
+       {zero_capacity, unknown_layer, repeated_layer, four_byte_layer,
+        no_shard_box, wrong_box_size, splits_sender_shard, uneven_sender_shards,
+        uneven_global_outside_slice}) {
+    EXPECT_THAT(create(options),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  // Sub-byte element type (e.g. S4) is rejected without crashing.
+  raiden::RaidenBufferHandle sub_byte_handle =
+      *receiver->weight_handle_for_test();
+  sub_byte_handle.shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::PrimitiveType::S4, {4, 16, 32}, {2, 1, 0});
+  EXPECT_THAT(WeightSynchronizerBase::CreateWithDelta(
+                  {{sub_byte_handle}, {*receiver->dense_handle_for_test()}},
+                  DeltaReceiver::Options(), /*local_port=*/0)
+                  .status(),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  // More delta entries than weight layers is rejected upfront.
+  DeltaSyncOptions too_many_layers = DeltaReceiver::Options();
+  too_many_layers.layers.push_back(too_many_layers.layers[0]);
+  too_many_layers.layers.push_back(too_many_layers.layers[0]);
+  EXPECT_THAT(create(too_many_layers),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(WeightSynchronizerTest, DeltaRoundPatchesStagingAndDevice) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  for (tpu_sync::rpc::HostTilingMode tiling : {kOnArrival, kDeferred}) {
+    SCOPED_TRACE(absl::StrCat("tiling mode ", tiling));
+    std::unique_ptr<DeltaReceiver> receiver =
+        DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+    ASSERT_NE(receiver, nullptr);
+    WeightSynchronizerBase& ws = receiver->ws();
+    const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+    const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 100, 2);
+    const std::vector<uint8_t> weights_3 = ChangeWeights(weights_2, 100, 3);
+    const bool staging_tiled = tiling == kOnArrival;
+
+    ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                    tiling));
+    ASSERT_OK(ws.WaitForTransferCompletion(10));
+    EXPECT_EQ(ws.StagingGeneration(0), 10);
+    EXPECT_EQ(ws.StagingGeneration(1), 10);
+    EXPECT_EQ(ws.StagingHoldsDeviceLayout(0), staging_tiled);
+    ASSERT_EQ(receiver->WeightOnDevice(),
+              DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+
+    // Round 11 patches layer 0 and resends layer 1 in full.
+    receiver->WritePatches(weights_1, weights_2, /*base_generation=*/10,
+                           /*new_generation=*/11);
+    const std::vector<float> dense_2 = DenseValues(1000);
+    ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/11, &dense_2, tiling));
+    ASSERT_OK(ws.WaitForTransferCompletion(11));
+    const std::vector<uint8_t> slice_2 = DeltaReceiver::DeviceSlice(weights_2);
+    EXPECT_EQ(receiver->WeightOnDevice(), DeltaReceiver::Tiled(slice_2));
+    EXPECT_EQ(receiver->WeightStaging(),
+              staging_tiled ? DeltaReceiver::Tiled(slice_2) : slice_2);
+    EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_2));
+    EXPECT_EQ(ws.StagingGeneration(0), 11);
+    EXPECT_EQ(ws.StagingGeneration(1), 11);
+
+    // Round 12 patches layer 0 only; layer 1 is not part of the round.
+    receiver->WritePatches(weights_2, weights_3, /*base_generation=*/11,
+                           /*new_generation=*/12);
+    ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/12, /*dense=*/nullptr, tiling));
+    ASSERT_OK(ws.WaitForTransferCompletion(12));
+    EXPECT_EQ(receiver->WeightOnDevice(),
+              DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_3)));
+    EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_2));
+    EXPECT_EQ(ws.StagingGeneration(0), 12);
+    EXPECT_EQ(ws.StagingGeneration(1), 11);
+  }
+}
+
+TEST_F(WeightSynchronizerTest, DeltaRoundWithoutChangesKeepsWeights) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  const std::vector<uint8_t> weights = RandomGlobalWeights(1);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights, DenseValues(0),
+                                  kOnArrival));
+
+  receiver->WritePatches(weights, weights, /*base_generation=*/10,
+                         /*new_generation=*/11);
+  ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/11, /*dense=*/nullptr, kOnArrival));
+
+  EXPECT_OK(receiver->ws().WaitForTransferCompletion(11));
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights)));
+  EXPECT_EQ(receiver->ws().StagingGeneration(0), 11);
+}
+
+// What a rejected DELTA round must leave behind.
+enum class BadPatch {
+  kCorruptEntry,
+  kCorruptMagic,
+  kWrongBaseGeneration,
+  kWrongNewGeneration,
+  kOverflow,
+  kNoBase,
+  kNeverReceived,
+};
+
+class DeltaRejectedRoundTest
+    : public WeightSynchronizerTest,
+      public ::testing::WithParamInterface<BadPatch> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    BadPatches, DeltaRejectedRoundTest,
+    ::testing::Values(BadPatch::kCorruptEntry, BadPatch::kCorruptMagic,
+                      BadPatch::kWrongBaseGeneration,
+                      BadPatch::kWrongNewGeneration, BadPatch::kOverflow,
+                      BadPatch::kNoBase, BadPatch::kNeverReceived));
+
+TEST_P(DeltaRejectedRoundTest, LeavesStagingAndDeviceUntouchedAndFailsTheWait) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 100, 2);
+  const std::vector<float> dense_1 = DenseValues(0);
+  const std::vector<float> dense_2 = DenseValues(1000);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, dense_1, kOnArrival));
+  const std::vector<uint8_t> staging_before = receiver->WeightStaging();
+  const std::vector<uint8_t> device_before = receiver->WeightOnDevice();
+  const size_t segment_words = ws.delta_patch_layers()[0].segment_words;
+  // The last segment, so that the three before it are valid.
+  absl::Span<uint32_t> last_segment =
+      receiver->PatchWords().subspan(3 * segment_words);
+
+  absl::StatusCode expected_code = absl::StatusCode::kDataLoss;
+  switch (GetParam()) {
+    case BadPatch::kCorruptEntry:
+      receiver->WritePatches(weights_1, weights_2, 10, 11);
+      last_segment[16 + 1] ^= 0x100;  // The first entry, after the directory.
+      break;
+    case BadPatch::kCorruptMagic:
+      receiver->WritePatches(weights_1, weights_2, 10, 11);
+      last_segment[0] ^= 1;
+      break;
+    case BadPatch::kWrongBaseGeneration:
+      receiver->WritePatches(weights_1, weights_2, /*base_generation=*/9, 11);
+      expected_code = absl::StatusCode::kFailedPrecondition;
+      break;
+    case BadPatch::kWrongNewGeneration:
+      receiver->WritePatches(weights_1, weights_2, 10, /*new_generation=*/12);
+      expected_code = absl::StatusCode::kFailedPrecondition;
+      break;
+    case BadPatch::kOverflow:
+      // More changes per sender shard than a segment holds.
+      receiver->WritePatches(weights_1, ChangeWeights(weights_1, 2000, 2), 10,
+                             11);
+      expected_code = absl::StatusCode::kFailedPrecondition;
+      break;
+    case BadPatch::kNoBase:
+      receiver->WritePatches(weights_1, weights_2,
+                             /*base_generation=*/std::nullopt, 11);
+      expected_code = absl::StatusCode::kFailedPrecondition;
+      break;
+    case BadPatch::kNeverReceived:
+      // The patch staging still holds its initial zeros.
+      break;
+  }
+
+  // The round also carries layer 1 in full.
+  EXPECT_THAT(receiver->ReceiveDelta(/*uuid=*/11, &dense_2, kOnArrival),
+              absl_testing::StatusIs(expected_code));
+
+  EXPECT_THAT(ws.WaitForTransferCompletion(11),
+              absl_testing::StatusIs(expected_code));
+  EXPECT_THAT(ws.WaitForTransferCompletion(/*uuid=*/0),
+              absl_testing::StatusIs(expected_code));
+  EXPECT_EQ(receiver->WeightStaging(), staging_before);
+  EXPECT_EQ(receiver->WeightOnDevice(), device_before);
+  // With overlapped auto_h2d=true, dense layer 1 may copy to device on arrival
+  // (same as a FULL round) before patch validation aborts the round, while the
+  // patched weight layer's staging and device buffer remain untouched.
+  EXPECT_THAT(receiver->DenseOnDevice(),
+              ::testing::AnyOf(DenseTiled(dense_1), DenseTiled(dense_2)));
+  // Layer 0 still holds generation 10; layer 1's staging was overwritten.
+  EXPECT_EQ(ws.StagingGeneration(0), 10);
+  EXPECT_EQ(ws.StagingGeneration(1), 0);
+
+  // A correct patch against generation 10 still applies afterwards, and
+  // clears the error returned by WaitForTransferCompletion(0) even if the
+  // failed round 11 has not been forgotten yet.
+  receiver->WritePatches(weights_1, weights_2, 10, 13);
+  ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/13, &dense_2, kOnArrival));
+  EXPECT_OK(ws.WaitForTransferCompletion(13));
+  EXPECT_OK(ws.WaitForTransferCompletion(/*uuid=*/0));
+  EXPECT_THAT(ws.WaitForTransferCompletion(11),
+              absl_testing::StatusIs(expected_code));
+  ws.ForgetPushProgress(11);
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2)));
+  EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_2));
+}
+
+TEST_F(WeightSynchronizerTest, DeltaRoundAfterIncompleteFullRoundIsRejected) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 100, 2);
+
+  // A patch for a receiver that never completed a transfer.
+  receiver->WritePatches(weights_1, weights_2, 10, 11);
+  EXPECT_THAT(
+      receiver->ReceiveDelta(/*uuid=*/11, nullptr, kOnArrival),
+      absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition,
+                             ::testing::HasSubstr("no known generation")));
+
+  // Round 10 completes, then round 20 starts but only arms: its layers never
+  // arrive and the round is forgotten.
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  ASSERT_EQ(ws.StagingGeneration(0), 10);
+  ASSERT_OK(ws.RegisterExpectedLayerChunks(/*uuid=*/20, {{0, 1}, {1, 1}}));
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+  ws.ForgetPushProgress(20);
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+
+  receiver->WritePatches(weights_1, weights_2, 10, 21);
+  EXPECT_THAT(receiver->ReceiveDelta(/*uuid=*/21, nullptr, kOnArrival),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(ws.WaitForTransferCompletion(21),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+}
+
+TEST_F(WeightSynchronizerTest, DeltaStagingRecordsFollowDrainAndD2h) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  ASSERT_EQ(ws.StagingGeneration(0), 10);
+  ASSERT_TRUE(ws.StagingHoldsDeviceLayout(0));
+
+  // Re-arming the uuid that already completed (a tree broadcast does this)
+  // keeps the record.
+  ASSERT_OK(ws.RegisterExpectedLayerChunks(/*uuid=*/10, {{0, 1}, {1, 1}}));
+  EXPECT_EQ(ws.StagingGeneration(0), 10);
+  ws.ForgetPushProgress(10);
+
+  // A receive that is armed and then drained leaves no known generation.
+  ASSERT_OK(ws.RegisterExpectedLayerChunks(/*uuid=*/20, {{0, 1}}));
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+  EXPECT_EQ(ws.StagingGeneration(1), 10);
+  ws.DrainPendingH2d();
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+
+  // A complete FULL round restores it; a D2H then overwrites staging with
+  // logical bytes of unknown generation.
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/30, weights_1, DenseValues(0),
+                                  kOnArrival));
+  ASSERT_EQ(ws.StagingGeneration(0), 30);
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture d2h, ws.D2h());
+  ASSERT_OK(d2h.Await());
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+  EXPECT_EQ(ws.StagingGeneration(1), 0);
+  EXPECT_FALSE(ws.StagingHoldsDeviceLayout(0));
+  EXPECT_EQ(receiver->WeightStaging(), DeltaReceiver::DeviceSlice(weights_1));
+}
+
+TEST_F(WeightSynchronizerTest,
+       DrainedDeltaRoundFailsWaitForTransferCompletion) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  ASSERT_EQ(ws.StagingGeneration(0), 10);
+
+  // Arm a DELTA round whose patch never completes, then drain it (as happens on
+  // COMMAND_SHUTDOWN). Waiters must see CancelledError rather than OkStatus.
+  ASSERT_OK(ws.RegisterExpectedLayerChunks(
+      /*uuid=*/25, {{DeltaReceiver::kPatchLayer, 1}, {1, 1}}));
+  ws.DrainPendingH2d();
+  EXPECT_THAT(ws.WaitForTransferCompletion(25),
+              absl_testing::StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(ws.WaitForTransferCompletion(/*uuid=*/0),
+              absl_testing::StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_EQ(ws.StagingGeneration(0), 10);
+  EXPECT_EQ(ws.StagingGeneration(1), 0);
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+
+  // A subsequent FULL round clears the error for WaitForTransferCompletion(0).
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/30, weights_1, DenseValues(5),
+                                  kOnArrival));
+  EXPECT_OK(ws.WaitForTransferCompletion(30));
+  EXPECT_OK(ws.WaitForTransferCompletion(/*uuid=*/0));
+  EXPECT_THAT(ws.WaitForTransferCompletion(25),
+              absl_testing::StatusIs(absl::StatusCode::kCancelled));
+}
+
+TEST_F(WeightSynchronizerTest, DeltaRoundWithExplicitH2dPatchesStagingFirst) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 100, 2);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture first_h2d, ws.H2d(10));
+  ASSERT_OK(first_h2d.Await());
+  ASSERT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+
+  receiver->WritePatches(weights_1, weights_2, 10, 11);
+  ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/11, nullptr, kOnArrival));
+
+  // Staging is patched and recorded; the device waits for the caller's H2d().
+  const std::vector<uint8_t> tiled_2 =
+      DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2));
+  EXPECT_OK(ws.WaitForTransferCompletion(11));
+  EXPECT_EQ(receiver->WeightStaging(), tiled_2);
+  EXPECT_EQ(ws.StagingGeneration(0), 11);
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture second_h2d, ws.H2d(11));
+  ASSERT_OK(second_h2d.Await());
+  EXPECT_EQ(receiver->WeightOnDevice(), tiled_2);
+}
+
+TEST_F(WeightSynchronizerTest, DeltaRoundCarryingWeightAndItsPatchIsRejected) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  receiver->WritePatches(weights_1, weights_1, 10, 11);
+
+  ASSERT_OK(ws.RegisterExpectedLayerChunks(
+      /*uuid=*/11, {{0, 1}, {DeltaReceiver::kPatchLayer, 1}}));
+  ASSERT_OK(ws.OnLayerDataReceived(0, /*uuid=*/11));
+  ASSERT_OK(ws.OnLayerDataReceived(DeltaReceiver::kPatchLayer, /*uuid=*/11));
+
+  EXPECT_THAT(ws.OnDataReceived(/*uuid=*/11),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Also rejected when weight and patch arrive via OnLayerDataReceived without
+  // prior RegisterExpectedLayerChunks.
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/12, weights_1, DenseValues(0),
+                                  kOnArrival));
+  receiver->WritePatches(weights_1, weights_1, 12, 13);
+  ASSERT_OK(ws.OnLayerDataReceived(0, /*uuid=*/13));
+  ASSERT_OK(ws.OnLayerDataReceived(DeltaReceiver::kPatchLayer, /*uuid=*/13));
+  EXPECT_THAT(ws.OnDataReceived(/*uuid=*/13),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(WeightSynchronizerTest, DeltaRoundWithH2dHooksIsRejected) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  ws.RegisterH2dStartHook([]() {});
+  receiver->WritePatches(weights_1, weights_1, 10, 11);
+  EXPECT_THAT(receiver->ReceiveDelta(/*uuid=*/11, nullptr, kOnArrival),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(ws.WaitForTransferCompletion(11),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_EQ(ws.StagingGeneration(0), 10);
+}
+
+// Defined below alongside WeightSynchronizerBaseTestPeer.
+absl::Status WaitForPatchReadyForTest(WeightSynchronizerBase& ws,
+                                      size_t weight_layer_idx);
+
+TEST_F(WeightSynchronizerTest,
+       DeltaAutoH2dOverlapsPatchApplyAndH2dAndRecordsMetrics) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 100, 2);
+  const std::vector<float> dense_1 = DenseValues(0);
+  const std::vector<float> dense_2 = DenseValues(1000);
+
+  // Round 10 FULL: delta metrics must be zeroed.
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, dense_1, kOnArrival));
+  {
+    WeightSyncMetrics m = ws.GetMetrics();
+    EXPECT_EQ(m.last_delta_applied_elements, 0);
+    EXPECT_EQ(m.last_delta_validate_ms, 0.0);
+    EXPECT_EQ(m.last_delta_apply_ms, 0.0);
+    EXPECT_EQ(m.last_delta_h2d_ms, 0.0);
+  }
+
+  // Round 11 DELTA: arm both patch layer and dense layer 1, but deliver ONLY
+  // the patch layer first. Under overlapped auto_h2d=true, patched layer 0
+  // must validate, apply, and complete H2D before dense layer 1 even arrives.
+  const std::vector<uint8_t> slice_1 = DeltaReceiver::DeviceSlice(weights_1);
+  const std::vector<uint8_t> slice_2 = DeltaReceiver::DeviceSlice(weights_2);
+  uint64_t expected_changed = 0;
+  for (size_t i = 0; i < slice_1.size(); ++i) {
+    if (slice_1[i] != slice_2[i]) ++expected_changed;
+  }
+  ASSERT_GT(expected_changed, 0);
+
+  receiver->WritePatches(weights_1, weights_2, /*base_generation=*/10,
+                         /*new_generation=*/11);
+  tpu_sync::rpc::StartTransferRequest request;
+  request.set_host_tiling_mode(kOnArrival);
+  ws.StoreSkipTiling(/*uuid=*/11, request);
+  ASSERT_OK(ws.RegisterExpectedLayerChunks(
+      /*uuid=*/11, {{DeltaReceiver::kPatchLayer, 1}, {1, 1}}));
+  ASSERT_OK(ws.OnLayerDataReceived(DeltaReceiver::kPatchLayer, /*uuid=*/11));
+
+  // Wait on the per-layer patch-ready signal (set once H2D completes) rather
+  // than polling CopyRawDeviceToHost concurrently with CopyRawHostToDevice.
+  ASSERT_OK(WaitForPatchReadyForTest(ws, /*weight_layer_idx=*/0));
+  const std::vector<uint8_t> tiled_2 = DeltaReceiver::Tiled(slice_2);
+  EXPECT_EQ(receiver->WeightOnDevice(), tiled_2);
+  // Generation was cleared before mutating staging and is not stamped until
+  // OnDataReceived completes the whole round.
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+  EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_1));
+
+  // Now deliver dense layer 1 and finish round 11.
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> dense_buf, ws.GetHostBuffer(1, 0));
+  std::memcpy(dense_buf.data(), dense_2.data(), dense_2.size() * sizeof(float));
+  ASSERT_OK(ws.OnLayerDataReceived(1, /*uuid=*/11));
+  ASSERT_OK(ws.OnDataReceived(/*uuid=*/11));
+  ASSERT_OK(ws.WaitForTransferCompletion(11));
+  EXPECT_EQ(ws.StagingGeneration(0), 11);
+  EXPECT_EQ(ws.StagingGeneration(1), 11);
+  EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_2));
+  {
+    WeightSyncMetrics m = ws.GetMetrics();
+    EXPECT_EQ(m.last_delta_applied_elements, expected_changed);
+  }
+
+  // Subsequent FULL round 12 must zero the delta metrics.
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/12, weights_2, dense_2, kOnArrival));
+  {
+    WeightSyncMetrics m = ws.GetMetrics();
+    EXPECT_EQ(m.last_delta_applied_elements, 0);
+    EXPECT_EQ(m.last_delta_validate_ms, 0.0);
+    EXPECT_EQ(m.last_delta_apply_ms, 0.0);
+    EXPECT_EQ(m.last_delta_h2d_ms, 0.0);
+  }
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaAutoH2dMidRoundFailureDrainsAllFuturesAndPreservesGenerations) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  std::vector<int8_t> zeros(DeltaReceiver::kWeightBytes, 0);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf0,
+      client->BufferFromHostBuffer(
+          zeros.data(), xla::PrimitiveType::S8, {4, 16, 32}, std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::
+              kImmutableUntilTransferCompletes,
+          nullptr, memory_space, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> buf1,
+      client->BufferFromHostBuffer(
+          zeros.data(), xla::PrimitiveType::S8, {4, 16, 32}, std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::
+              kImmutableUntilTransferCompletes,
+          nullptr, memory_space, nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle h0,
+                       raiden::RaidenBufferHandle::Acquire(buf0.get()));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle h1,
+                       raiden::RaidenBufferHandle::Acquire(buf1.get()));
+  h0.shape = DeltaReceiver::WeightShape();
+  h1.shape = DeltaReceiver::WeightShape();
+
+  DeltaSyncOptions options = DeltaReceiver::Options();
+  DeltaLayerOptions layer1_opt = options.layers[0];
+  layer1_opt.weight_layer_idx = 1;
+  options.layers.push_back(std::move(layer1_opt));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizerBase> ws,
+      WeightSynchronizerBase::CreateWithDelta(
+          {{h0}, {h1}}, options, /*local_port=*/0,
+          /*unsafe_skip_buffer_lock=*/false, /*parallelism=*/4,
+          /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
+          /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/true));
+  ASSERT_EQ(ws->num_weight_layers(), 2);
+  ASSERT_EQ(ws->num_layers(), 4);  // patch layers 2 (->0) and 3 (->1)
+
+  auto read_device = [](const raiden::RaidenBufferHandle& h) {
+    std::vector<uint8_t> out(DeltaReceiver::kWeightBytes, 0xEE);
+    CHECK_OK(
+        h.CopyRawDeviceToHost(out.data(), 0, DeltaReceiver::kWeightBytes)
+            .Await());
+    return out;
+  };
+  auto write_patch_layer = [&](size_t patch_layer_idx,
+                               const std::vector<uint8_t>& old_g,
+                               const std::vector<uint8_t>& new_g,
+                               uint64_t base_gen, uint64_t new_gen) {
+    TF_ASSERT_OK_AND_ASSIGN(
+        delta::SegmentLayout layout,
+        delta::SegmentLayout::Create(DeltaReceiver::kSourceElements, 1,
+                                     DeltaReceiver::kCapacity));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                         ws->GetHostBuffer(patch_layer_idx, 0));
+    for (size_t j = 0; j < DeltaReceiver::kSegments; ++j) {
+      std::vector<uint8_t> st = DeltaReceiver::SenderShard(old_g, j);
+      std::vector<uint8_t> nw = DeltaReceiver::SenderShard(new_g, j);
+      std::vector<uint32_t> seg(layout.total_words(), 0);
+      ASSERT_OK(delta::EncodeSegment(
+          layout, {.base_generation = base_gen, .new_generation = new_gen}, nw,
+          absl::MakeSpan(st), absl::MakeSpan(seg)));
+      std::memcpy(buf.data() + j * layout.total_words() * sizeof(uint32_t),
+                  seg.data(), seg.size() * sizeof(uint32_t));
+    }
+  };
+
+  const std::vector<uint8_t> w0_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> w1_1 = RandomGlobalWeights(10);
+  const std::vector<uint8_t> w0_2 = ChangeWeights(w0_1, 80, 2);
+  const std::vector<uint8_t> w1_2 = ChangeWeights(w1_1, 80, 20);
+
+  // Round 10 FULL for both weight layers.
+  {
+    const std::vector<uint8_t> s0 = DeltaReceiver::DeviceSlice(w0_1);
+    const std::vector<uint8_t> s1 = DeltaReceiver::DeviceSlice(w1_1);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> b0, ws->GetHostBuffer(0, 0));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> b1, ws->GetHostBuffer(1, 0));
+    std::memcpy(b0.data(), s0.data(), s0.size());
+    std::memcpy(b1.data(), s1.data(), s1.size());
+    tpu_sync::rpc::StartTransferRequest req;
+    req.set_host_tiling_mode(kOnArrival);
+    ws->StoreSkipTiling(10, req);
+    ASSERT_OK(ws->RegisterExpectedLayerChunks(10, {{0, 1}, {1, 1}}));
+    ASSERT_OK(ws->OnLayerDataReceived(0, 10));
+    ASSERT_OK(ws->OnLayerDataReceived(1, 10));
+    ASSERT_OK(ws->OnDataReceived(10));
+  }
+  ASSERT_EQ(ws->StagingGeneration(0), 10);
+  ASSERT_EQ(ws->StagingGeneration(1), 10);
+
+  // Round 11 DELTA: patch layer 2 (weight 0) is valid; patch layer 3
+  // (weight 1) has a corrupted entry. Deliver layer 2 first and wait for its
+  // overlapped apply+H2D to finish, then deliver corrupt layer 3.
+  write_patch_layer(2, w0_1, w0_2, 10, 11);
+  write_patch_layer(3, w1_1, w1_2, 10, 11);
+  {
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> p3, ws->GetHostBuffer(3, 0));
+    reinterpret_cast<uint32_t*>(p3.data())[17] ^= 0x100;
+  }
+  tpu_sync::rpc::StartTransferRequest req11;
+  req11.set_host_tiling_mode(kOnArrival);
+  ws->StoreSkipTiling(11, req11);
+  ASSERT_OK(ws->RegisterExpectedLayerChunks(11, {{2, 1}, {3, 1}}));
+  ASSERT_OK(ws->OnLayerDataReceived(2, 11));
+
+  ASSERT_OK(WaitForPatchReadyForTest(*ws, /*weight_layer_idx=*/0));
+  const std::vector<uint8_t> tiled_w0_2 =
+      DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(w0_2));
+  EXPECT_EQ(read_device(h0), tiled_w0_2);
+
+  ASSERT_OK(ws->OnLayerDataReceived(3, 11));
+  EXPECT_THAT(ws->OnDataReceived(11),
+              absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+  EXPECT_THAT(ws->WaitForTransferCompletion(11),
+              absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+  // Layer 0 was mutated -> its generation MUST stay 0; layer 1 failed
+  // validation before mutation -> its generation stays 10 and device untouched.
+  EXPECT_EQ(ws->StagingGeneration(0), 0);
+  EXPECT_EQ(ws->StagingGeneration(1), 10);
+  EXPECT_EQ(read_device(h1),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(w1_1)));
+
+  // Recovery FULL round 12 succeeds cleanly after drained failure.
+  {
+    const std::vector<uint8_t> s0 = DeltaReceiver::DeviceSlice(w0_2);
+    const std::vector<uint8_t> s1 = DeltaReceiver::DeviceSlice(w1_2);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> b0, ws->GetHostBuffer(0, 0));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> b1, ws->GetHostBuffer(1, 0));
+    std::memcpy(b0.data(), s0.data(), s0.size());
+    std::memcpy(b1.data(), s1.data(), s1.size());
+    tpu_sync::rpc::StartTransferRequest req12;
+    req12.set_host_tiling_mode(kOnArrival);
+    ws->StoreSkipTiling(12, req12);
+    ASSERT_OK(ws->RegisterExpectedLayerChunks(12, {{0, 1}, {1, 1}}));
+    ASSERT_OK(ws->OnLayerDataReceived(0, 12));
+    ASSERT_OK(ws->OnLayerDataReceived(1, 12));
+    ASSERT_OK(ws->OnDataReceived(12));
+  }
+  EXPECT_EQ(ws->StagingGeneration(0), 12);
+  EXPECT_EQ(ws->StagingGeneration(1), 12);
+  EXPECT_EQ(read_device(h1),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(w1_2)));
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaAutoH2dFalseRejectedRoundLeavesDeviceUntouchedAndRecordsMetrics) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 100, 2);
+  const std::vector<float> dense_1 = DenseValues(0);
+  const std::vector<float> dense_2 = DenseValues(1000);
+
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, dense_1, kOnArrival));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_10, ws.H2d(10));
+  ASSERT_OK(h2d_10.Await());
+
+  // Corrupt patch + dense_2 under auto_h2d=false: neither weight nor dense
+  // reaches device.
+  receiver->WritePatches(weights_1, weights_2, 10, 11);
+  receiver->PatchWords()[17] ^= 0x100;
+  EXPECT_THAT(receiver->ReceiveDelta(/*uuid=*/11, &dense_2, kOnArrival),
+              absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+  EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_1));
+  EXPECT_EQ(ws.StagingGeneration(0), 10);
+  EXPECT_EQ(ws.StagingGeneration(1), 0);
+
+  // Valid DELTA round 12: stays strictly host-only until explicit H2d(12),
+  // and populates last_delta_* metrics with last_delta_h2d_ms == 0.0.
+  receiver->WritePatches(weights_1, weights_2, 10, 12);
+  ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/12, &dense_2, kOnArrival));
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_1)));
+  EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_1));
+  {
+    WeightSyncMetrics m = ws.GetMetrics();
+    EXPECT_GT(m.last_delta_applied_elements, 0);
+    EXPECT_EQ(m.last_delta_h2d_ms, 0.0);
+  }
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_12, ws.H2d(12));
+  ASSERT_OK(h2d_12.Await());
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2)));
+  EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(dense_2));
+
+  // Subsequent FULL round 13 zeroes delta metrics.
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/13, weights_2, dense_2, kOnArrival));
+  {
+    WeightSyncMetrics m = ws.GetMetrics();
+    EXPECT_EQ(m.last_delta_applied_elements, 0);
+    EXPECT_EQ(m.last_delta_validate_ms, 0.0);
+    EXPECT_EQ(m.last_delta_apply_ms, 0.0);
+    EXPECT_EQ(m.last_delta_h2d_ms, 0.0);
+  }
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaTrainerShortSendClampsWireBytesAndIgnoresStaleTailBytes) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
+  ASSERT_NE(receiver, nullptr);
+  ASSERT_TRUE(receiver->ws().local_port().has_value());
+
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  // Sparse delta: only 12 changes across the whole global tensor.
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 12, 2);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      delta::SegmentLayout seg_layout,
+      delta::SegmentLayout::Create(DeltaReceiver::kSourceElements,
+                                   /*element_size=*/1,
+                                   DeltaReceiver::kCapacity));
+  const size_t seg_bytes = seg_layout.total_words() * sizeof(uint32_t);
+
+  // Trainer-side sender with 4 shards, 3 layers: layers 0..1 (weights), layer
+  // 2 (kPatchLayer, 1 segment per shard). Mark layer >= 2 as patch layers.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizerBase> sender,
+      WeightSynchronizerBase::Create(
+          /*num_layers=*/DeltaReceiver::kPatchLayer + 1,
+          /*num_shards=*/DeltaReceiver::kSegments,
+          /*slice_byte_size=*/std::max(seg_bytes, size_t{4096}),
+          /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+  sender->SetPatchLayers(/*first_patch_layer=*/DeltaReceiver::kPatchLayer);
+
+  constexpr uint64_t kUuid = 11;
+  size_t expected_active_bytes = 0;
+  std::vector<size_t> seg_active_bytes(DeltaReceiver::kSegments, 0);
+  for (size_t j = 0; j < DeltaReceiver::kSegments; ++j) {
+    std::vector<uint8_t> st = DeltaReceiver::SenderShard(weights_1, j);
+    std::vector<uint8_t> nw = DeltaReceiver::SenderShard(weights_2, j);
+    std::vector<uint32_t> seg(seg_layout.total_words(), 0);
+    ASSERT_OK(delta::EncodeSegment(
+        seg_layout, {.base_generation = 10, .new_generation = kUuid}, nw,
+        absl::MakeSpan(st), absl::MakeSpan(seg)));
+    const size_t active_bytes =
+        (delta::kSegmentHeaderWords + seg_layout.num_pages() +
+         seg[delta::kHeaderWordEntryCount]) *
+        sizeof(uint32_t);
+    seg_active_bytes[j] = active_bytes;
+    expected_active_bytes += active_bytes;
+    TF_ASSERT_OK_AND_ASSIGN(
+        absl::Span<uint8_t> src_buf,
+        sender->GetHostBuffer(/*layer_idx=*/DeltaReceiver::kPatchLayer, j));
+    std::memcpy(src_buf.data(), seg.data(), seg_bytes);
+  }
+  ASSERT_LT(expected_active_bytes, DeltaReceiver::kSegments * seg_bytes / 4);
+
+  // Pre-fill receiver's patch buffer with 0xAA stale tail bytes so any read
+  // past the active entries would corrupt validation or apply.
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> dst_patch,
+      receiver->ws().GetHostBuffer(DeltaReceiver::kPatchLayer, 0));
+  std::memset(dst_patch.data(), 0xAA, dst_patch.size());
+
+  tpu_sync::rpc::StartTransferRequest recv_req;
+  recv_req.set_host_tiling_mode(kOnArrival);
+  receiver->ws().StoreSkipTiling(kUuid, recv_req);
+  ASSERT_OK(receiver->ws().RegisterExpectedLayerChunks(
+      kUuid, {{DeltaReceiver::kPatchLayer, DeltaReceiver::kSegments}}));
+  ASSERT_OK(
+      receiver->ws().RegisterExpectedChunks(kUuid, DeltaReceiver::kSegments));
+
+  tpu_sync::rpc::StartTransferRequest push_req;
+  push_req.set_is_sender(true);
+  push_req.set_skip_d2h(true);
+  push_req.set_uuid(kUuid);
+  for (size_t j = 0; j < DeltaReceiver::kSegments; ++j) {
+    tpu_sync::rpc::ShardPushEntryProto* entry =
+        (*push_req.mutable_shard_push_schedules())[j].add_entries();
+    entry->set_dst_peer(
+        absl::StrCat("localhost:", *receiver->ws().local_port()));
+    entry->set_dst_shard_idx(0);
+    entry->set_src_offset_bytes(0);
+    entry->set_dst_offset_bytes(j * seg_bytes);
+    entry->set_size_bytes(seg_bytes);
+    entry->set_count(1);
+    entry->set_layer_idx(DeltaReceiver::kPatchLayer);
+  }
+  ASSERT_OK(sender->PushWeightsResharded(push_req));
+
+  EXPECT_EQ(sender->GetMetrics().last_h2h_bytes, expected_active_bytes);
+  EXPECT_OK(receiver->ws().WaitForTransferCompletion(kUuid));
+  EXPECT_EQ(receiver->WeightOnDevice(),
+            DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2)));
+  EXPECT_EQ(receiver->ws().StagingGeneration(0), kUuid);
+  // Stale tail bytes after active entries were never overwritten on the wire.
+  for (size_t j = 0; j < DeltaReceiver::kSegments; ++j) {
+    EXPECT_EQ(dst_patch[j * seg_bytes + seg_active_bytes[j]], 0xAA);
+  }
+
+  // Wrong new_generation in header must fall back to full seg_bytes (no clamp).
+  constexpr uint64_t kMismatchUuid = 12;
+  receiver->ws().StoreSkipTiling(kMismatchUuid, recv_req);
+  ASSERT_OK(receiver->ws().RegisterExpectedLayerChunks(
+      kMismatchUuid, {{DeltaReceiver::kPatchLayer, DeltaReceiver::kSegments}}));
+  ASSERT_OK(receiver->ws().RegisterExpectedChunks(kMismatchUuid,
+                                                  DeltaReceiver::kSegments));
+  push_req.set_uuid(kMismatchUuid);
+  ASSERT_OK(sender->PushWeightsResharded(push_req));
+  EXPECT_EQ(sender->GetMetrics().last_h2h_bytes,
+            DeltaReceiver::kSegments * seg_bytes);
+  EXPECT_THAT(receiver->ws().WaitForTransferCompletion(kMismatchUuid),
+              absl_testing::StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Invalid segment status in header must also fall back to full seg_bytes.
+  constexpr uint64_t kBadStatusUuid = 11;
+  receiver->ws().ForgetPushProgress(kBadStatusUuid);
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> src0,
+      sender->GetHostBuffer(/*layer_idx=*/DeltaReceiver::kPatchLayer, 0));
+  reinterpret_cast<uint32_t*>(src0.data())[delta::kHeaderWordStatus] = 99;
+  receiver->ws().StoreSkipTiling(kBadStatusUuid, recv_req);
+  ASSERT_OK(receiver->ws().RegisterExpectedLayerChunks(
+      kBadStatusUuid,
+      {{DeltaReceiver::kPatchLayer, DeltaReceiver::kSegments}}));
+  ASSERT_OK(receiver->ws().RegisterExpectedChunks(kBadStatusUuid,
+                                                  DeltaReceiver::kSegments));
+  push_req.set_uuid(kBadStatusUuid);
+  ASSERT_OK(sender->PushWeightsResharded(push_req));
+  EXPECT_EQ(sender->GetMetrics().last_h2h_bytes,
+            seg_bytes + (expected_active_bytes - seg_active_bytes[0]));
+  EXPECT_THAT(receiver->ws().WaitForTransferCompletion(kBadStatusUuid),
+              absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaRelayPreTiledSingleSegmentShortSendClampsWireBytes) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  // One sender shard per receiver device slice ({2, 1, 1} over [8, 16, 32]) so
+  // the PRE_TILED relay buffer holds num_segs == 1 (non-strided clamping).
+  constexpr size_t kSliceBytes = DeltaReceiver::kWeightBytes;
+  constexpr uint32_t kCapacity = 64;
+  constexpr size_t kPatchLayer = 1;
+  struct SingleSegReceiver {
+    std::unique_ptr<xla::PjRtBuffer> buf;
+    std::optional<raiden::RaidenBufferHandle> handle;
+    std::unique_ptr<WeightSynchronizerBase> ws;
+  };
+  auto make_receiver = [&]() -> SingleSegReceiver {
+    SingleSegReceiver r;
+    std::vector<int8_t> zeros(kSliceBytes, 0);
+    absl::StatusOr<xla::PjRtMemorySpace*> memory_space =
+        client->addressable_devices()[0]->default_memory_space();
+    CHECK_OK(memory_space);
+    absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> buf =
+        client->BufferFromHostBuffer(
+            zeros.data(), xla::PrimitiveType::S8, {4, 16, 32}, std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            nullptr, *memory_space, nullptr);
+    CHECK_OK(buf);
+    r.buf = *std::move(buf);
+    absl::StatusOr<raiden::RaidenBufferHandle> handle =
+        raiden::RaidenBufferHandle::Acquire(r.buf.get());
+    CHECK_OK(handle);
+    handle->shape = DeltaReceiver::WeightShape();
+    r.handle = *std::move(handle);
+    DeltaSyncOptions opts;
+    opts.layers.push_back({
+        .weight_layer_idx = 0,
+        .patch_capacity = kCapacity,
+        .global_dimensions = {8, 16, 32},
+        .sender_shards_per_dimension = {2, 1, 1},
+        .shard_boxes = {{.start = {4, 0, 0}, .size = {4, 16, 32}}},
+    });
+    absl::StatusOr<std::unique_ptr<WeightSynchronizerBase>> ws =
+        WeightSynchronizerBase::CreateWithDelta(
+            {{*r.handle}}, opts, /*local_port=*/0,
+            /*unsafe_skip_buffer_lock=*/false, /*parallelism=*/2,
+            /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
+            /*layer_names=*/{}, /*auto_h2d=*/true);
+    CHECK_OK(ws);
+    r.ws = *std::move(ws);
+    return r;
+  };
+  SingleSegReceiver seed = make_receiver();
+  SingleSegReceiver relay = make_receiver();
+  ASSERT_TRUE(relay.ws->local_port().has_value());
+  ASSERT_THAT(seed.ws->delta_patch_layers()[0].segments_per_shard,
+              ::testing::ElementsAre(1));
+
+  const std::vector<uint8_t> slice_1 =
+      DeltaReceiver::DeviceSlice(RandomGlobalWeights(1));
+  const std::vector<uint8_t> slice_2 =
+      DeltaReceiver::DeviceSlice(ChangeWeights(RandomGlobalWeights(1), 12, 2));
+  auto receive_full = [&](WeightSynchronizerBase& ws, uint64_t uuid) {
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf, ws.GetHostBuffer(0, 0));
+    std::memcpy(buf.data(), slice_1.data(), slice_1.size());
+    tpu_sync::rpc::StartTransferRequest req;
+    req.set_host_tiling_mode(kOnArrival);
+    ws.StoreSkipTiling(uuid, req);
+    ASSERT_OK(ws.RegisterExpectedLayerChunks(uuid, {{0, 1}}));
+    ASSERT_OK(ws.OnLayerDataReceived(0, uuid));
+    ASSERT_OK(ws.OnDataReceived(uuid));
+  };
+  receive_full(*seed.ws, /*uuid=*/10);
+  receive_full(*relay.ws, /*uuid=*/10);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      const delta::SegmentLayout seg_layout,
+      delta::SegmentLayout::Create(kSliceBytes, /*element_size=*/1, kCapacity));
+  const size_t seg_bytes = seg_layout.total_words() * sizeof(uint32_t);
+  constexpr uint64_t kUuid = 11;
+
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> relay_patch,
+                       relay.ws->GetHostBuffer(kPatchLayer, 0));
+  std::memset(relay_patch.data(), 0xBB, relay_patch.size());
+
+  tpu_sync::rpc::StartTransferRequest relay_req;
+  relay_req.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+  relay.ws->StoreSkipTiling(kUuid, relay_req);
+  ASSERT_OK(relay.ws->RegisterExpectedLayerChunks(kUuid, {{kPatchLayer, 1}}));
+  ASSERT_OK(relay.ws->RegisterExpectedChunks(kUuid, 1));
+
+  tpu_sync::rpc::StartTransferRequest seed_req;
+  seed_req.set_host_tiling_mode(kOnArrival);
+  seed.ws->StoreSkipTiling(kUuid, seed_req);
+  ASSERT_OK(seed.ws->RegisterExpectedLayerChunks(kUuid, {{kPatchLayer, 1}}));
+
+  tpu_sync::rpc::StartTransferRequest push_req;
+  push_req.set_is_sender(true);
+  push_req.set_skip_d2h(true);
+  push_req.set_uuid(kUuid);
+  push_req.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+  tpu_sync::rpc::ShardPushEntryProto* entry =
+      (*push_req.mutable_shard_push_schedules())[0].add_entries();
+  entry->set_dst_peer(absl::StrCat("localhost:", *relay.ws->local_port()));
+  entry->set_dst_shard_idx(0);
+  entry->set_size_bytes(seg_bytes);
+  entry->set_count(1);
+  entry->set_layer_idx(kPatchLayer);
+
+  absl::Status push_status;
+  std::thread pusher(
+      [&] { push_status = seed.ws->PushWeightsResharded(push_req); });
+  absl::Cleanup join_pusher = [&] {
+    if (pusher.joinable()) pusher.join();
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> seed_patch,
+                       seed.ws->GetHostBuffer(kPatchLayer, 0));
+  std::vector<uint8_t> staging = slice_1;
+  absl::Span<uint32_t> dst_words(
+      reinterpret_cast<uint32_t*>(seed_patch.data()), seg_layout.total_words());
+  TF_ASSERT_OK_AND_ASSIGN(
+      const delta::EncodeResult enc,
+      delta::EncodeSegment(seg_layout,
+                           {.base_generation = 10, .new_generation = kUuid},
+                           slice_2, absl::MakeSpan(staging), dst_words));
+  ASSERT_EQ(enc.status, delta::SegmentStatus::kOk);
+  const size_t active_bytes = (delta::kSegmentHeaderWords +
+                               seg_layout.num_pages() + enc.entry_count) *
+                              sizeof(uint32_t);
+  ASSERT_LT(active_bytes, seg_bytes / 2);
+
+  ASSERT_OK(seed.ws->OnLayerDataReceived(kPatchLayer, kUuid));
+  ASSERT_OK(seed.ws->OnDataReceived(kUuid));
+  std::move(join_pusher).Invoke();
+  ASSERT_OK(push_status);
+
+  EXPECT_EQ(seed.ws->GetMetrics().last_h2h_bytes, active_bytes);
+  EXPECT_OK(seed.ws->WaitForTransferCompletion(kUuid));
+  EXPECT_OK(relay.ws->WaitForTransferCompletion(kUuid));
+  EXPECT_EQ(relay.ws->StagingGeneration(0), kUuid);
+  std::vector<uint8_t> relay_dev(kSliceBytes, 0xEE);
+  ASSERT_OK(
+      relay.handle->CopyRawDeviceToHost(relay_dev.data(), 0, kSliceBytes)
+          .Await());
+  EXPECT_EQ(relay_dev, DeltaReceiver::Tiled(slice_2));
+  EXPECT_EQ(relay_patch[active_bytes], 0xBB);
+  seed.ws->ForgetPushProgress(kUuid);
+  relay.ws->ForgetPushProgress(kUuid);
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaUndeliveredPatchDoesNotBlockOrFailSubsequentFullH2d) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  for (bool forget_undelivered : {true, false}) {
+    SCOPED_TRACE(absl::StrCat("forget_undelivered=", forget_undelivered));
+    std::unique_ptr<DeltaReceiver> receiver =
+        DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+    ASSERT_NE(receiver, nullptr);
+    WeightSynchronizerBase& ws = receiver->ws();
+    const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+    const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 40, 2);
+
+    ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                    kOnArrival));
+    // Arm a DELTA round in ON_ARRIVAL whose patch never arrives.
+    tpu_sync::rpc::StartTransferRequest req;
+    req.set_host_tiling_mode(kOnArrival);
+    ws.StoreSkipTiling(/*uuid=*/11, req);
+    ASSERT_OK(ws.RegisterExpectedLayerChunks(
+        /*uuid=*/11, {{DeltaReceiver::kPatchLayer, 1}}));
+    if (forget_undelivered) {
+      ws.ForgetPushProgress(/*uuid=*/11);
+    }
+
+    // Recovery FULL round arms only weight layers; H2d() must neither hang on
+    // the stale patch signal nor fail with CancelledError.
+    ASSERT_OK(receiver->ReceiveFull(/*uuid=*/12, weights_2, DenseValues(5),
+                                    kOnArrival));
+    TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d, ws.H2d(/*uuid=*/12));
+    EXPECT_OK(h2d.Await());
+    EXPECT_EQ(receiver->WeightOnDevice(),
+              DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2)));
+    EXPECT_EQ(receiver->DenseOnDevice(), DenseTiled(DenseValues(5)));
+    if (!forget_undelivered) {
+      ws.ForgetPushProgress(/*uuid=*/11);
+    }
+  }
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaExplicitH2dWaitsForPatchApplicationAndPropagatesError) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  for (tpu_sync::rpc::HostTilingMode tiling : {kOnArrival, kDeferred}) {
+    SCOPED_TRACE(absl::StrCat("tiling=", tiling));
+    std::unique_ptr<DeltaReceiver> receiver =
+        DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+    ASSERT_NE(receiver, nullptr);
+    WeightSynchronizerBase& ws = receiver->ws();
+    const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+    const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 50, 2);
+
+    ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                    tiling));
+    TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_10, ws.H2d(/*uuid=*/10));
+    ASSERT_OK(h2d_10.Await());
+
+    // Arm round 11 and deliver OnLayerDataReceived (releasing patch tile_ready
+    // immediately), but hold OnDataReceived until after H2d() is blocked.
+    receiver->WritePatches(weights_1, weights_2, /*base_generation=*/10,
+                           /*new_generation=*/11);
+    tpu_sync::rpc::StartTransferRequest req;
+    req.set_host_tiling_mode(tiling);
+    ws.StoreSkipTiling(/*uuid=*/11, req);
+    ASSERT_OK(ws.RegisterExpectedLayerChunks(
+        /*uuid=*/11, {{DeltaReceiver::kPatchLayer, 1}}));
+    ASSERT_OK(ws.OnLayerDataReceived(DeltaReceiver::kPatchLayer, /*uuid=*/11));
+
+    absl::Notification h2d_started;
+    absl::Notification h2d_finished;
+    absl::Status h2d_status;
+    std::thread h2d_thread([&] {
+      h2d_started.Notify();
+      absl::StatusOr<raiden::PjRtCopyFuture> f = ws.H2d(/*uuid=*/11);
+      h2d_status = f.ok() ? f->Await() : f.status();
+      h2d_finished.Notify();
+    });
+    absl::Cleanup join_h2d = [&] {
+      if (!h2d_finished.HasBeenNotified()) ws.DrainPendingH2d();
+      if (h2d_thread.joinable()) h2d_thread.join();
+    };
+    h2d_started.WaitForNotification();
+    EXPECT_FALSE(h2d_finished.WaitForNotificationWithTimeout(
+        absl::Milliseconds(30)));
+
+    ASSERT_OK(ws.OnDataReceived(/*uuid=*/11));
+    std::move(join_h2d).Invoke();
+    ASSERT_OK(h2d_status);
+    EXPECT_EQ(receiver->WeightOnDevice(),
+              DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2)));
+
+    // A rejected delta patch must propagate its error to H2d().
+    receiver->WritePatches(weights_2, weights_1, /*base_generation=*/11,
+                           /*new_generation=*/12);
+    receiver->PatchWords()[17] ^= 0x100;
+    EXPECT_THAT(receiver->ReceiveDelta(/*uuid=*/12, nullptr, tiling),
+                absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+    EXPECT_THAT(ws.H2d(/*uuid=*/12).status(),
+                absl_testing::StatusIs(absl::StatusCode::kDataLoss));
+    EXPECT_EQ(receiver->WeightOnDevice(),
+              DeltaReceiver::Tiled(DeltaReceiver::DeviceSlice(weights_2)));
+  }
+}
+
+TEST_F(WeightSynchronizerTest, DeltaLegacyBlockPushClearsStagingGeneration) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kOnArrival));
+  ASSERT_EQ(ws.StagingGeneration(0), 10);
+  ASSERT_EQ(ws.StagingGeneration(1), 10);
+
+  // Even with auto_h2d=false (early return), OnBlockShardsReceived invalidates
+  // previously recorded weight-layer generations.
+  ASSERT_OK(ws.OnBlockShardsReceived(/*block_ids=*/{0}, /*shard_ids=*/{0},
+                                     /*uuid=*/11));
+  EXPECT_EQ(ws.StagingGeneration(0), 0);
+  EXPECT_EQ(ws.StagingGeneration(1), 0);
+}
+
+TEST_F(WeightSynchronizerTest, DeltaValidateHandlesBoundShapeWithoutLayout) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
+  const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 20, 2);
+
+  // Rebind layer 0 with a layout-less shape; validation must not CHECK-fail.
+  raiden::RaidenBufferHandle no_layout = *receiver->weight_handle_for_test();
+  no_layout.shape.clear_layout();
+  ASSERT_OK(ws.BindWeights({{no_layout}, {*receiver->dense_handle_for_test()}},
+                           []() {}));
+  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
+                                  kDeferred));
+  receiver->WritePatches(weights_1, weights_2, /*base_generation=*/10,
+                         /*new_generation=*/11);
+  ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/11, nullptr, kDeferred));
+  EXPECT_EQ(receiver->WeightStaging(), DeltaReceiver::DeviceSlice(weights_2));
+  EXPECT_EQ(ws.StagingGeneration(0), 11);
+}
+
+TEST_F(WeightSynchronizerTest,
+       DeltaTwoByteBf16MultiPageOverlappedApplyZeroEntryAndRelayShortSend) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  // 2D BF16 tensor [512, 512] with TPU packed BF16 layout T(8,128)(2,1).
+  // Split {2, 1} on sender -> 2 segments of [256, 512] = 131,072 elements =
+  // 2 pages per segment (element_size = 2 -> 65,536 elements/page).
+  constexpr int64_t kRows = 512;
+  constexpr int64_t kCols = 512;
+  constexpr size_t kElems = static_cast<size_t>(kRows) * kCols;
+  constexpr size_t kSegments = 2;
+  constexpr size_t kSourceElems = kElems / kSegments;
+  constexpr uint32_t kCapacity = 256;
+  constexpr size_t kWeightLayer = 0;
+  constexpr size_t kPatchLayer = 1;
+
+  const xla::Shape tiled_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::PrimitiveType::BF16, {kRows, kCols}, /*minor_to_major=*/{1, 0},
+      {xla::Tile({8, 128}), xla::Tile({2, 1})});
+  const size_t tiled_bytes =
+      tpu_raiden::weight_sync::GetTiledBufferElements(tiled_shape) * 2;
+  auto tile_bf16 = [&](const std::vector<uint8_t>& logical) {
+    std::vector<uint8_t> out(tiled_bytes, 0);
+    CHECK_OK(tpu_raiden::weight_sync::TileBuffer(
+        logical.data(), out.data(), tiled_shape, tiled_shape.layout()));
+    return out;
+  };
+  struct Bf16Receiver {
+    std::unique_ptr<xla::PjRtBuffer> buf;
+    std::optional<raiden::RaidenBufferHandle> handle;
+    std::unique_ptr<WeightSynchronizerBase> ws;
+  };
+  auto make_receiver = [&]() -> Bf16Receiver {
+    Bf16Receiver r;
+    std::vector<uint8_t> zeros(kElems * 2, 0);
+    absl::StatusOr<xla::PjRtMemorySpace*> memory_space =
+        client->addressable_devices()[0]->default_memory_space();
+    CHECK_OK(memory_space);
+    absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> buf =
+        client->BufferFromHostBuffer(
+            zeros.data(), xla::PrimitiveType::BF16, {kRows, kCols},
+            /*byte_strides=*/std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            nullptr, *memory_space,
+            /*device_layout=*/nullptr);
+    CHECK_OK(buf);
+    r.buf = *std::move(buf);
+    absl::StatusOr<raiden::RaidenBufferHandle> handle =
+        raiden::RaidenBufferHandle::Acquire(r.buf.get());
+    CHECK_OK(handle);
+    handle->shape = tiled_shape;
+    r.handle = *std::move(handle);
+    DeltaSyncOptions opts;
+    DeltaLayerOptions layer;
+    layer.weight_layer_idx = kWeightLayer;
+    layer.patch_capacity = kCapacity;
+    layer.global_dimensions = {kRows, kCols};
+    layer.sender_shards_per_dimension = {static_cast<int64_t>(kSegments), 1};
+    layer.shard_boxes = {{.start = {0, 0}, .size = {kRows, kCols}}};
+    opts.layers.push_back(std::move(layer));
+    absl::StatusOr<std::unique_ptr<WeightSynchronizerBase>> ws =
+        WeightSynchronizerBase::CreateWithDelta(
+            {{*r.handle}}, opts, /*local_port=*/0,
+            /*unsafe_skip_buffer_lock=*/false, /*parallelism=*/2,
+            /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
+            /*layer_names=*/{}, /*auto_h2d=*/true);
+    CHECK_OK(ws);
+    r.ws = *std::move(ws);
+    return r;
+  };
+  auto read_device_tiled = [&](Bf16Receiver& r) {
+    std::vector<uint8_t> bytes(tiled_bytes, 0xEE);
+    CHECK_OK(
+        r.handle->CopyRawDeviceToHost(bytes.data(), 0, tiled_bytes).Await());
+    return bytes;
+  };
+
+  Bf16Receiver seed = make_receiver();
+  Bf16Receiver relay = make_receiver();
+  WeightSynchronizerBase* seed_ws = seed.ws.get();
+  WeightSynchronizerBase* relay_ws = relay.ws.get();
+  ASSERT_TRUE(relay_ws->local_port().has_value());
+
+  const std::vector<DeltaPatchLayerInfo> patches =
+      seed_ws->delta_patch_layers();
+  ASSERT_THAT(patches, ::testing::SizeIs(1));
+  // 16 header + 2 page directory words + 256 capacity.
+  EXPECT_EQ(patches[0].segment_words, 16 + 2 + kCapacity);
+  const size_t seg_words = patches[0].segment_words;
+  const size_t seg_bytes = seg_words * sizeof(uint32_t);
+  const size_t patch_bytes = kSegments * seg_bytes;
+
+  // Deterministic initial BF16 weights + sparse multi-page changes across both
+  // segments (page 0 and page 1 of each segment).
+  std::vector<uint8_t> w1(kElems * 2);
+  for (size_t i = 0; i < w1.size(); ++i) {
+    w1[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+  }
+  std::vector<uint8_t> w2 = w1;
+  auto flip_u16 = [&](size_t elem, uint16_t mask) {
+    w2[elem * 2] ^= static_cast<uint8_t>(mask & 0xFF);
+    w2[elem * 2 + 1] ^= static_cast<uint8_t>(mask >> 8);
+  };
+  // Segment 0 (elems [0, 131072)): page 0 + page 1.
+  flip_u16(0, 0x0001);
+  flip_u16(65535, 0x8000);
+  flip_u16(65536, 0x1234);
+  flip_u16(131071, 0xABCD);
+  // Segment 1 (elems [131072, 262144)): page 0 + page 1.
+  flip_u16(131072 + 10, 0x00FF);
+  flip_u16(131072 + 65536 + 50, 0xFF00);
+
+  // Round 10: FULL transfer establishes base generation 10 on seed and relay.
+  auto send_full = [&](WeightSynchronizerBase& ws, uint64_t uuid,
+                       const std::vector<uint8_t>& logical) {
+    tpu_sync::rpc::StartTransferRequest req;
+    req.set_host_tiling_mode(kOnArrival);
+    ws.StoreSkipTiling(uuid, req);
+    ASSERT_OK(ws.RegisterExpectedLayerChunks(uuid, {{kWeightLayer, 1}}));
+    ASSERT_OK(ws.RegisterExpectedChunks(uuid, 1));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                         ws.GetHostBuffer(kWeightLayer, 0));
+    std::memcpy(host_buf.data(), logical.data(), logical.size());
+    ASSERT_OK(ws.OnLayerDataReceived(kWeightLayer, uuid));
+    ASSERT_OK(ws.OnDataReceived(uuid));
+    ASSERT_OK(ws.WaitForTransferCompletion(uuid));
+  };
+  send_full(*seed_ws, /*uuid=*/10, w1);
+  send_full(*relay_ws, /*uuid=*/10, w1);
+
+  TF_ASSERT_OK_AND_ASSIGN(const delta::SegmentLayout seg_layout,
+                       delta::SegmentLayout::Create(
+                           kSourceElems, /*element_size=*/2, kCapacity));
+  ASSERT_EQ(seg_layout.num_pages(), 2);
+
+  auto run_relay_delta_round = [&](uint64_t base_gen, uint64_t uuid,
+                                   const std::vector<uint8_t>& prev_w,
+                                   const std::vector<uint8_t>& next_w,
+                                   size_t expected_applied) {
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> relay_patch,
+                         relay_ws->GetHostBuffer(kPatchLayer, 0));
+    std::memset(relay_patch.data(), 0xBB, relay_patch.size());
+
+    tpu_sync::rpc::StartTransferRequest relay_req;
+    relay_req.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+    relay_ws->StoreSkipTiling(uuid, relay_req);
+    ASSERT_OK(relay_ws->RegisterExpectedLayerChunks(uuid, {{kPatchLayer, 1}}));
+    ASSERT_OK(relay_ws->RegisterExpectedChunks(uuid, 1));
+
+    tpu_sync::rpc::StartTransferRequest seed_req;
+    seed_req.set_host_tiling_mode(kOnArrival);
+    seed_ws->StoreSkipTiling(uuid, seed_req);
+    ASSERT_OK(seed_ws->RegisterExpectedLayerChunks(uuid, {{kPatchLayer, 1}}));
+
+    tpu_sync::rpc::StartTransferRequest push_req;
+    push_req.set_is_sender(true);
+    push_req.set_skip_d2h(true);
+    push_req.set_uuid(uuid);
+    push_req.set_host_tiling_mode(tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED);
+    tpu_sync::rpc::ShardPushEntryProto* entry =
+        (*push_req.mutable_shard_push_schedules())[0].add_entries();
+    entry->set_dst_peer(absl::StrCat("localhost:", *relay_ws->local_port()));
+    entry->set_dst_shard_idx(0);
+    entry->set_src_offset_bytes(0);
+    entry->set_dst_offset_bytes(0);
+    entry->set_size_bytes(patch_bytes);
+    entry->set_count(1);
+    entry->set_layer_idx(kPatchLayer);
+
+    absl::Status push_status;
+    std::thread pusher(
+        [&] { push_status = seed_ws->PushWeightsResharded(push_req); });
+    absl::Cleanup join_pusher = [&] {
+      if (pusher.joinable()) pusher.join();
+    };
+
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> seed_patch,
+                         seed_ws->GetHostBuffer(kPatchLayer, 0));
+    size_t max_active_bytes = 0;
+    for (size_t j = 0; j < kSegments; ++j) {
+      std::vector<uint8_t> staging(prev_w.begin() + j * kSourceElems * 2,
+                                   prev_w.begin() + (j + 1) * kSourceElems * 2);
+      const absl::Span<const uint8_t> new_slice(
+          next_w.data() + j * kSourceElems * 2, kSourceElems * 2);
+      absl::Span<uint32_t> dst_words(
+          reinterpret_cast<uint32_t*>(seed_patch.data() + j * seg_bytes),
+          seg_words);
+      TF_ASSERT_OK_AND_ASSIGN(
+          const delta::EncodeResult enc,
+          delta::EncodeSegment(
+              seg_layout, {.base_generation = base_gen, .new_generation = uuid},
+              new_slice, absl::MakeSpan(staging), dst_words));
+      ASSERT_EQ(enc.status, delta::SegmentStatus::kOk);
+      max_active_bytes = std::max<size_t>(
+          max_active_bytes, (delta::kSegmentHeaderWords +
+                             seg_layout.num_pages() + enc.entry_count) *
+                                sizeof(uint32_t));
+    }
+
+    ASSERT_OK(seed_ws->OnLayerDataReceived(kPatchLayer, uuid));
+    ASSERT_OK(seed_ws->OnDataReceived(uuid));
+    std::move(join_pusher).Invoke();
+    ASSERT_OK(push_status);
+
+    EXPECT_EQ(seed_ws->GetMetrics().last_h2h_bytes,
+              kSegments * max_active_bytes);
+    EXPECT_OK(seed_ws->WaitForTransferCompletion(uuid));
+    EXPECT_OK(relay_ws->WaitForTransferCompletion(uuid));
+    EXPECT_EQ(seed_ws->GetMetrics().last_delta_applied_elements,
+              expected_applied);
+    EXPECT_EQ(relay_ws->GetMetrics().last_delta_applied_elements,
+              expected_applied);
+    EXPECT_EQ(seed_ws->StagingGeneration(kWeightLayer), uuid);
+    EXPECT_EQ(relay_ws->StagingGeneration(kWeightLayer), uuid);
+    const std::vector<uint8_t> expected_tiled = tile_bf16(next_w);
+    EXPECT_EQ(read_device_tiled(seed), expected_tiled);
+    EXPECT_EQ(read_device_tiled(relay), expected_tiled);
+    for (size_t j = 0; j < kSegments; ++j) {
+      EXPECT_EQ(relay_patch[j * seg_bytes + max_active_bytes], 0xBB);
+    }
+    seed_ws->ForgetPushProgress(uuid);
+    relay_ws->ForgetPushProgress(uuid);
+  };
+
+  // Round 11: multi-page BF16 delta (6 changed elements across 2 segments / 4
+  // pages); active wire bytes = 2 * (16 + 2 + 4) * 4 = 176 B vs 2,192 B full.
+  run_relay_delta_round(/*base_gen=*/10, /*uuid=*/11, w1, w2,
+                        /*expected_applied=*/6);
+
+  // Round 12: 0-change frozen BF16 delta (entry_count == 0); active wire bytes
+  // = 2 * (16 + 2 + 0) * 4 = 144 B (header + 2-word directory only).
+  run_relay_delta_round(/*base_gen=*/11, /*uuid=*/12, w2, w2,
+                        /*expected_applied=*/0);
+}
+
 }  // namespace
 
 class WeightSynchronizerBaseTestPeer {
@@ -5019,9 +6751,28 @@ class WeightSynchronizerBaseTestPeer {
     StageForTest(ws, version);
     return WeightSynchronizerBase::StagingReadPin::Acquire(ws, version);
   }
+  static absl::Status WaitForPatchReady(WeightSynchronizerBase& ws,
+                                        size_t weight_layer_idx) {
+    std::shared_ptr<WeightSynchronizerBase::LayerTileReady> ready;
+    {
+      absl::MutexLock l(ws.tile_ready_mu_);
+      if (weight_layer_idx < ws.layer_patch_ready_.size()) {
+        ready = ws.layer_patch_ready_[weight_layer_idx];
+      }
+    }
+    if (ready == nullptr) {
+      return absl::FailedPreconditionError("layer patch ready not armed");
+    }
+    return ready->Wait();
+  }
 };
 
 namespace {
+absl::Status WaitForPatchReadyForTest(WeightSynchronizerBase& ws,
+                                      size_t weight_layer_idx) {
+  return WeightSynchronizerBaseTestPeer::WaitForPatchReady(ws,
+                                                           weight_layer_idx);
+}
 using ::absl::StatusCode;
 using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
@@ -6554,6 +8305,26 @@ TEST_F(WeightSynchronizerTest,
                        LayerNotifyingSynchronizer::CreateCpu(1, 4096));
   ABSL_EXPECT_OK(plain_engine->PrepareVersionedReceive(req, {}));
   ABSL_EXPECT_OK(plain_engine->GetSession(kUuid));
+}
+
+TEST_F(WeightSynchronizerTest, PrepareVersionedReceiveRejectsDeltaEngines) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  std::unique_ptr<DeltaReceiver> receiver =
+      DeltaReceiver::Create(client.get(), /*auto_h2d=*/false);
+  ASSERT_NE(receiver, nullptr);
+  WeightSynchronizerBase& ws = receiver->ws();
+  constexpr uint64_t kUuid = 1602;
+  EXPECT_THAT(ws.PrepareVersionedReceive(MakeRecvReq(kUuid), {}),
+              StatusIs(StatusCode::kUnimplemented,
+                       AllOf(HasSubstr("uuid=1602"),
+                             HasSubstr("delta weight sync"))));
+  EXPECT_THAT(ws.GetSession(kUuid), StatusIs(StatusCode::kNotFound));
+  EXPECT_FALSE(Peer::IsActive(ws, kUuid));
+  EXPECT_FALSE(Peer::HasLiveSession(ws, kUuid));
+  EXPECT_EQ(Peer::AnySession(ws, kUuid), nullptr);
+  // A malformed request still gets InvalidArgument before the delta check.
+  EXPECT_THAT(ws.PrepareVersionedReceive(MakeRecvReq(0), {}),
+              StatusIs(StatusCode::kInvalidArgument));
 }
 }  // namespace
 }  // namespace weight_sync

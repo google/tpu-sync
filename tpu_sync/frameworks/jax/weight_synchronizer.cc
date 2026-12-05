@@ -28,6 +28,7 @@
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/v1/rate_limiter.h"
 #include "xla/future.h"
@@ -36,7 +37,6 @@
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
 
 #ifndef WITHOUT_PYTHON
-#include "absl/strings/str_cat.h"
 #include <nanobind/nanobind.h>
 #include "tpu_sync/frameworks/jax/utils.h"
 #endif
@@ -56,28 +56,26 @@ absl::StatusOr<std::unique_ptr<WeightSynchronizer>> WeightSynchronizer::Create(
     bool unsafe_skip_buffer_lock, std::optional<int> listener_port,
     std::optional<std::string> bind_ip, bool auto_h2d,
     std::optional<std::vector<int64_t>> global_shard_indices) {
+  return CreateWithDelta(jax_arrays, weight_sync::DeltaSyncOptions{},
+                         local_port, parallelism, unsafe_skip_buffer_lock,
+                         listener_port, std::move(bind_ip), auto_h2d,
+                         std::move(global_shard_indices));
+}
+
+absl::StatusOr<std::unique_ptr<WeightSynchronizer>>
+WeightSynchronizer::CreateWithDelta(
+    nanobind::list jax_arrays, const weight_sync::DeltaSyncOptions& delta,
+    std::optional<int> local_port, int parallelism,
+    bool unsafe_skip_buffer_lock, std::optional<int> listener_port,
+    std::optional<std::string> bind_ip, bool auto_h2d,
+    std::optional<std::vector<int64_t>> global_shard_indices) {
   try {
     std::vector<std::vector<raiden::RaidenBufferHandle>> layer_buffers =
         tpu_raiden::jax::UnpackJaxArrays(jax_arrays, unsafe_skip_buffer_lock);
-    if (layer_buffers.empty()) {
-      return absl::InvalidArgumentError(
-          "WeightSynchronizer::Create: jax_arrays yielded no layer buffers");
-    }
-    ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<weight_sync::WeightSynchronizerBase> base,
-        weight_sync::WeightSynchronizerBase::Create(
-            layer_buffers, local_port, /*external_host_ptrs=*/std::nullopt,
-            unsafe_skip_buffer_lock, parallelism, listener_port,
-            std::move(bind_ip), /*layer_names=*/std::vector<std::string>{},
-            auto_h2d));
-    std::vector<int> local_shard_indices(base->num_shards());
-    std::iota(local_shard_indices.begin(), local_shard_indices.end(), 0);
-    base->SetLocalShardIndices(std::move(local_shard_indices));
-    if (global_shard_indices.has_value()) {
-      base->SetGlobalShardIndices(*std::move(global_shard_indices));
-    }
-    return absl::WrapUnique(
-        new WeightSynchronizer(std::move(base), unsafe_skip_buffer_lock));
+    return CreateFromLayerBuffers(layer_buffers, delta, local_port, parallelism,
+                                  unsafe_skip_buffer_lock, listener_port,
+                                  std::move(bind_ip), auto_h2d,
+                                  std::move(global_shard_indices));
   } catch (const std::exception& e) {
     return absl::InternalError(
         absl::StrCat("WeightSynchronizer::Create failed: ", e.what()));
@@ -88,26 +86,73 @@ absl::Status WeightSynchronizer::BindWeights(nanobind::list jax_arrays) {
   try {
     std::vector<std::vector<raiden::RaidenBufferHandle>> layer_buffers =
         tpu_raiden::jax::UnpackJaxArrays(jax_arrays, unsafe_skip_buffer_lock_);
-    if (layer_buffers.empty()) {
-      return absl::InvalidArgumentError(
-          "Empty layer buffers provided to BindWeights");
-    }
-    if (layer_buffers.size() != num_layers()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Layer count mismatch in BindWeights: expected ",
-                       num_layers(), ", got ", layer_buffers.size()));
-    }
-    if (layer_buffers[0].size() != num_shards()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Shard count mismatch in BindWeights: expected ",
-                       num_shards(), ", got ", layer_buffers[0].size()));
-    }
-    return base_->BindWeights(layer_buffers);
+    return BindLayerBuffers(layer_buffers);
   } catch (const std::exception& e) {
     return absl::InternalError(e.what());
   }
 }
 #endif
+
+absl::StatusOr<std::unique_ptr<WeightSynchronizer>>
+WeightSynchronizer::CreateFromLayerBuffers(
+    const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+    const weight_sync::DeltaSyncOptions& delta, std::optional<int> local_port,
+    int parallelism, bool unsafe_skip_buffer_lock,
+    std::optional<int> listener_port, std::optional<std::string> bind_ip,
+    bool auto_h2d, std::optional<std::vector<int64_t>> global_shard_indices) {
+  if (layer_buffers.empty()) {
+    return absl::InvalidArgumentError(
+        "WeightSynchronizer::Create: jax_arrays yielded no layer buffers");
+  }
+  std::unique_ptr<weight_sync::WeightSynchronizerBase> base;
+  if (delta.layers.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        base, weight_sync::WeightSynchronizerBase::Create(
+                  layer_buffers, local_port,
+                  /*external_host_ptrs=*/std::nullopt, unsafe_skip_buffer_lock,
+                  parallelism, listener_port, std::move(bind_ip),
+                  /*layer_names=*/std::vector<std::string>{}, auto_h2d));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        base, weight_sync::WeightSynchronizerBase::CreateWithDelta(
+                  layer_buffers, delta, local_port, unsafe_skip_buffer_lock,
+                  parallelism, listener_port, std::move(bind_ip),
+                  /*layer_names=*/std::vector<std::string>{}, auto_h2d));
+  }
+  std::vector<int> local_shard_indices(base->num_shards());
+  std::iota(local_shard_indices.begin(), local_shard_indices.end(), 0);
+  base->SetLocalShardIndices(std::move(local_shard_indices));
+  if (global_shard_indices.has_value()) {
+    base->SetGlobalShardIndices(*std::move(global_shard_indices));
+  }
+#ifndef WITHOUT_PYTHON
+  return absl::WrapUnique(
+      new WeightSynchronizer(std::move(base), unsafe_skip_buffer_lock));
+#else
+  return absl::WrapUnique(new WeightSynchronizer(std::move(base)));
+#endif
+}
+
+absl::Status WeightSynchronizer::BindLayerBuffers(
+    const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers) {
+  if (layer_buffers.empty()) {
+    return absl::InvalidArgumentError(
+        "Empty layer buffers provided to BindWeights");
+  }
+  if (layer_buffers.size() != num_weight_layers()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Layer count mismatch in BindWeights: expected ",
+                     num_weight_layers(), ", got ", layer_buffers.size()));
+  }
+  for (size_t i = 0; i < layer_buffers.size(); ++i) {
+    if (layer_buffers[i].size() != num_shards()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Shard count mismatch in BindWeights at layer ", i, ": expected ",
+          num_shards(), ", got ", layer_buffers[i].size()));
+    }
+  }
+  return base_->BindWeights(layer_buffers);
+}
 
 WeightSynchronizer::WeightSynchronizer(
     std::unique_ptr<weight_sync::WeightSynchronizerBase> base)
@@ -121,6 +166,15 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizer::D2h(uint64_t uuid) {
 
 absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizer::H2d(uint64_t uuid) {
   return base_->H2d(uuid);
+}
+
+std::vector<weight_sync::DeltaPatchLayerInfo>
+WeightSynchronizer::delta_patch_layers() const {
+  return base_->delta_patch_layers();
+}
+
+uint64_t WeightSynchronizer::StagingGeneration(size_t layer_idx) const {
+  return base_->StagingGeneration(layer_idx);
 }
 
 absl::Status WeightSynchronizer::WaitForTransferCompletion(uint64_t uuid) {
@@ -176,6 +230,10 @@ std::vector<RaidenTransferEndpoint> WeightSynchronizer::get_local_endpoints()
 }
 
 size_t WeightSynchronizer::num_layers() const { return base_->num_layers(); }
+
+size_t WeightSynchronizer::num_weight_layers() const {
+  return base_->num_weight_layers();
+}
 
 size_t WeightSynchronizer::num_shards() const { return base_->num_shards(); }
 

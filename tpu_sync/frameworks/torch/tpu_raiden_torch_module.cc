@@ -59,6 +59,7 @@
 #include "tpu_sync/solutions/mooncake/torch/mooncake_provider_bindings.h"
 #include "tpu_sync/telemetry/python/telemetry_binding.h"
 #include "tpu_sync/transport/peer_endpoint.h"
+#include "tpu_sync/weight_sync/weight_synchronizer_base.h"
 
 namespace nb = nanobind;
 
@@ -911,9 +912,9 @@ NB_MODULE(_tpu_raiden_torch, m) {
               &tpu_raiden::weight_sync::WeightSyncMetrics::last_staging_time_ms)
       .def_ro("last_tiling_time_ms",
               &tpu_raiden::weight_sync::WeightSyncMetrics::last_tiling_time_ms)
-      .def_ro("last_detiling_time_ms",
-              &tpu_raiden::weight_sync::WeightSyncMetrics::
-                  last_detiling_time_ms)
+      .def_ro(
+          "last_detiling_time_ms",
+          &tpu_raiden::weight_sync::WeightSyncMetrics::last_detiling_time_ms)
       .def_ro("last_total_push_resharded_time_ms",
               &tpu_raiden::weight_sync::WeightSyncMetrics::
                   last_total_push_resharded_time_ms)
@@ -933,14 +934,14 @@ NB_MODULE(_tpu_raiden_torch, m) {
               &tpu_raiden::weight_sync::WeightSyncMetrics::total_h2d_time_ms)
       .def_ro("total_h2h_time_ms",
               &tpu_raiden::weight_sync::WeightSyncMetrics::total_h2h_time_ms)
-      .def_ro("total_staging_time_ms",
-              &tpu_raiden::weight_sync::WeightSyncMetrics::
-                  total_staging_time_ms)
+      .def_ro(
+          "total_staging_time_ms",
+          &tpu_raiden::weight_sync::WeightSyncMetrics::total_staging_time_ms)
       .def_ro("total_tiling_time_ms",
               &tpu_raiden::weight_sync::WeightSyncMetrics::total_tiling_time_ms)
-      .def_ro("total_detiling_time_ms",
-              &tpu_raiden::weight_sync::WeightSyncMetrics::
-                  total_detiling_time_ms)
+      .def_ro(
+          "total_detiling_time_ms",
+          &tpu_raiden::weight_sync::WeightSyncMetrics::total_detiling_time_ms)
       .def_ro("total_push_resharded_time_ms",
               &tpu_raiden::weight_sync::WeightSyncMetrics::
                   total_push_resharded_time_ms)
@@ -958,7 +959,17 @@ NB_MODULE(_tpu_raiden_torch, m) {
               &tpu_raiden::weight_sync::WeightSyncMetrics::d2h_call_count)
       .def_ro("push_resharded_call_count",
               &tpu_raiden::weight_sync::WeightSyncMetrics::
-                  push_resharded_call_count);
+                  push_resharded_call_count)
+      .def_ro("last_delta_applied_elements",
+              &tpu_raiden::weight_sync::WeightSyncMetrics::
+                  last_delta_applied_elements)
+      .def_ro(
+          "last_delta_validate_ms",
+          &tpu_raiden::weight_sync::WeightSyncMetrics::last_delta_validate_ms)
+      .def_ro("last_delta_apply_ms",
+              &tpu_raiden::weight_sync::WeightSyncMetrics::last_delta_apply_ms)
+      .def_ro("last_delta_h2d_ms",
+              &tpu_raiden::weight_sync::WeightSyncMetrics::last_delta_h2d_ms);
 
   // =========================================================================
   // 4. Bind KVCacheStore

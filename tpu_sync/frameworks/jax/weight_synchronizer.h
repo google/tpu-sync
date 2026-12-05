@@ -58,8 +58,23 @@ class WeightSynchronizer {
       std::optional<int> listener_port = std::nullopt,
       std::optional<std::string> bind_ip = std::nullopt, bool auto_h2d = false,
       std::optional<std::vector<int64_t>> global_shard_indices = std::nullopt);
+  // As Create(), with delta sync turned on as described by `delta` (see
+  // weight_sync::DeltaSyncOptions). An empty `delta` is the same as Create().
+  static absl::StatusOr<std::unique_ptr<WeightSynchronizer>> CreateWithDelta(
+      nanobind::list jax_arrays, const weight_sync::DeltaSyncOptions& delta,
+      std::optional<int> local_port = std::nullopt, int parallelism = 1,
+      bool unsafe_skip_buffer_lock = false,
+      std::optional<int> listener_port = std::nullopt,
+      std::optional<std::string> bind_ip = std::nullopt, bool auto_h2d = false,
+      std::optional<std::vector<int64_t>> global_shard_indices = std::nullopt);
   absl::Status BindWeights(nanobind::list jax_arrays);
 #endif
+  // Rebinds device buffers in-place from unpacked PJRT handles. Expects
+  // `num_weight_layers()` layers (excluding host-only delta patch layers) and
+  // `num_shards()` shards in every layer.
+  absl::Status BindLayerBuffers(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>&
+          layer_buffers);
 
   ~WeightSynchronizer();
 
@@ -68,6 +83,11 @@ class WeightSynchronizer {
   absl::Status WaitForTransferCompletion(uint64_t uuid = 0);
   void SetSkipTiling(const std::vector<bool>& skip_tiling);
   void SetSkipTiling(bool skip_all);
+
+  // The patch layers of delta sync, in layer order; empty when it is off.
+  std::vector<weight_sync::DeltaPatchLayerInfo> delta_patch_layers() const;
+  // See WeightSynchronizerBase::StagingGeneration().
+  uint64_t StagingGeneration(size_t layer_idx) const;
 
   weight_sync::WeightSyncMetrics GetMetrics() const;
   void ResetMetrics();
@@ -87,11 +107,24 @@ class WeightSynchronizer {
   std::vector<RaidenTransferEndpoint> get_local_endpoints() const;
 
   size_t num_layers() const;
+  size_t num_weight_layers() const;
   size_t num_shards() const;
   size_t slice_byte_size() const;
 
   void test_only_set_bandwidth_limit(double test_only_simulated_egress_gbps,
                                      double test_only_simulated_ingress_gbps);
+
+  // Creates a device-backed synchronizer from already unpacked PJRT buffers,
+  // optionally enabling delta sync via `delta` (empty leaves delta sync off).
+  static absl::StatusOr<std::unique_ptr<WeightSynchronizer>>
+  CreateFromLayerBuffers(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+      const weight_sync::DeltaSyncOptions& delta = {},
+      std::optional<int> local_port = std::nullopt, int parallelism = 1,
+      bool unsafe_skip_buffer_lock = false,
+      std::optional<int> listener_port = std::nullopt,
+      std::optional<std::string> bind_ip = std::nullopt, bool auto_h2d = false,
+      std::optional<std::vector<int64_t>> global_shard_indices = std::nullopt);
 
   // Creates a CPU-only (no PJRT device buffers) synchronizer for tests and
   // remote workers; see WeightSynchronizerBase::Create for failure modes.

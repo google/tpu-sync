@@ -46,6 +46,10 @@ _METRIC_FIELDS = (
     "total_detiled_bytes",
     "d2h_call_count",
     "push_resharded_call_count",
+    "last_delta_applied_elements",
+    "last_delta_validate_ms",
+    "last_delta_apply_ms",
+    "last_delta_h2d_ms",
 )
 
 
@@ -63,6 +67,10 @@ class WeightSyncCommonTest(absltest.TestCase):
         total_h2h_time_ms=1.0,
         total_h2h_bytes=3_000_000,
         d2h_call_count=3,
+        last_delta_applied_elements=42,
+        last_delta_validate_ms=1.25,
+        last_delta_apply_ms=2.5,
+        last_delta_h2d_ms=3.75,
     )
     # Bytes recorded with zero time must not divide by zero.
     fields.update(last_tiling_time_ms=0.0, last_tiled_bytes=1_000)

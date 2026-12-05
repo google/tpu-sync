@@ -36,7 +36,13 @@ def metrics_to_dict(m: Any) -> dict[str, float | int]:
 
   Returns:
     The raw `last_*`, `total_*` and call count fields, plus `*_bandwidth_gbps`
-    values derived from the matching bytes and time fields.
+    values derived from the matching bytes and time fields. For
+    `last_delta_{validate,apply,h2d}_ms` (0.0 for FULL rounds): with
+    `auto_h2d=True`, they report cumulative per-layer max-shard work time
+    (summed across patched layers, not wall-clock span, since layers overlap
+    with each other and network receive); with `auto_h2d=False`, validate and
+    apply report the round's wall-clock phase spans and `last_delta_h2d_ms` is
+    0.0 (H2D runs via explicit `h2d()`).
   """
   return {
       "last_d2h_time_ms": m.last_d2h_time_ms,
@@ -65,6 +71,10 @@ def metrics_to_dict(m: Any) -> dict[str, float | int]:
       "total_detiled_bytes": m.total_detiled_bytes,
       "d2h_call_count": m.d2h_call_count,
       "push_resharded_call_count": m.push_resharded_call_count,
+      "last_delta_applied_elements": m.last_delta_applied_elements,
+      "last_delta_validate_ms": m.last_delta_validate_ms,
+      "last_delta_apply_ms": m.last_delta_apply_ms,
+      "last_delta_h2d_ms": m.last_delta_h2d_ms,
       "d2h_bandwidth_gbps": _bandwidth_gbps(
           m.last_d2h_bytes, m.last_d2h_time_ms
       ),

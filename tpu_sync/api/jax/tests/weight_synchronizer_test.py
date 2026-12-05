@@ -50,6 +50,127 @@ def _send_control_request(
   return response
 
 
+_RDLT_MAGIC = 0x544C4452  # "RDLT"
+_RDLT_VERSION = 1
+_RDLT_HEADER_WORDS = 16
+_RDLT_STATUS_OK = 0
+_CRC32C_POLY = 0x82F63B78
+
+
+def _crc32c(data: bytes) -> int:
+  crc = 0xFFFFFFFF
+  for byte in data:
+    crc ^= byte
+    for _ in range(8):
+      crc = (crc >> 1) ^ _CRC32C_POLY if (crc & 1) else (crc >> 1)
+  return crc ^ 0xFFFFFFFF
+
+
+def _encode_i8_segment(
+    *,
+    base_gen: int,
+    new_gen: int,
+    shard_elements: int,
+    capacity: int,
+    entries: list[tuple[int, int]],
+) -> np.ndarray:
+  num_pages = 1
+  words = np.zeros(_RDLT_HEADER_WORDS + num_pages + capacity, dtype=np.uint32)
+  words[0] = _RDLT_MAGIC
+  words[1] = _RDLT_VERSION
+  words[2] = 1  # element_size = 1 byte
+  words[3] = _RDLT_STATUS_OK
+  words[4] = base_gen & 0xFFFFFFFF
+  words[5] = (base_gen >> 32) & 0xFFFFFFFF
+  words[6] = new_gen & 0xFFFFFFFF
+  words[7] = (new_gen >> 32) & 0xFFFFFFFF
+  words[8] = shard_elements & 0xFFFFFFFF
+  words[9] = (shard_elements >> 32) & 0xFFFFFFFF
+  words[10] = capacity
+  words[11] = len(entries)
+  words[12] = len(entries) & 0xFFFFFFFF
+  words[13] = (len(entries) >> 32) & 0xFFFFFFFF
+  words[14] = num_pages
+  words[16] = len(entries)  # directory[0]
+  for i, (idx, val) in enumerate(entries):
+    words[17 + i] = ((idx & 0xFFFFFF) << 8) | (val & 0xFF)
+  crc_bytes = (
+      words[:15].tobytes()
+      + words[
+          _RDLT_HEADER_WORDS : _RDLT_HEADER_WORDS + num_pages + len(entries)
+      ].tobytes()
+  )
+  words[15] = _crc32c(crc_bytes)
+  return words
+
+
+class _StubShard:
+
+  def __init__(self, index):
+    self.index = index
+
+
+class _StubArray:
+
+  def __init__(self, shape, index):
+    self.shape = shape
+    self.addressable_shards = [_StubShard(index)]
+
+
+def _live_np(arr: jax.Array) -> np.ndarray:
+  # Read via a JAX op (+ 0) so JAX's cached _npy_value does not hide subsequent
+  # in-place H2D writes into the same PJRT buffer.
+  return np.asarray(arr + jnp.zeros((), dtype=arr.dtype))
+
+
+def _run_layer_transfer(
+    test_case: absltest.TestCase,
+    ws_source: WeightSynchronizer,
+    ws_dest: WeightSynchronizer,
+    uuid: int,
+    layer_shard_bytes: tuple[tuple[int, int], ...],
+    num_shards: int = 4,
+) -> None:
+  dst_req = raiden_service_pb2.ControlRequest(
+      command=raiden_service_pb2.ControlRequest.COMMAND_START_TRANSFER,
+      start_transfer_request=raiden_service_pb2.StartTransferRequest(
+          is_sender=False,
+          uuid=uuid,
+          expected_block_count=len(layer_shard_bytes) * num_shards,
+          expected_layer_chunk_counts={
+              layer_idx: num_shards for layer_idx, _ in layer_shard_bytes
+          },
+      ),
+  )
+  resp = _send_control_request(ws_dest.listener_port, dst_req)
+  test_case.assertTrue(resp.success, resp.message)
+
+  src_transfer_req = raiden_service_pb2.StartTransferRequest(
+      is_sender=True,
+      uuid=uuid,
+      skip_d2h=True,
+  )
+  for layer_idx, shard_bytes in layer_shard_bytes:
+    for shard_idx in range(num_shards):
+      entry = src_transfer_req.shard_push_schedules[shard_idx].entries.add()
+      entry.dst_peer = f"127.0.0.1:{ws_dest.local_port}"
+      entry.dst_shard_idx = shard_idx
+      entry.src_offset_bytes = 0
+      entry.dst_offset_bytes = 0
+      entry.size_bytes = shard_bytes
+      entry.count = 1
+      entry.layer_idx = layer_idx
+  resp = _send_control_request(
+      ws_source.listener_port,
+      raiden_service_pb2.ControlRequest(
+          command=raiden_service_pb2.ControlRequest.COMMAND_START_TRANSFER,
+          start_transfer_request=src_transfer_req,
+      ),
+  )
+  test_case.assertTrue(resp.success, resp.message)
+  ws_dest.wait_for_transfer_completion(uuid)
+
+
 class WeightSynchronizerIntegrationTest(absltest.TestCase):
 
   def setUp(self):
@@ -725,6 +846,376 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
     for shard_idx in range(4):
       dst_buf = ws_dest.get_host_buffer(layer_idx=0, shard_idx=shard_idx)
       np.testing.assert_array_equal(dst_buf[:64], 10 + shard_idx)
+
+  def _make_delta_test_arrays(
+      self, i8_fill: int, f32_fill: float
+  ) -> list[jax.Array]:
+    sharding_2d = jax.sharding.NamedSharding(
+        self.mesh_2d, jax.sharding.PartitionSpec("x", "y")
+    )
+    arrs = [
+        jax.device_put(jnp.full((8, 16), i8_fill, dtype=jnp.int8), sharding_2d),
+        jax.device_put(
+            jnp.full((8, 8), f32_fill, dtype=jnp.float32), sharding_2d
+        ),
+    ]
+    for arr in arrs:
+      arr.block_until_ready()
+    return arrs
+
+  def test_delta_layers_metadata_and_validation(self):
+    arrs = self._make_delta_test_arrays(0, 0.0)
+
+    # Delta off (None or empty dict): no patch layers, generation stays 0.
+    for empty_delta in (None, {}):
+      ws_off = WeightSynchronizer(
+          jax_arrays=arrs,
+          local_port=0,
+          unsafe_skip_buffer_lock=True,
+          bind_ip="127.0.0.1",
+          delta_layers=empty_delta,
+      )
+      self.addCleanup(ws_off.shutdown)
+      self.assertEmpty(ws_off.delta_patch_layers())
+      self.assertEqual(ws_off.num_weight_layers, 2)
+      self.assertEqual(ws_off.num_layers, 2)
+      self.assertEqual(ws_off.staging_generation(0), 0)
+
+    # Delta on for layer 0 (1-byte [8, 16] split 2x2 locally, 4x4 on sender).
+    ws = WeightSynchronizer(
+        jax_arrays=arrs,
+        local_port=0,
+        unsafe_skip_buffer_lock=True,
+        bind_ip="127.0.0.1",
+        delta_layers={0: {"patch_capacity": 64, "sender_shards": [4, 4]}},
+    )
+    self.addCleanup(ws.shutdown)
+    self.assertEqual(
+        ws.delta_patch_layers(),
+        [{
+            "patch_layer_idx": 2,
+            "weight_layer_idx": 0,
+            "patch_capacity": 64,
+            "segment_words": _RDLT_HEADER_WORDS + 1 + 64,
+            "segments_per_shard": [4, 4, 4, 4],
+        }],
+    )
+    self.assertEqual(ws.staging_generation(0), 0)
+    self.assertEqual(ws.staging_generation(1), 0)
+    patch_buf = ws.get_host_buffer(layer_idx=2, shard_idx=0)
+    self.assertEqual(patch_buf.size, 4 * (_RDLT_HEADER_WORDS + 1 + 64) * 4)
+
+    # Integer validation traps on h2d(uuid), wait_for_transfer_completion(uuid),
+    # and staging_generation(layer_idx), plus numpy.integer parity with FFI.
+    self.assertEqual(ws.staging_generation(np.int64(0)), 0)
+    for bad_uuid in (True, False, np.bool_(True), -1, 1 << 64, 1.5, "1"):
+      with self.assertRaisesRegex(ValueError, "uuid"):
+        ws.h2d(bad_uuid)
+      with self.assertRaisesRegex(ValueError, "uuid"):
+        ws.wait_for_transfer_completion(bad_uuid)
+    for bad_layer_idx in (
+        True,
+        False,
+        np.bool_(True),
+        -1,
+        2,
+        99,
+        1 << 64,
+        0.0,
+        "0",
+    ):
+      with self.assertRaisesRegex(ValueError, "layer_idx"):
+        ws.staging_generation(bad_layer_idx)
+
+    # Invalid specs rejected by Python validation with ValueError.
+    py_bad_cases = (
+        ([], "mapping or None"),
+        (
+            {True: {"patch_capacity": 64, "sender_shards": [4, 4]}},
+            "not bool",
+        ),
+        (
+            {np.bool_(True): {"patch_capacity": 64, "sender_shards": [4, 4]}},
+            "not bool",
+        ),
+        (
+            {-1: {"patch_capacity": 64, "sender_shards": [4, 4]}},
+            ">= 0",
+        ),
+        (
+            {5: {"patch_capacity": 64, "sender_shards": [4, 4]}},
+            "names array 5",
+        ),
+        ({0: "not_a_mapping"}, "must be a mapping"),
+        ({0: {"patch_capacity": 64}}, "invalid keys"),
+        (
+            {
+                0: {
+                    "patch_capacity": 64,
+                    "sender_shards": [4, 4],
+                    1: 2,
+                    "extra": 3,
+                }
+            },
+            "invalid keys",
+        ),
+        (
+            {0: {"patch_capacity": True, "sender_shards": [4, 4]}},
+            "not bool",
+        ),
+        (
+            {0: {"patch_capacity": 0, "sender_shards": [4, 4]}},
+            ">= 1",
+        ),
+        (
+            {0: {"patch_capacity": 1 << 32, "sender_shards": [4, 4]}},
+            "<=",
+        ),
+        (
+            {0: {"patch_capacity": 64, "sender_shards": "44"}},
+            "sequence of ints",
+        ),
+        (
+            {0: {"patch_capacity": 64, "sender_shards": [True, 4]}},
+            "not bool",
+        ),
+        (
+            {0: {"patch_capacity": 64, "sender_shards": [0, 4]}},
+            ">= 1",
+        ),
+        (
+            {0: {"patch_capacity": 64, "sender_shards": [4]}},
+            "does not match the array's shape",
+        ),
+    )
+    for bad_delta, pattern in py_bad_cases:
+      with self.assertRaisesRegex(ValueError, pattern):
+        WeightSynchronizer(
+            jax_arrays=arrs,
+            local_port=0,
+            unsafe_skip_buffer_lock=True,
+            bind_ip="127.0.0.1",
+            delta_layers=bad_delta,
+        )
+
+    # Non-unit slice step rejected loudly instead of silently dropping step.
+    strided_arr = _StubArray((8, 16), (slice(0, 8, 2), slice(0, 16)))
+    with self.assertRaisesRegex(ValueError, "non-unit slice step"):
+      WeightSynchronizer(
+          jax_arrays=[strided_arr],
+          global_shard_indices=[0],
+          delta_layers={0: {"patch_capacity": 8, "sender_shards": [1, 1]}},
+      )
+
+    # Invalid specs rejected by C++ CreateWithDelta (dtype / divisibility).
+    cpp_bad_cases = (
+        (
+            {1: {"patch_capacity": 64, "sender_shards": [2, 2]}},
+            "1-byte or 2-byte",
+        ),
+        (
+            {0: {"patch_capacity": 64, "sender_shards": [3, 4]}},
+            "not evenly divisible",
+        ),
+    )
+    for bad_delta, pattern in cpp_bad_cases:
+      with self.assertRaisesRegex(RuntimeError, pattern):
+        WeightSynchronizer(
+            jax_arrays=arrs,
+            local_port=0,
+            unsafe_skip_buffer_lock=True,
+            bind_ip="127.0.0.1",
+            delta_layers=bad_delta,
+        )
+
+  def test_delta_layers_rebind_preserves_staging_generation_and_delta_round(
+      self,
+  ):
+    """Regression test for Round-1 rebind with delta_layers enabled."""
+    for auto_h2d in (True, False):
+      with self.subTest(auto_h2d=auto_h2d):
+        src_arrs = self._make_delta_test_arrays(7, 5.0)
+        dst_arrs = self._make_delta_test_arrays(0, 0.0)
+
+        ws_source = WeightSynchronizer(
+            jax_arrays=src_arrs,
+            local_port=0,
+            unsafe_skip_buffer_lock=True,
+            listener_port=0,
+            bind_ip="127.0.0.1",
+        )
+        ws_dest = WeightSynchronizer(
+            jax_arrays=dst_arrs,
+            local_port=0,
+            unsafe_skip_buffer_lock=True,
+            listener_port=0,
+            bind_ip="127.0.0.1",
+            auto_h2d=auto_h2d,
+            delta_layers={0: {"patch_capacity": 64, "sender_shards": [4, 4]}},
+        )
+        self.addCleanup(ws_source.shutdown)
+        self.addCleanup(ws_dest.shutdown)
+        self.assertEqual(ws_dest.num_weight_layers, 2)
+        self.assertEqual(ws_dest.num_layers, 3)
+
+        # Round 0: FULL transfer (uuid=92001).
+        ws_source.d2h()
+        full_uuid = 92001
+        _run_layer_transfer(
+            self,
+            ws_source,
+            ws_dest,
+            full_uuid,
+            ((0, 4 * 8 * 1), (1, 4 * 4 * 4)),
+        )
+        if not auto_h2d:
+          ws_dest.h2d(np.uint64(full_uuid))
+        self.assertEqual(ws_dest.staging_generation(0), full_uuid)
+        self.assertEqual(ws_dest.staging_generation(1), full_uuid)
+        full_metrics = ws_dest.get_metrics()
+        self.assertEqual(full_metrics["last_delta_applied_elements"], 0)
+        self.assertEqual(full_metrics["last_delta_validate_ms"], 0.0)
+        self.assertEqual(full_metrics["last_delta_apply_ms"], 0.0)
+        self.assertEqual(full_metrics["last_delta_h2d_ms"], 0.0)
+        np.testing.assert_array_equal(np.asarray(dst_arrs[0]), 7)
+        np.testing.assert_array_equal(np.asarray(dst_arrs[1]), 5.0)
+
+        # Round 1 rebind: bind_weights() must expect num_weight_layers (2), not
+        # num_layers (3), and must preserve staging_generation across rebind.
+        rebound_dst_arrs = self._make_delta_test_arrays(-1, -1.0)
+        with self.assertRaisesRegex(RuntimeError, "expected 2, got 3"):
+          ws_dest.bind_weights(rebound_dst_arrs + [rebound_dst_arrs[0]])
+
+        ws_dest.bind_weights(rebound_dst_arrs)
+        self.assertEqual(ws_dest.staging_generation(0), full_uuid)
+        self.assertEqual(ws_dest.staging_generation(1), full_uuid)
+        self.assertLen(ws_dest.delta_patch_layers(), 1)
+
+        ws_dest.h2d(full_uuid)
+        np.testing.assert_array_equal(_live_np(rebound_dst_arrs[0]), 7)
+        np.testing.assert_array_equal(_live_np(rebound_dst_arrs[1]), 5.0)
+        np.testing.assert_array_equal(_live_np(dst_arrs[0]), 7)
+
+        # Round 1 DELTA transfer (uuid=92002): patch layer 0 via patch layer 2
+        # with distinct values per (shard, segment) to pin routing/ordering,
+        # and send layer 1 in full (updated to 9.0).
+        delta_uuid = 92002
+        patch_info = ws_dest.delta_patch_layers()[0]
+        patch_layer_idx = patch_info["patch_layer_idx"]
+        seg_words = patch_info["segment_words"]
+        segs_per_shard = patch_info["segments_per_shard"][0]
+        patch_shard_bytes = segs_per_shard * seg_words * 4
+        ws_delta_src = WeightSynchronizer.test_only_create_cpu_instance(
+            num_layers=3,
+            num_shards=4,
+            slice_byte_size=[4 * 8 * 1, 4 * 4 * 4, patch_shard_bytes],
+            local_port=0,
+            listener_port=0,
+            bind_ip="127.0.0.1",
+        )
+        self.addCleanup(ws_delta_src.shutdown)
+        for shard_idx in range(4):
+          dense_buf = ws_delta_src.get_host_buffer(
+              layer_idx=1, shard_idx=shard_idx
+          )
+          dense_buf[: 4 * 4 * 4] = (
+              np.full((4, 4), 9.0, dtype=np.float32).view(np.uint8).ravel()
+          )
+          # Source sender_shards=[4, 4] on [8, 16] => 2*4=8 elems per shard.
+          segs = [
+              _encode_i8_segment(
+                  base_gen=full_uuid,
+                  new_gen=delta_uuid,
+                  shard_elements=8,
+                  capacity=64,
+                  entries=[(0, 11 + 4 * shard_idx + seg_idx)],
+              )
+              for seg_idx in range(segs_per_shard)
+          ]
+          patch_buf = ws_delta_src.get_host_buffer(
+              layer_idx=patch_layer_idx, shard_idx=shard_idx
+          )
+          patch_buf[:patch_shard_bytes] = np.concatenate(segs).view(np.uint8)
+
+        _run_layer_transfer(
+            self,
+            ws_delta_src,
+            ws_dest,
+            delta_uuid,
+            ((1, 4 * 4 * 4), (patch_layer_idx, patch_shard_bytes)),
+        )
+        if not auto_h2d:
+          ws_dest.h2d(delta_uuid)
+
+        self.assertEqual(ws_dest.staging_generation(0), delta_uuid)
+        self.assertEqual(ws_dest.staging_generation(1), delta_uuid)
+        delta_metrics = ws_dest.get_metrics()
+        self.assertEqual(delta_metrics["last_delta_applied_elements"], 16)
+        if not auto_h2d:
+          self.assertEqual(delta_metrics["last_delta_h2d_ms"], 0.0)
+
+        expected_l0 = np.full((8, 16), 7, dtype=np.int8)
+        for shard_idx, shard in enumerate(
+            rebound_dst_arrs[0].addressable_shards
+        ):
+          row0, col0 = (
+              sl.indices(dim)[0]
+              for sl, dim in zip(shard.index, (8, 16), strict=True)
+          )
+          for seg_idx in range(segs_per_shard):
+            expected_l0[row0 + 2 * (seg_idx // 2), col0 + 4 * (seg_idx % 2)] = (
+                11 + 4 * shard_idx + seg_idx
+            )
+        np.testing.assert_array_equal(
+            _live_np(rebound_dst_arrs[0]), expected_l0
+        )
+        np.testing.assert_array_equal(_live_np(rebound_dst_arrs[1]), 9.0)
+        # Original Round 0 arrays remain untouched after rebind + Round 1 delta.
+        np.testing.assert_array_equal(_live_np(dst_arrs[0]), 7)
+        np.testing.assert_array_equal(_live_np(dst_arrs[1]), 5.0)
+
+        # Round 2 rejected patch (stale base_gen): wait raises RuntimeError and
+        # layer 0 keeps its prior staging_generation (Pass 1 validation fails
+        # before modifying staging).
+        bad_uuid = 92003
+        stale_seg = _encode_i8_segment(
+            base_gen=full_uuid,  # Stale: receiver now holds delta_uuid.
+            new_gen=bad_uuid,
+            shard_elements=8,
+            capacity=64,
+            entries=[(0, 99)],
+        )
+        for shard_idx in range(4):
+          patch_buf = ws_delta_src.get_host_buffer(
+              layer_idx=patch_layer_idx, shard_idx=shard_idx
+          )
+          patch_buf[:patch_shard_bytes] = np.tile(
+              stale_seg, segs_per_shard
+          ).view(np.uint8)
+        with self.assertRaisesRegex(RuntimeError, "base_generation|generation"):
+          _run_layer_transfer(
+              self,
+              ws_delta_src,
+              ws_dest,
+              bad_uuid,
+              ((patch_layer_idx, patch_shard_bytes),),
+          )
+        self.assertEqual(ws_dest.staging_generation(0), delta_uuid)
+        np.testing.assert_array_equal(
+            _live_np(rebound_dst_arrs[0]), expected_l0
+        )
+
+        ws_dest.reset_metrics()
+        reset_metrics = ws_dest.get_metrics()
+        self.assertEqual(reset_metrics["last_delta_applied_elements"], 0)
+        self.assertEqual(reset_metrics["last_delta_validate_ms"], 0.0)
+        self.assertEqual(reset_metrics["last_delta_apply_ms"], 0.0)
+        self.assertEqual(reset_metrics["last_delta_h2d_ms"], 0.0)
+
+        # Explicit d2h() overwrites host staging and clears staging_generation.
+        ws_dest.d2h()
+        self.assertEqual(ws_dest.staging_generation(0), 0)
+        self.assertEqual(ws_dest.staging_generation(1), 0)
 
 
 if __name__ == "__main__":

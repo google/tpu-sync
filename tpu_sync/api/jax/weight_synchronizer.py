@@ -14,13 +14,13 @@
 
 """High-performance JAX Weight Synchronizer for RL Trainer-Inference Pipelines."""
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Dict, List, Optional, Union
 
 import jax
 
 from tpu_sync.api import common
 from tpu_sync.api import weight_sync_common
-
 # Import Nanobind binary library directly E2E!
 from tpu_sync.frameworks.jax import _tpu_raiden_jax as _weight_synchronizer
 
@@ -38,6 +38,137 @@ get_raiden_metrics_prometheus_text = (
 )
 flush_cloud_logging = _weight_synchronizer.flush_cloud_logging
 
+_DELTA_LAYER_KEYS = frozenset({"patch_capacity", "sender_shards"})
+_UINT32_MAX = (1 << 32) - 1
+_INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
+
+
+def _require_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int = 0,
+    max_value: int | None = None,
+) -> int:
+  """Converts an integer (rejecting bool) within `[min_value, max_value]`."""
+  if isinstance(value, bool) or not isinstance(value, (int, jax.numpy.integer)):
+    raise ValueError(
+        f"{name} must be an int (not bool), got {type(value).__name__}:"
+        f" {value!r}"
+    )
+  int_value = int(value)
+  if int_value < min_value:
+    raise ValueError(f"{name} must be >= {min_value}, got {int_value}")
+  if max_value is not None and int_value > max_value:
+    raise ValueError(f"{name} must be <= {max_value}, got {int_value}")
+  return int_value
+
+
+def _delta_layer_specs(
+    jax_arrays: Sequence[Any],
+    delta_layers: Mapping[int, Mapping[str, Any]],
+) -> list[
+    tuple[int, int, list[int], list[int], list[list[int]], list[list[int]]]
+]:
+  """Builds the native description of the delta-encoded layers.
+
+  Args:
+    jax_arrays: The arrays the synchronizer is created on.
+    delta_layers: See `WeightSynchronizer.__init__`.
+
+  Returns:
+    One tuple per delta-encoded array, in index order: (index, patch capacity,
+    global shape, sender shards per dimension, start of each local shard's
+    slice, size of each local shard's slice).
+
+  Raises:
+    ValueError: If keys, counts, types, or shard slice steps are invalid.
+  """
+  validated_indices: list[int] = []
+  for raw_idx in delta_layers:
+    layer_idx = _require_int(raw_idx, "delta_layers key", min_value=0)
+    if layer_idx >= len(jax_arrays):
+      raise ValueError(
+          f"delta_layers names array {layer_idx}, but there are"
+          f" {len(jax_arrays)} arrays"
+      )
+    validated_indices.append(layer_idx)
+
+  specs = []
+  for layer_idx in sorted(validated_indices):
+    spec = delta_layers[layer_idx]
+    if not isinstance(spec, Mapping):
+      raise ValueError(
+          f"delta layer {layer_idx}: spec must be a mapping, got"
+          f" {type(spec).__name__}"
+      )
+    keys = set(spec.keys())
+    if keys != _DELTA_LAYER_KEYS:
+      missing = sorted(_DELTA_LAYER_KEYS - keys, key=repr)
+      extra = sorted(keys - _DELTA_LAYER_KEYS, key=repr)
+      raise ValueError(
+          f"delta layer {layer_idx}: invalid keys (missing={missing},"
+          f" unexpected={extra})"
+      )
+    patch_capacity = _require_int(
+        spec["patch_capacity"],
+        f"delta layer {layer_idx} patch_capacity",
+        min_value=1,
+        max_value=_UINT32_MAX,
+    )
+    raw_sender_shards = spec["sender_shards"]
+    if isinstance(raw_sender_shards, (str, bytes)) or not isinstance(
+        raw_sender_shards, Sequence
+    ):
+      raise ValueError(
+          f"delta layer {layer_idx}: sender_shards must be a sequence of ints,"
+          f" got {type(raw_sender_shards).__name__}"
+      )
+    arr = jax_arrays[layer_idx]
+    shape = [int(d) for d in arr.shape]
+    sender_shards = [
+        _require_int(
+            n,
+            f"delta layer {layer_idx} sender_shards[{dim_idx}]",
+            min_value=1,
+            max_value=_INT64_MAX,
+        )
+        for dim_idx, n in enumerate(raw_sender_shards)
+    ]
+    if len(sender_shards) != len(shape):
+      raise ValueError(
+          f"delta layer {layer_idx}: sender_shards {sender_shards} does not"
+          f" match the array's shape {shape}"
+      )
+    starts = []
+    sizes = []
+    for shard_idx, shard in enumerate(arr.addressable_shards):
+      shard_starts = []
+      shard_sizes = []
+      for dim_idx, (idx, dim) in enumerate(
+          zip(shard.index, shape, strict=True)
+      ):
+        start, stop, step = idx.indices(dim)
+        if step != 1:
+          raise ValueError(
+              f"delta layer {layer_idx} shard {shard_idx} dim {dim_idx}:"
+              f" non-unit slice step {step} is unsupported"
+          )
+        shard_starts.append(start)
+        shard_sizes.append(stop - start)
+      starts.append(shard_starts)
+      sizes.append(shard_sizes)
+    specs.append((
+        layer_idx,
+        patch_capacity,
+        shape,
+        sender_shards,
+        starts,
+        sizes,
+    ))
+  return specs
+
 
 class WeightSynchronizer:
   """Zero-copy distributed Weight Synchronizer for JAX."""
@@ -52,6 +183,7 @@ class WeightSynchronizer:
       bind_ip: Optional[str] = None,
       auto_h2d: bool = False,
       global_shard_indices: Optional[List[int]] = None,
+      delta_layers: Mapping[int, Mapping[str, Any]] | None = None,
   ):
     """Instantiates the Weight Synchronizer on a JAX weights list.
 
@@ -64,7 +196,28 @@ class WeightSynchronizer:
       bind_ip: Sockets server bind IP address.
       auto_h2d: Automatically execute H2D ingestion upon data arrival.
       global_shard_indices: Explicit vector of global shard indices.
+      delta_layers: Turns on delta weight sync for a receiver. Maps the index in
+        `jax_arrays` of each delta-encoded array to a mapping with
+        "patch_capacity" (entries per patch segment, matching the sender) and
+        "sender_shards" (number of shards the sender splits each dimension
+        into). One host-only patch layer per entry is appended after the weight
+        layers, in index order; see `delta_patch_layers`. None or empty leaves
+        delta sync off.
+
+    Raises:
+      ValueError: If `delta_layers` fails Python validation (wrong types,
+        missing or unexpected keys, out-of-range integer values, rank mismatch,
+        or a non-unit shard slice step).
+      RuntimeError: If native construction fails, including a delta layer whose
+        element size is not 1 or 2 bytes, a dimension not evenly divisible by
+        its sender shard count, or a local shard that is not a union of whole
+        sender shards.
     """
+    if delta_layers is not None and not isinstance(delta_layers, Mapping):
+      raise ValueError(
+          "delta_layers must be a mapping or None, got"
+          f" {type(delta_layers).__name__}"
+      )
     self._has_explicit_global_shard_indices = global_shard_indices is not None
     if global_shard_indices is None:
       if jax_arrays and hasattr(jax_arrays[0], "addressable_shards"):
@@ -101,16 +254,29 @@ class WeightSynchronizer:
         list(global_shard_indices) if global_shard_indices is not None else []
     )
 
-    self._impl = _weight_synchronizer.WeightSynchronizer(
-        jax_arrays,
-        local_port,
-        parallelism,
-        unsafe_skip_buffer_lock,
-        listener_port,
-        bind_ip,
-        auto_h2d,
-        global_shard_indices,
-    )
+    if delta_layers:
+      self._impl = _weight_synchronizer.WeightSynchronizer.create_with_delta(
+          jax_arrays,
+          _delta_layer_specs(jax_arrays, delta_layers),
+          local_port,
+          parallelism,
+          unsafe_skip_buffer_lock,
+          listener_port,
+          bind_ip,
+          auto_h2d,
+          global_shard_indices,
+      )
+    else:
+      self._impl = _weight_synchronizer.WeightSynchronizer(
+          jax_arrays,
+          local_port,
+          parallelism,
+          unsafe_skip_buffer_lock,
+          listener_port,
+          bind_ip,
+          auto_h2d,
+          global_shard_indices,
+      )
 
   @classmethod
   def test_only_create_cpu_instance(
@@ -167,13 +333,84 @@ class WeightSynchronizer:
     # the PyTorch `WeightSynchronizer.d2h()` does.
     self._impl.D2h()
 
-  def h2d(self) -> None:
-    """Triggers asynchronous Host-to-Device (H2D) copy of staged host buffer back to Device memory E2E."""
-    self._impl.H2d()
+  def h2d(self, uuid: int | None = None) -> None:
+    """Copies the staged host buffers of all weight layers to device.
+
+    Blocks until the copy completes. Waits for layers that an in-flight receive
+    tiles on arrival, relays pre-tiled, or patches (delta sync), but does not
+    select or wait for a default deferred full transfer to finish receiving:
+    call `wait_for_transfer_completion(uuid)` first.
+
+    Args:
+      uuid: Transfer UUID whose per-transfer skip-tiling settings apply and that
+        tags logs and telemetry. None (or 0) uses the latest settings.
+
+    Raises:
+      ValueError: If `uuid` is not an int (excluding bool) in `[0, 2**64)`.
+      RuntimeError: If the copy fails, including a rejected delta patch.
+    """
+    if uuid is not None:
+      uuid = _require_int(uuid, "uuid", min_value=0, max_value=_UINT64_MAX)
+    self._impl.H2d(uuid)
 
   def wait_for_transfer_completion(self, uuid: Optional[int] = None) -> None:
-    """Blocks until the transfer with the given UUID (or any transfer if None) has finished ingestion."""
+    """Blocks until the transfer finishes ingestion.
+
+    Args:
+      uuid: Transfer UUID to wait for, or None for any transfer.
+
+    Raises:
+      ValueError: If `uuid` is not an int (excluding bool) in `[0, 2**64)`.
+      RuntimeError: If the transfer fails (for example, with delta sync on,
+        when a patch is rejected).
+    """
+    if uuid is not None:
+      uuid = _require_int(uuid, "uuid", min_value=0, max_value=_UINT64_MAX)
     self._impl.wait_for_transfer_completion(uuid)
+
+  def delta_patch_layers(self) -> list[dict[str, Any]]:
+    """Returns the patch layers of delta sync, in layer order (empty when off).
+
+    Each entry has "patch_layer_idx", "weight_layer_idx", "patch_capacity",
+    "segment_words" (32-bit words per patch segment), and "segments_per_shard".
+    """
+    return [
+        {
+            "patch_layer_idx": patch_layer_idx,
+            "weight_layer_idx": weight_layer_idx,
+            "patch_capacity": patch_capacity,
+            "segment_words": segment_words,
+            "segments_per_shard": list(segments_per_shard),
+        }
+        for (
+            patch_layer_idx,
+            weight_layer_idx,
+            patch_capacity,
+            segment_words,
+            segments_per_shard,
+        ) in self._impl.delta_patch_layers()
+    ]
+
+  def staging_generation(self, layer_idx: int) -> int:
+    """Returns the generation held in host staging for a weight layer.
+
+    Args:
+      layer_idx: Weight layer index in `[0, num_weight_layers)`.
+
+    Returns:
+      The UUID of the transfer whose weights the layer's host staging holds
+      completely, or 0 if unknown (nothing was received yet, a receive is in
+      progress or failed, or a D2H overwrote staging). Always 0 when delta sync
+      is off.
+
+    Raises:
+      ValueError: If `layer_idx` is not an int (excluding bool) in
+        `[0, num_weight_layers)`.
+    """
+    layer_idx = _require_int(
+        layer_idx, "layer_idx", max_value=self.num_weight_layers - 1
+    )
+    return self._impl.staging_generation(layer_idx)
 
   def test_only_set_skip_tiling(self, skip: bool | List[bool]) -> None:
     """Sets whether D2H/H2D should skip CPU tiling/detiling (for testing only)."""
@@ -250,8 +487,13 @@ class WeightSynchronizer:
 
   @property
   def num_layers(self) -> int:
-    """Returns the total number of model weight layers registered."""
+    """Total registered layers (weight layers plus any delta patch layers)."""
     return self._impl.num_layers
+
+  @property
+  def num_weight_layers(self) -> int:
+    """Device weight layer count (excludes host-only delta patch layers)."""
+    return self._impl.num_weight_layers
 
   @property
   def num_shards(self) -> int:

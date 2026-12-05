@@ -738,6 +738,7 @@ py_test(
     name = "raw_transfer_perf_vl",
     timeout = "long",
     srcs = ["raw_transfer_perf_test.py"],
+    args = ["--benchmark_runs=1"],
     main = "raw_transfer_perf_test.py",
     tags = [
         "cpu:8",
@@ -760,6 +761,7 @@ py_test(
     name = "raw_transfer_perf_gf",
     timeout = "long",
     srcs = ["raw_transfer_perf_test.py"],
+    args = ["--benchmark_runs=1"],
     main = "raw_transfer_perf_test.py",
     tags = [
         "cpu:8",

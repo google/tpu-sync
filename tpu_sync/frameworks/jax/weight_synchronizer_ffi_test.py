@@ -23,6 +23,7 @@ import collections
 import dataclasses
 import importlib
 import importlib.util
+import math
 import os
 import socket
 import struct
@@ -750,6 +751,526 @@ class DeviceNumaNodesTest(absltest.TestCase):
       self.assertEqual(eps.hosts[1].devices, (devices.flat[1], devices.flat[3]))
     finally:
       weight_synchronizer_ffi.init_weight_synchronizer = original_init
+
+
+def _ipv4_mapped_words(ip: str) -> list[int]:
+  packed = b"\x00" * 10 + b"\xff\xff" + socket.inet_pton(socket.AF_INET, ip)
+  return list(struct.unpack("<4i", packed))
+
+
+def _loopback_endpoint_row() -> list[int]:
+  return (
+      _ipv4_mapped_words("127.0.0.1")
+      + [1000, 2000]
+      + _ipv4_mapped_words("127.0.0.1")
+  )
+
+
+class DeltaSyncTest(absltest.TestCase):
+
+  def test_patch_layer_infos_numbers_patch_layers_after_weight_layers(self):
+    arrays = [
+        jnp.zeros((4, 8), dtype=jnp.uint8),
+        jnp.zeros((2, 3), dtype=jnp.float32),
+        jnp.zeros((100,), dtype=jnp.int8),
+    ]
+
+    infos = weight_synchronizer_ffi.patch_layer_infos(arrays, None, [5, 0, 7])
+
+    self.assertEqual(
+        infos,
+        (
+            weight_synchronizer_ffi.PatchLayerInfo(
+                weight_layer_index=0,
+                patch_layer_index=3,
+                shard_elements=32,
+                capacity=5,
+                segment_words=16 + 1 + 5,
+                segment_bytes=4 * 22,
+            ),
+            weight_synchronizer_ffi.PatchLayerInfo(
+                weight_layer_index=2,
+                patch_layer_index=4,
+                shard_elements=100,
+                capacity=7,
+                segment_words=16 + 1 + 7,
+                segment_bytes=4 * 24,
+            ),
+        ),
+    )
+
+  def test_patch_layer_infos_adds_a_directory_word_per_16m_elements(self):
+    exactly_one_page = jnp.zeros((1 << 24,), dtype=jnp.uint8)
+    one_more = jnp.zeros(((1 << 24) + 1,), dtype=jnp.uint8)
+
+    infos = weight_synchronizer_ffi.patch_layer_infos(
+        [exactly_one_page, one_more], None, [10, 10]
+    )
+
+    self.assertEqual(infos[0].segment_words, 16 + 1 + 10)
+    self.assertEqual(infos[1].segment_words, 16 + 2 + 10)
+
+  def test_patch_layer_infos_two_byte_bf16_pages(self):
+    exactly_one_page = jnp.zeros((1 << 16,), dtype=jnp.bfloat16)
+    one_more = jnp.zeros(((1 << 16) + 1,), dtype=jnp.bfloat16)
+    embed_shard = jnp.zeros((970, 4096), dtype=jnp.bfloat16)
+
+    infos = weight_synchronizer_ffi.patch_layer_infos(
+        [exactly_one_page, one_more, embed_shard], None, [10, 10, 1024]
+    )
+
+    self.assertEqual(infos[0].shard_elements, 1 << 16)
+    self.assertEqual(infos[0].segment_words, 16 + 1 + 10)
+    self.assertEqual(infos[1].shard_elements, (1 << 16) + 1)
+    self.assertEqual(infos[1].segment_words, 16 + 2 + 10)
+    # 970 * 4096 = 3,973,120 elems -> ceil(3,973,120 / 65,536) = 61 pages.
+    self.assertEqual(infos[2].shard_elements, 970 * 4096)
+    self.assertEqual(infos[2].segment_words, 16 + 61 + 1024)
+    self.assertEqual(infos[2].segment_bytes, 4 * (16 + 61 + 1024))
+
+  def test_patch_layer_infos_rejects_bad_arguments(self):
+    byte_array = jnp.zeros((8,), dtype=jnp.uint8)
+    f32_array = jnp.zeros((8,), dtype=jnp.float32)
+    int4_array = jnp.zeros((8,), dtype=jnp.int4)
+    empty_array = jnp.zeros((0,), dtype=jnp.uint8)
+    with self.assertRaisesRegex(ValueError, "one per array"):
+      weight_synchronizer_ffi.patch_layer_infos([byte_array], None, [1, 2])
+    with self.assertRaisesRegex(ValueError, "1-byte or 2-byte"):
+      weight_synchronizer_ffi.patch_layer_infos([f32_array], None, [1])
+    with self.assertRaisesRegex(ValueError, "1-byte or 2-byte"):
+      weight_synchronizer_ffi.patch_layer_infos([int4_array], None, [1])
+    with self.assertRaisesRegex(ValueError, "empty shard"):
+      weight_synchronizer_ffi.patch_layer_infos([empty_array], None, [1])
+    with self.assertRaisesRegex(ValueError, "must be an integer"):
+      weight_synchronizer_ffi.patch_layer_infos([byte_array], None, [True])
+    with self.assertRaisesRegex(ValueError, r"\[0, 2\*\*31\)"):
+      weight_synchronizer_ffi.patch_layer_infos([byte_array], None, [-1])
+    with self.assertRaisesRegex(ValueError, "2 GiB"):
+      weight_synchronizer_ffi.patch_layer_infos([byte_array], None, [2**30])
+    # A 4-byte or sub-byte array that is not delta-encoded is fine.
+    self.assertEmpty(
+        weight_synchronizer_ffi.patch_layer_infos(
+            [f32_array, int4_array], None, [0, 0]
+        )
+    )
+
+  def test_pack_generations_splits_64_bit_values_into_int32_halves(self):
+    packed = weight_synchronizer_ffi._pack_generations(
+        (3 << 32) + 5, (0xFFFFFFFF << 32) + 0x80000001
+    )
+
+    self.assertEqual(packed.dtype, np.int32)
+    self.assertEqual(
+        packed.view(np.uint32).tolist(), [1, 5, 3, 0x80000001, 0xFFFFFFFF]
+    )
+
+  def test_pack_generations_without_base(self):
+    packed = weight_synchronizer_ffi._pack_generations(None, 9)
+
+    self.assertEqual(packed.tolist(), [0, 0, 0, 9, 0])
+
+  def test_pack_generations_rejects_out_of_range_and_bool_values(self):
+    with self.assertRaisesRegex(ValueError, "base generation"):
+      weight_synchronizer_ffi._pack_generations(-1, 1)
+    with self.assertRaisesRegex(ValueError, "base generation"):
+      weight_synchronizer_ffi._pack_generations(0, 1)
+    with self.assertRaisesRegex(ValueError, "new generation"):
+      weight_synchronizer_ffi._pack_generations(None, 0)
+    with self.assertRaisesRegex(ValueError, "new generation"):
+      weight_synchronizer_ffi._pack_generations(None, 2**64)
+    with self.assertRaisesRegex(ValueError, "must differ"):
+      weight_synchronizer_ffi._pack_generations(5, 5)
+    with self.assertRaisesRegex(ValueError, "must be an integer"):
+      weight_synchronizer_ffi._pack_generations(True, 2)
+    with self.assertRaisesRegex(ValueError, "must be an integer"):
+      weight_synchronizer_ffi._pack_generations(None, False)
+
+  def test_delta_status_from_rows_decodes_every_column(self):
+    rows = np.zeros((3, 16), dtype=np.int32)
+    rows[0, 10:14] = [0, 7, 0, 4]
+    # 2**32 + 2**31 changed elements: the low half has its top bit set.
+    rows[1, 10:14] = [1, -(2**31), 1, 2**31 - 1]
+    rows[2, 10:14] = [2, 0, 0, 0]
+
+    status = weight_synchronizer_ffi._delta_status_from_rows(rows)
+
+    self.assertEqual(status.device_statuses, ("OK", "OVERFLOW", "NO_BASE"))
+    self.assertEqual(status.changed_elements, (7, 2**32 + 2**31, 0))
+    self.assertEqual(status.max_segment_changed, (4, 2**31 - 1, 0))
+    self.assertEqual(status.round_status, "NO_BASE")
+
+  def test_round_status_is_the_worst_device_status(self):
+    def status_of(*statuses):
+      return weight_synchronizer_ffi.DeltaSyncStatus(
+          device_statuses=statuses,
+          changed_elements=(0,) * len(statuses),
+          max_segment_changed=(0,) * len(statuses),
+      ).round_status
+
+    self.assertEqual(status_of("OK", "OK"), "OK")
+    self.assertEqual(status_of("OK", "OVERFLOW", "OK"), "OVERFLOW")
+    self.assertEqual(status_of("OVERFLOW", "NO_BASE"), "NO_BASE")
+    self.assertEqual(status_of(), "OK")
+
+  def test_delta_status_from_rows_rejects_bad_rows(self):
+    with self.assertRaisesRegex(weight_synchronizer_ffi.EndpointError, "shape"):
+      weight_synchronizer_ffi._delta_status_from_rows(
+          np.zeros((2, 10), dtype=np.int32)
+      )
+    rows = np.zeros((1, 16), dtype=np.int32)
+    rows[0, 10] = 3
+    with self.assertRaisesRegex(
+        weight_synchronizer_ffi.EndpointError, "unknown delta status 3"
+    ):
+      weight_synchronizer_ffi._delta_status_from_rows(rows)
+    neg_rows = np.zeros((1, 16), dtype=np.int32)
+    neg_rows[0, 13] = -1
+    with self.assertRaisesRegex(
+        weight_synchronizer_ffi.EndpointError, "negative max_segment_changed"
+    ):
+      weight_synchronizer_ffi._delta_status_from_rows(neg_rows)
+
+  def test_start_weight_synchronizer_with_patch_capacities(self):
+    devices = np.array([_FakeDevice(process_index=0, id=i) for i in range(2)])
+    mesh = _FakeMesh(devices)
+    called_with = {}
+
+    def fake_delta_d2h(*args, **kwargs):
+      called_with["args"] = args
+      called_with["kwargs"] = kwargs
+      endpoint = _loopback_endpoint_row()
+      return np.array(
+          [endpoint + [0, 3, 0, 2, 1, 0], endpoint + [1, 9, 0, 9, 1, 0]],
+          dtype=np.int32,
+      )
+
+    arrays = [jnp.zeros((2, 2), dtype=jnp.uint8), jnp.zeros(2)]
+    with mock.patch.object(
+        weight_synchronizer_ffi,
+        "init_weight_synchronizer_and_d2h_delta",
+        side_effect=fake_delta_d2h,
+        autospec=True,
+    ):
+      endpoints = weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays,
+          mesh,
+          d2h=True,
+          shard_idx=jnp.zeros(2, dtype=jnp.int32),
+          slice_byte_sizes=jnp.zeros(2, dtype=jnp.int32),
+          patch_capacities=[4, 0],
+          base_generation=11,
+          new_generation=12,
+      )
+
+    self.assertEqual(called_with["args"][4], [4, 0])
+    self.assertEqual(called_with["kwargs"]["base_generation"], 11)
+    self.assertEqual(called_with["kwargs"]["new_generation"], 12)
+    self.assertEqual(called_with["kwargs"]["num_shards"], 2)
+    self.assertLen(endpoints.hosts, 1)
+    self.assertEqual(endpoints.delta.device_statuses, ("OK", "OVERFLOW"))
+    self.assertEqual(endpoints.delta.changed_elements, (3, 9))
+    self.assertEqual(endpoints.delta.max_segment_changed, (2, 9))
+    self.assertEqual(endpoints.delta.round_status, "OVERFLOW")
+
+  def test_start_weight_synchronizer_without_patch_capacities_has_no_delta(
+      self,
+  ):
+    devices = np.array([_FakeDevice(process_index=0, id=i) for i in range(2)])
+    mesh = _FakeMesh(devices)
+
+    def fake_d2h(*unused_args, **unused_kwargs):
+      endpoint = _loopback_endpoint_row()
+      return np.array([endpoint, endpoint], dtype=np.int32)
+
+    with mock.patch.object(
+        weight_synchronizer_ffi,
+        "init_weight_synchronizer_and_d2h",
+        side_effect=fake_d2h,
+        autospec=True,
+    ):
+      endpoints = weight_synchronizer_ffi.start_weight_synchronizer(
+          [jnp.zeros(2)],
+          mesh,
+          d2h=True,
+          shard_idx=jnp.zeros(2, dtype=jnp.int32),
+          slice_byte_sizes=jnp.zeros(1, dtype=jnp.int32),
+      )
+
+    self.assertIsNone(endpoints.delta)
+
+  def test_start_weight_synchronizer_rejects_delta_misuse(self):
+    devices = np.array([_FakeDevice(process_index=0, id=i) for i in range(2)])
+    mesh = _FakeMesh(devices)
+    arrays = [jnp.zeros((2, 2), dtype=jnp.uint8)]
+    common = dict(
+        shard_idx=jnp.zeros(2, dtype=jnp.int32),
+        slice_byte_sizes=jnp.zeros(1, dtype=jnp.int32),
+    )
+    with self.assertRaisesRegex(ValueError, "requires d2h=True"):
+      weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays, mesh, patch_capacities=[4], **common
+      )
+    with self.assertRaisesRegex(ValueError, "every layer"):
+      weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays,
+          mesh,
+          d2h=True,
+          num_layers=2,
+          patch_capacities=[4],
+          new_generation=1,
+          **common,
+      )
+    with self.assertRaisesRegex(ValueError, "requires new_generation"):
+      weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays, mesh, d2h=True, patch_capacities=[4], **common
+      )
+    with self.assertRaisesRegex(ValueError, "one per array"):
+      weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays,
+          mesh,
+          d2h=True,
+          patch_capacities=[4, 4],
+          new_generation=1,
+          **common,
+      )
+    # Omit shard_idx/slice_byte_sizes so any device work on _FakeMesh fails.
+    with self.assertRaisesRegex(ValueError, "require patch_capacities"):
+      weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays, mesh, d2h=True, base_generation=1
+      )
+    with self.assertRaisesRegex(ValueError, "require patch_capacities"):
+      weight_synchronizer_ffi.start_weight_synchronizer(
+          arrays, mesh, d2h=True, new_generation=1
+      )
+
+  def test_default_slice_byte_sizes_packs_sub_byte_dtypes(self):
+    devices = np.array(jax.devices())
+    mesh = jax.sharding.Mesh(devices, ("x",))
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    n = devices.size
+    arrays = [
+        jax.device_put(jnp.zeros((n, 4), dtype=jnp.int4), sharding),
+        jax.device_put(jnp.zeros((n, 3), dtype=jnp.int4), sharding),
+        jax.device_put(jnp.zeros((n, 1), dtype=jnp.uint4), sharding),
+        jax.device_put(jnp.zeros((n, 5), dtype=jnp.float4_e2m1fn), sharding),
+        jax.device_put(jnp.zeros((n, 5), dtype=jnp.uint8), sharding),
+        jax.device_put(jnp.zeros((n, 3), dtype=jnp.bfloat16), sharding),
+    ]
+    sizes = weight_synchronizer_ffi._default_slice_byte_sizes(arrays, mesh)
+    self.assertEqual(np.asarray(sizes).tolist(), [2, 2, 1, 3, 5, 6])
+
+  def test_init_and_d2h_delta_marshals_and_reuses_cached_program(self):
+    weight_synchronizer_ffi._compiled_delta_init_and_d2h.cache_clear()
+    self.addCleanup(
+        weight_synchronizer_ffi._compiled_delta_init_and_d2h.cache_clear
+    )
+    raw_devices = np.array(jax.devices())
+    if raw_devices.size >= 2 and raw_devices.size % 2 == 0:
+      mesh = jax.sharding.Mesh(raw_devices.reshape(2, -1), ("x", "y"))
+      w_spec = jax.sharding.PartitionSpec("x", "y")
+    else:
+      mesh = jax.sharding.Mesh(raw_devices, ("x",))
+      w_spec = jax.sharding.PartitionSpec("x", None)
+    n = mesh.devices.size
+    w_sharding = jax.sharding.NamedSharding(mesh, w_spec)
+    w0 = jax.device_put(
+        jnp.zeros((mesh.devices.shape[0] * 2, n * 4), dtype=jnp.uint8),
+        w_sharding,
+    )
+    # Odd shard element count (3) for 4-bit non-delta layer -> 2 packed bytes.
+    w1_sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(*mesh.axis_names, None)
+    )
+    w1 = jax.device_put(
+        jnp.zeros(mesh.devices.shape + (3,), dtype=jnp.int4), w1_sharding
+    )
+    shard_idx = weight_synchronizer_ffi._default_shard_idx(mesh)
+    slice_sizes = weight_synchronizer_ffi._default_slice_byte_sizes(
+        [w0, w1], mesh
+    )
+    traces = []
+
+    def fake_ffi_call(target_name, out_type, *, has_side_effect=False):
+      def invoke(s_idx, sizes, caps, gens, *anchors, **attrs):
+        traces.append({
+            "target_name": target_name,
+            "out_type": out_type,
+            "has_side_effect": has_side_effect,
+            "operand_shapes": (
+                tuple(a.shape for a in (s_idx, sizes, caps, gens))
+                + tuple(a.shape for a in anchors)
+            ),
+            "operand_dtypes": (
+                tuple(a.dtype for a in (s_idx, sizes, caps, gens))
+                + tuple(a.dtype for a in anchors)
+            ),
+            "attrs": attrs,
+        })
+        row = jnp.concatenate([
+            s_idx.reshape(-1)[:1],
+            sizes.reshape(-1)[:2],
+            caps.reshape(-1)[:2],
+            gens.reshape(-1)[:5],
+            jnp.zeros((6,), dtype=jnp.int32),
+        ])
+        return row.reshape(out_type.shape)
+
+      return invoke
+
+    gen1 = (1 << 32) + 7
+    gen2 = (2 << 32) + 9
+    with mock.patch.object(jax.ffi, "ffi_call", side_effect=fake_ffi_call):
+      out1 = weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [w0, w1],
+          shard_idx,
+          mesh,
+          slice_sizes,
+          [8, 0],
+          base_generation=None,
+          new_generation=gen1,
+          local_port=1234,
+          parallelism=2,
+          listener_port=5678,
+          num_shards=n,
+      )
+      traces_after_r1 = len(traces)
+      w0_next = w0 + jnp.uint8(1)
+      out2 = weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [w0_next, w1],
+          shard_idx,
+          mesh,
+          slice_sizes,
+          [8, 0],
+          base_generation=gen1,
+          new_generation=gen2,
+          local_port=1234,
+          parallelism=2,
+          listener_port=5678,
+          num_shards=n,
+      )
+
+    self.assertGreaterEqual(traces_after_r1, 1)
+    self.assertLen(traces, traces_after_r1)
+    trace = traces[0]
+    self.assertEqual(
+        trace["target_name"], "init_weight_synchronizer_and_d2h_delta"
+    )
+    self.assertTrue(trace["has_side_effect"])
+    expected_local_out = (1,) * len(mesh.axis_names) + (16,)
+    self.assertEqual(
+        trace["out_type"], jax.ShapeDtypeStruct(expected_local_out, jnp.int32)
+    )
+    self.assertEqual(
+        trace["operand_shapes"],
+        (
+            (1,) * len(mesh.axis_names) + (4 + n,),
+            (2,),
+            (2,),
+            (5,),
+            w0.sharding.shard_shape(w0.shape),
+            w1.sharding.shard_shape(w1.shape),
+        ),
+    )
+    self.assertEqual(
+        trace["operand_dtypes"],
+        (jnp.int32, jnp.int32, jnp.int32, jnp.int32, jnp.uint8, jnp.int4),
+    )
+    self.assertEqual(
+        trace["attrs"],
+        {
+            "local_port": np.int32(1234),
+            "parallelism": np.int32(2),
+            "num_layers": np.int32(2),
+            "listener_port": np.int32(5678),
+            "num_shards": np.int32(n),
+        },
+    )
+    self.assertEqual(out1.shape, mesh.devices.shape + (16,))
+    self.assertEqual(out1.dtype, jnp.int32)
+    self.assertEqual(out2.shape, mesh.devices.shape + (16,))
+    w0_shard_bytes = math.prod(w0.sharding.shard_shape(w0.shape))
+    rows1 = np.asarray(out1).reshape(n, 16)
+    rows2 = np.asarray(out2).reshape(n, 16)
+    for rank in range(n):
+      self.assertEqual(
+          rows1[rank, :10].tolist(),
+          [rank, w0_shard_bytes, 2, 8, 0, 0, 0, 0, 7, 1],
+      )
+      self.assertEqual(
+          rows2[rank, :10].tolist(),
+          [rank, w0_shard_bytes, 2, 8, 0, 1, 7, 1, 9, 2],
+      )
+
+  def test_init_and_d2h_delta_validates_direct_calls(self):
+    byte_array = jnp.zeros((4,), dtype=jnp.uint8)
+    with self.assertRaisesRegex(ValueError, "listener_port"):
+      weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [byte_array],
+          None,
+          None,
+          None,
+          [4],
+          base_generation=None,
+          new_generation=1,
+          listener_port=-1,
+      )
+    with self.assertRaisesRegex(ValueError, "non-empty"):
+      weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [], None, None, None, [], base_generation=None, new_generation=1
+      )
+    with self.assertRaisesRegex(ValueError, r"\[0, 2\*\*31\)"):
+      weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [byte_array],
+          None,
+          None,
+          None,
+          [2**31],
+          base_generation=None,
+          new_generation=1,
+      )
+    with self.assertRaisesRegex(ValueError, "new generation"):
+      weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [byte_array],
+          None,
+          None,
+          None,
+          [4],
+          base_generation=None,
+          new_generation=0,
+      )
+    with self.assertRaisesRegex(ValueError, "base generation"):
+      weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [byte_array],
+          None,
+          None,
+          None,
+          [4],
+          base_generation=0,
+          new_generation=1,
+      )
+    with self.assertRaisesRegex(ValueError, "must differ"):
+      weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+          [byte_array],
+          None,
+          None,
+          None,
+          [4],
+          base_generation=7,
+          new_generation=7,
+      )
+
+  def test_delta_d2h_is_not_available_with_direct_device_buffers(self):
+    with mock.patch.dict(
+        os.environ, {"RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER": "1"}
+    ):
+      with self.assertRaisesRegex(
+          NotImplementedError, "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER"
+      ):
+        weight_synchronizer_ffi.init_weight_synchronizer_and_d2h_delta(
+            [], None, None, None, [], base_generation=None, new_generation=1
+        )
 
 
 class PurePythonFfiFallbackTest(absltest.TestCase):

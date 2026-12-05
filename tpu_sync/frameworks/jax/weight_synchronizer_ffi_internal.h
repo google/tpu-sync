@@ -20,7 +20,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,6 +43,7 @@
 #include "xla/stream_executor/stream.h"
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/frameworks/jax/weight_synchronizer_ffi.h"
+#include "tpu_sync/weight_sync/delta/segment_format.h"
 
 namespace tpu_raiden {
 namespace weight_sync {
@@ -106,6 +109,88 @@ struct ShardEndpoints {
   absl::Status PackToSpan(absl::Span<int32_t> out) const;
 };
 
+// Width, in `int32_t` elements, of the row written by the delta init-and-D2H
+// FFI: a `ShardEndpoints` row of width 10 followed by the device's delta
+// status.
+inline constexpr size_t kDeltaRowWidth = 16;
+// Worst `delta::SegmentStatus` over the device's segments (NO_BASE over
+// OVERFLOW over OK).
+inline constexpr size_t kDeltaRowStatus = 10;
+// Number of changed elements summed over the device's segments, as the low
+// and high halves of a 64-bit count.
+inline constexpr size_t kDeltaRowChangedLow = 11;
+inline constexpr size_t kDeltaRowChangedHigh = 12;
+// Largest changed-element count of any one of the device's segments,
+// saturated at the largest `int32_t`.
+inline constexpr size_t kDeltaRowMaxSegmentChanged = 13;
+// Number of segments the device wrote. Element 15 is reserved and zero.
+inline constexpr size_t kDeltaRowSegments = 14;
+
+// Length of the generations operand of the delta init-and-D2H FFI:
+// `[has_base, base_low, base_high, new_low, new_high]`, the halves of the two
+// 64-bit generations reinterpreted as `int32_t`.
+inline constexpr size_t kDeltaGenerationsLength = 5;
+
+// Delta encoding state of one instance created with patch capacities. The
+// instance has one patch layer per delta-encoded weight layer, after all
+// weight layers and in their order; a patch layer holds, per local slot, the
+// delta segment (see weight_sync/delta/segment_format.h) of that slot's shard
+// of the weight layer. Instances with delta state are sender-only and must not
+// also be receive targets: transport receives overwrite staging without
+// clearing `staged_generation`.
+struct FfiDeltaState {
+  struct Layer {
+    size_t weight_layer;
+    size_t patch_layer;
+    delta::SegmentLayout layout;
+  };
+  // What one local slot keeps between rounds. A slot is used by one FFI call
+  // at a time; `mu` makes that safe if two calls ever name the same shard.
+  struct Slot {
+    absl::Mutex mu;
+    // Indexed like `layers`. Receives the device bytes of a round so that
+    // they can be compared with the staging buffer, which still holds the
+    // previous round. Allocated on first use.
+    std::vector<std::unique_ptr<uint8_t[]>> scratch ABSL_GUARDED_BY(mu);
+    // Indexed like `layers`: the generation of the bytes in the weight
+    // layer's staging buffer, if they were put there by a delta D2H that
+    // completed.
+    std::vector<std::optional<uint64_t>> staged_generation ABSL_GUARDED_BY(mu);
+    // Generation of the non-delta (dense) layers in staging, if they were put
+    // there by a completed delta D2H and not overwritten by a plain D2H.
+    std::optional<uint64_t> dense_staged_generation ABSL_GUARDED_BY(mu);
+  };
+
+  // Per-host accumulator for opt-in `RAIDEN_LOG_DENSE_BF16_STATS=1` logging.
+  struct DenseBf16RoundStats {
+    uint64_t insert_seq = 0;
+    uint64_t base_generation = 0;
+    bool has_base = false;
+    // Cleared if any local slot lacked a dense base or reported a mismatched
+    // base generation or layer layout, suppressing stale or mixed-base logs.
+    bool valid = true;
+    size_t slots_reported = 0;
+    int32_t first_shard = std::numeric_limits<int32_t>::max();
+    std::vector<bool> reported_slots;
+    std::vector<size_t> layer_indices;
+    std::vector<uint64_t> sum_changed;
+    std::vector<uint64_t> max_shard_changed;
+    std::vector<uint64_t> shard_totals;
+  };
+
+  // The delta-encoded layers, by ascending weight layer.
+  std::vector<Layer> layers;
+  // Indexed by weight layer: its position in `layers`, or -1.
+  std::vector<int> layer_of_weight_layer;
+  // Indexed by local slot.
+  std::vector<std::unique_ptr<Slot>> slots;
+  // Opt-in per-host dense BF16 diff stats, keyed by new_generation.
+  absl::Mutex dense_stats_mu;
+  uint64_t next_dense_stats_seq ABSL_GUARDED_BY(dense_stats_mu) = 0;
+  absl::flat_hash_map<uint64_t, DenseBf16RoundStats> dense_stats_by_gen
+      ABSL_GUARDED_BY(dense_stats_mu);
+};
+
 // Owns the `WeightSynchronizerBase` instances behind one family of FFI
 // handlers, keyed by `shard_idx`. Shards of the same submanager (same
 // submanager index, listener port, and local port) share one instance, which
@@ -166,14 +251,35 @@ class WeightSynchronizerFfiManager {
   // same listener or data port as an existing one. Re-initializing with
   // different arguments requires `Clear(/*delete_instances=*/true)` first; a
   // clear that keeps the instances also keeps their ports bound.
+  //
+  // |patch_capacities| turns on delta encoding. It is empty (off) or has one
+  // entry per weight layer: the number of entries of that layer's delta
+  // segments, or 0 if the layer is not delta-encoded. All zeros is the same as
+  // empty (its length must still equal |num_layers| when non-empty). With delta
+  // encoding the instance gets, after its |num_layers| weight layers, one patch
+  // layer per delta-encoded layer (see `FfiDeltaState`), and |slice_byte_sizes|
+  // and |patch_element_sizes| must each have |num_layers| entries, where
+  // |patch_element_sizes| gives the element byte size (1 or 2) of every
+  // delta-encoded weight layer. Both capacities and element sizes of
+  // delta-encoded layers are creation arguments: an instance created with
+  // different values fails with FailedPrecondition as above.
   absl::StatusOr<WeightSynchronizerBase*> GetOrCreateSynchronizer(
       const FfiShardDescriptor& desc, int32_t listener_port, int32_t num_layers,
       int32_t parallelism, const std::vector<size_t>& slice_byte_sizes,
-      int32_t local_port, int32_t num_shards) ABSL_LOCKS_EXCLUDED(mu_);
+      int32_t local_port, int32_t num_shards,
+      absl::Span<const uint32_t> patch_capacities = {},
+      absl::Span<const uint32_t> patch_element_sizes = {})
+      ABSL_LOCKS_EXCLUDED(mu_);
 
   // Returns the instance registered for |shard_idx|, or nullptr if none is or
   // |shard_idx| is out of range.
   WeightSynchronizerBase* GetSynchronizerForShard(int32_t shard_idx) const
+      ABSL_LOCKS_EXCLUDED(mu_);
+
+  // Returns the delta encoding state of |shard_idx|'s instance, or nullptr if
+  // the shard is not registered or its instance was created without patch
+  // capacities. The state lives until the registry is cleared via `Clear()`.
+  FfiDeltaState* GetDeltaState(int32_t shard_idx) const
       ABSL_LOCKS_EXCLUDED(mu_);
 
   // Returns true if any registered instance has an active listener.
@@ -238,14 +344,23 @@ class WeightSynchronizerFfiManager {
     std::vector<int32_t> slot_numa_nodes;
     // Local slot and global shard index of every registered `shard_idx`.
     absl::flat_hash_map<int32_t, SlotAndGlobal> shards;
+    // Patch capacity of every weight layer; empty without delta encoding.
+    std::vector<uint32_t> patch_capacities;
+    // Element size in bytes (1 or 2) for each delta-encoded weight layer (0 for
+    // non-delta layers); empty without delta encoding.
+    std::vector<uint32_t> patch_element_sizes;
+    // Null without delta encoding.
+    std::unique_ptr<FfiDeltaState> delta;
   };
 
   // Fails with FailedPrecondition if registering |desc| with these arguments
   // in the existing instance |ws| would require different creation arguments.
-  absl::Status ValidateReuse(WeightSynchronizerBase* ws,
-                             const FfiShardDescriptor& desc, int32_t num_layers,
-                             int32_t num_shards, int32_t parallelism,
-                             const std::vector<size_t>& slice_byte_sizes) const
+  absl::Status ValidateReuse(
+      WeightSynchronizerBase* ws, const FfiShardDescriptor& desc,
+      int32_t num_layers, int32_t num_shards, int32_t parallelism,
+      const std::vector<size_t>& slice_byte_sizes,
+      absl::Span<const uint32_t> patch_capacities,
+      absl::Span<const uint32_t> patch_element_sizes) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   mutable absl::Mutex mu_;
@@ -273,8 +388,39 @@ xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
     int32_t parallelism, int32_t num_layers, int32_t listener_port,
     int32_t num_shards, xla::ffi::Result<xla::ffi::AnyBuffer> out);
 
+// As TriggerWeightSynchronizerInitAndD2hHelper(), with delta encoding.
+//
+// |patch_capacities_buf| holds one `int32_t` per weight layer (see
+// `GetOrCreateSynchronizer`), and |jax_arrays| must hold every weight layer.
+// |generations_buf| holds `kDeltaGenerationsLength` `int32_t` elements naming
+// the non-zero transfer uuid (`new_generation`) that sends the weights in
+// |jax_arrays| and, optionally, the non-zero transfer uuid (`base_generation`)
+// that every receiver last completed (0 is reserved on receivers for "unknown
+// staging generation"). Returns InvalidArgument if `new_generation` is 0, if
+// `base_generation` is set and 0, or if `base_generation == new_generation`.
+//
+// For each delta-encoded layer, compares the device bytes with the staging
+// buffer and writes a delta segment into the shard's slot of the patch layer.
+// The segment has status NO_BASE unless a base generation is given and equals
+// the generation the staging buffer was left with by the previous delta D2H
+// of this shard. Whatever the status, the staging buffers hold the new weights
+// afterwards. |out| must have at least `kDeltaRowWidth` `int32_t` elements and
+// receives the endpoints and the delta status of the device.
+xla::ffi::Error TriggerWeightSynchronizerInitAndD2hDeltaHelper(
+    xla::ffi::AnyBuffer shard_idx_buf, xla::ffi::AnyBuffer slice_byte_sizes_buf,
+    xla::ffi::AnyBuffer patch_capacities_buf,
+    xla::ffi::AnyBuffer generations_buf,
+    absl::Span<const xla::ffi::AnyBuffer> jax_arrays, int32_t local_port,
+    int32_t parallelism, int32_t num_layers, int32_t listener_port,
+    int32_t num_shards, xla::ffi::Result<xla::ffi::AnyBuffer> out);
+
 xla::ffi::Error TriggerMultiH2DImpl(xla::ffi::AnyBuffer shard_idx_buf,
                                     xla::ffi::RemainingRets rets);
+
+xla::ffi::Error TriggerD2HImpl(xla::ffi::AnyBuffer anchor,
+                               xla::ffi::AnyBuffer shard_idx_buf,
+                               int32_t layer_idx,
+                               xla::ffi::Result<xla::ffi::AnyBuffer> out);
 #endif  // TENSORFLOW_COMPILER_XLA_FFI_FFI_H_
 
 }  // namespace weight_sync

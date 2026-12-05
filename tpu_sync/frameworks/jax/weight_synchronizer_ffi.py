@@ -16,8 +16,10 @@
 
 import collections
 import dataclasses
+import functools
 import importlib
 import importlib.util
+import math
 import os
 import socket
 import struct
@@ -70,11 +72,122 @@ class HostEndpoints:
     return tuple(s.data_address for s in self.shards)
 
 
+# Names of the delta segment statuses, indexed by the status value the delta
+# D2H handler reports. A larger value is worse.
+_DELTA_STATUS_NAMES = ("OK", "OVERFLOW", "NO_BASE")
+
+# Layout of the row the delta D2H handler writes per device: ten endpoint
+# columns, then the delta status columns. Must match
+# weight_synchronizer_ffi_internal.h.
+_DELTA_ROW_WIDTH = 16
+_DELTA_ROW_STATUS = 10
+_DELTA_ROW_CHANGED_LOW = 11
+_DELTA_ROW_CHANGED_HIGH = 12
+_DELTA_ROW_MAX_SEGMENT_CHANGED = 13
+
+# Fixed words of a delta segment. Must match weight_sync/delta/segment_format.h.
+_SEGMENT_HEADER_WORDS = 16
+
+
+def _segment_page_elements(itemsize: int) -> int:
+  """Returns how many elements one directory word covers for `itemsize` B."""
+  if itemsize not in (1, 2):
+    raise ValueError(f"itemsize must be 1 or 2, got {itemsize}.")
+  return 1 << (32 - 8 * itemsize)
+
+
+def _delta_itemsize(dtype: Any, layer: int) -> int:
+  """Returns the element byte size (1 or 2) for a delta-encoded array."""
+  try:
+    bits = int(jax.dtypes.itemsize_bits(dtype))
+  except (TypeError, ValueError) as err:
+    raise ValueError(
+        f"Array {layer} has dtype {dtype}; only arrays with 1-byte or"
+        " 2-byte elements can be delta-encoded."
+    ) from err
+  if bits not in (8, 16):
+    raise ValueError(
+        f"Array {layer} has dtype {dtype} ({bits} bits); only arrays with"
+        " 1-byte or 2-byte elements can be delta-encoded."
+    )
+  return bits // 8
+
+
+def _require_int(value: Any, description: str) -> int:
+  """Converts an integer (rejecting bools) to a Python int."""
+  if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+    raise ValueError(
+        f"{description} must be an integer, got {type(value).__name__}"
+        f" ({value!r})."
+    )
+  return int(value)
+
+
+@dataclasses.dataclass(frozen=True)
+class DeltaSyncStatus:
+  """What the delta D2H of one round found, per mesh device.
+
+  Every tuple has one entry per device, in `mesh.devices.flat` order.
+
+  Attributes:
+    device_statuses: "OK" if every delta segment of the device holds the changes
+      from the base generation, "OVERFLOW" if a segment had more changes than
+      its capacity, "NO_BASE" if the device had no usable base generation. A
+      round can be sent as a delta only if every device is "OK".
+    changed_elements: Number of changed elements summed over the device's
+      delta-encoded layers. Layers without a usable base contribute zero
+      (nothing is compared for those layers).
+    max_segment_changed: The largest number of changed elements in any one
+      segment of the device.
+  """
+
+  device_statuses: tuple[str, ...]
+  changed_elements: tuple[int, ...]
+  max_segment_changed: tuple[int, ...]
+
+  @property
+  def round_status(self) -> str:
+    """The worst device status: "NO_BASE" over "OVERFLOW" over "OK"."""
+    return max(
+        self.device_statuses, key=_DELTA_STATUS_NAMES.index, default="OK"
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class PatchLayerInfo:
+  """The patch layer that carries the delta segments of one weight layer.
+
+  Attributes:
+    weight_layer_index: Index of the delta-encoded weight layer.
+    patch_layer_index: Index of its patch layer. Patch layers follow all weight
+      layers, in the order of their weight layers.
+    shard_elements: Number of elements in one device's shard of the weight.
+    capacity: Number of changed elements a segment has room for.
+    segment_words: Length of one segment in 32-bit words. Every device holds one
+      segment per patch layer.
+    segment_bytes: Length of one segment in bytes.
+  """
+
+  weight_layer_index: int
+  patch_layer_index: int
+  shard_elements: int
+  capacity: int
+  segment_words: int
+  segment_bytes: int
+
+
 @dataclasses.dataclass(frozen=True)
 class SyncEndpoints:
-  """Grouped per-host control and per-shard data endpoints for a mesh."""
+  """Grouped per-host control and per-shard data endpoints for a mesh.
+
+  Attributes:
+    hosts: Endpoints grouped by host.
+    delta: Per-device delta D2H status when started with `patch_capacities`, or
+      None when delta encoding is off.
+  """
 
   hosts: tuple[HostEndpoints, ...]
+  delta: DeltaSyncStatus | None = None
 
   def single_unit_registration(self) -> tuple[list[str], str]:
     """Returns flat data addresses and comma-joined control addresses."""
@@ -127,15 +240,171 @@ def _default_shard_idx(mesh: jax.sharding.Mesh) -> jax.Array:
 def _default_slice_byte_sizes(
     device_arrays: Sequence[jax.Array], mesh: jax.sharding.Mesh
 ) -> jax.Array:
+  """Returns replicated bit-packed per-shard byte sizes for `device_arrays`."""
   sizes = np.array(
       [
-          int(np.prod(arr.sharding.shard_shape(arr.shape))) * arr.dtype.itemsize
+          (
+              math.prod(arr.sharding.shard_shape(arr.shape))
+              * int(jax.dtypes.itemsize_bits(arr.dtype))
+              + 7
+          )
+          // 8
           for arr in device_arrays
       ],
       dtype=np.int32,
   )
   return jax.device_put(
       sizes, jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None))
+  )
+
+
+def patch_layer_infos(
+    device_arrays: Sequence[jax.Array],
+    mesh: jax.sharding.Mesh,
+    patch_capacities: Sequence[int],
+) -> tuple[PatchLayerInfo, ...]:
+  """Returns the patch layers `start_weight_synchronizer` creates.
+
+  Args:
+    device_arrays: The weight arrays, in layer order.
+    mesh: The mesh the arrays are sharded over.
+    patch_capacities: Per array, the number of changed elements one of its delta
+      segments has room for, or 0 if the array is not delta-encoded.
+
+  Returns:
+    One entry per array with a non-zero capacity, in layer order.
+
+  Raises:
+    ValueError: If the capacities do not match the arrays, a capacity is not an
+      integer or is outside `[0, 2**31)`, or a delta-encoded array does not have
+      1-byte or 2-byte elements (sub-byte and wider dtypes are rejected) or has
+      an empty shard.
+  """
+  del mesh  # The shard shape follows from each array's own sharding.
+  if len(patch_capacities) != len(device_arrays):
+    raise ValueError(
+        f"Got {len(patch_capacities)} patch capacities for"
+        f" {len(device_arrays)} arrays; expected one per array."
+    )
+  infos = []
+  for layer, (arr, raw_capacity) in enumerate(
+      zip(device_arrays, patch_capacities, strict=True)
+  ):
+    capacity = _require_int(raw_capacity, f"Patch capacity of array {layer}")
+    if capacity < 0 or capacity >= 2**31:
+      raise ValueError(
+          f"Patch capacity of array {layer} must be in [0, 2**31), got"
+          f" {capacity}."
+      )
+    if capacity == 0:
+      continue
+    itemsize = _delta_itemsize(arr.dtype, layer)
+    shard_elements = math.prod(arr.sharding.shard_shape(arr.shape))
+    if shard_elements <= 0:
+      raise ValueError(f"Array {layer} has an empty shard.")
+    pages = -(-shard_elements // _segment_page_elements(itemsize))
+    segment_words = _SEGMENT_HEADER_WORDS + pages + capacity
+    if 4 * segment_words >= 2**31:
+      raise ValueError(
+          f"Patch capacity {capacity} of array {layer} gives a segment of"
+          f" {4 * segment_words} bytes; segments must be smaller than 2 GiB."
+      )
+    infos.append(
+        PatchLayerInfo(
+            weight_layer_index=layer,
+            patch_layer_index=len(device_arrays) + len(infos),
+            shard_elements=shard_elements,
+            capacity=capacity,
+            segment_words=segment_words,
+            segment_bytes=4 * segment_words,
+        )
+    )
+  return tuple(infos)
+
+
+def _pack_generations(
+    base_generation: int | None, new_generation: int
+) -> np.ndarray:
+  """Packs the generations as the handler's int32 operand.
+
+  Args:
+    base_generation: Non-zero transfer uuid that every receiver last completed,
+      or None (0 is reserved on receivers for unknown staging generation).
+    new_generation: Non-zero transfer uuid that sends this round; must differ
+      from `base_generation`.
+
+  Returns:
+    `[has_base, base_low, base_high, new_low, new_high]` as int32, where low and
+    high are the halves of the unsigned 64-bit generations.
+
+  Raises:
+    ValueError: If a generation is not an integer, is outside `[1, 2**64)`, or
+      `base_generation == new_generation`.
+  """
+  base = 0
+  if base_generation is not None:
+    base = _require_int(base_generation, "The base generation")
+    if not 1 <= base < 2**64:
+      raise ValueError(f"The base generation must be in [1, 2**64): {base}.")
+  new_gen = _require_int(new_generation, "The new generation")
+  if not 1 <= new_gen < 2**64:
+    raise ValueError(f"The new generation must be in [1, 2**64): {new_gen}.")
+  if base_generation is not None and base == new_gen:
+    raise ValueError(
+        f"The base and new generations must differ, got {new_gen} for both."
+    )
+  words = np.array(
+      [
+          0 if base_generation is None else 1,
+          base & 0xFFFFFFFF,
+          base >> 32,
+          new_gen & 0xFFFFFFFF,
+          new_gen >> 32,
+      ],
+      dtype=np.uint32,
+  )
+  return words.view(np.int32)
+
+
+def _delta_status_from_rows(rows: np.ndarray) -> DeltaSyncStatus:
+  """Decodes the delta columns of the per-device rows of a delta D2H.
+
+  Args:
+    rows: int32 array of shape (devices, at least 16).
+
+  Returns:
+    The status of every device, in row order.
+
+  Raises:
+    EndpointError: If the rows are too narrow, hold an unknown status, or have
+      a negative `max_segment_changed` value.
+  """
+  if rows.ndim != 2 or rows.shape[1] < _DELTA_ROW_WIDTH:
+    raise EndpointError(
+        f"Delta status rows have shape {rows.shape}, expected at least"
+        f" (devices, {_DELTA_ROW_WIDTH})."
+    )
+  statuses = []
+  changed = []
+  max_changed = []
+  for m, row in enumerate(rows):
+    status = int(row[_DELTA_ROW_STATUS])
+    if not 0 <= status < len(_DELTA_STATUS_NAMES):
+      raise EndpointError(f"Device {m} reported unknown delta status {status}.")
+    max_seg = int(row[_DELTA_ROW_MAX_SEGMENT_CHANGED])
+    if max_seg < 0:
+      raise EndpointError(
+          f"Device {m} reported negative max_segment_changed {max_seg}."
+      )
+    statuses.append(_DELTA_STATUS_NAMES[status])
+    low = int(row[_DELTA_ROW_CHANGED_LOW]) & 0xFFFFFFFF
+    high = int(row[_DELTA_ROW_CHANGED_HIGH]) & 0xFFFFFFFF
+    changed.append(high << 32 | low)
+    max_changed.append(max_seg)
+  return DeltaSyncStatus(
+      device_statuses=tuple(statuses),
+      changed_elements=tuple(changed),
+      max_segment_changed=tuple(max_changed),
   )
 
 
@@ -151,8 +420,56 @@ def start_weight_synchronizer(
     num_layers: int | None = None,
     listener_port: int = 0,
     num_shards: int | None = None,
+    patch_capacities: Sequence[int] | None = None,
+    base_generation: int | None = None,
+    new_generation: int | None = None,
 ) -> SyncEndpoints:
-  """Initializes WeightSynchronizer across a mesh and returns host endpoints."""
+  """Initializes WeightSynchronizer across a mesh and returns host endpoints.
+
+  Passing `patch_capacities` turns on delta encoding: besides staging the
+  weights, the D2H writes into one extra patch layer per delta-encoded array
+  the elements that changed since the previous call, and the result carries
+  the status of every device in `SyncEndpoints.delta`. The weights are staged
+  in full whatever the status. `d2h` must then be True, and every call must
+  pass the same arrays and capacities. See `patch_layer_infos` for the patch
+  layers.
+
+  Args:
+    device_arrays: The sharded weight array, or a list of them.
+    mesh: The mesh the arrays are sharded over.
+    d2h: Whether to also copy the arrays to the host staging buffers.
+    shard_idx: Per-device shard indices; derived from the mesh if None.
+    slice_byte_sizes: Per-array shard sizes in bytes; derived if None.
+    local_port: Data port; 0 picks one.
+    parallelism: Number of transfer streams.
+    num_layers: Number of arrays; derived if None.
+    listener_port: Control port; 0 picks one.
+    num_shards: Devices per host; derived from the mesh if None.
+    patch_capacities: Per array, the number of changed elements one delta
+      segment has room for, or 0 if the array is not delta-encoded. None turns
+      delta encoding off. Instances started with `patch_capacities` are
+      sender-only and must not also be receive targets, and each delta-encoded
+      layer keeps one extra host scratch copy of each local shard until
+      destroyed.
+    base_generation: Non-zero transfer uuid that every receiver last completed,
+      or None if there is none (0 is reserved on receivers for unknown staging
+      generation). A device whose staging buffers do not hold exactly this
+      generation reports "NO_BASE".
+    new_generation: Non-zero transfer uuid that sends the weights in
+      `device_arrays` (required when `patch_capacities` is set; must differ from
+      `base_generation`).
+
+  Returns:
+    The endpoints of every host and, with delta encoding, the delta status.
+
+  Raises:
+    ValueError: If arguments are invalid (for example, `patch_capacities`
+      without `d2h=True` or `new_generation`, `base_generation` or
+      `new_generation` without `patch_capacities`, `num_layers` mismatch,
+      invalid capacities, unsupported dtypes, zero or equal generations, or
+      out-of-range generations).
+    EndpointError: If any host reports malformed or conflicting endpoints.
+  """
   if isinstance(device_arrays, (list, tuple)):
     anchors_list = list(device_arrays)
   else:
@@ -164,6 +481,12 @@ def start_weight_synchronizer(
   if shard_idx is not None and shard_idx.ndim > len(mesh.axis_names):
     raise ValueError(
         "start_weight_synchronizer does not accept pre-packed shard_idx"
+    )
+  if patch_capacities is None and (
+      base_generation is not None or new_generation is not None
+  ):
+    raise ValueError(
+        "base_generation and new_generation require patch_capacities."
     )
 
   num_processes = len(set(int(d.process_index) for d in mesh.devices.flat))
@@ -179,7 +502,32 @@ def start_weight_synchronizer(
   if num_layers is None:
     num_layers = len(anchors_list)
 
-  if d2h:
+  if patch_capacities is not None:
+    if not d2h:
+      raise ValueError("patch_capacities requires d2h=True.")
+    if num_layers != len(anchors_list):
+      raise ValueError(
+          "patch_capacities requires every layer to be passed: got"
+          f" {len(anchors_list)} arrays for num_layers={num_layers}."
+      )
+    if new_generation is None:
+      raise ValueError(
+          "patch_capacities requires new_generation (non-zero transfer uuid)."
+      )
+    ws_info = init_weight_synchronizer_and_d2h_delta(
+        anchors_list,
+        shard_idx,
+        mesh,
+        slice_byte_sizes,
+        patch_capacities,
+        base_generation=base_generation,
+        new_generation=new_generation,
+        local_port=local_port,
+        parallelism=parallelism,
+        listener_port=listener_port,
+        num_shards=num_shards,
+    )
+  elif d2h:
     ws_info = init_weight_synchronizer_and_d2h(
         anchors_list,
         shard_idx,
@@ -276,7 +624,9 @@ def start_weight_synchronizer(
         )
     )
 
-  return SyncEndpoints(hosts=tuple(hosts))
+  if patch_capacities is None:
+    return SyncEndpoints(hosts=tuple(hosts))
+  return SyncEndpoints(hosts=tuple(hosts), delta=_delta_status_from_rows(rows))
 
 
 _DIRECT_DEVICE_BUFFER_ENV = "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER"
@@ -727,6 +1077,149 @@ def init_weight_synchronizer_and_d2h(
           out_specs=out_spec,
       )
   )(shard_info, slice_byte_sizes, *device_arrays)
+
+
+@functools.lru_cache(maxsize=32)
+def _compiled_delta_init_and_d2h(
+    mesh: jax.sharding.Mesh,
+    array_specs: tuple[jax.sharding.PartitionSpec, ...],
+    local_port: int,
+    parallelism: int,
+    num_layers: int,
+    listener_port: int,
+    num_shards: int,
+):
+  """Returns a cached jitted shard_map callable for delta init-and-D2H."""
+  axis_names = mesh.axis_names
+
+  @compute_on.compute_on(
+      compute_type="device_host", out_memory_spaces=jax.memory.Space.Device
+  )
+  def _local_init_and_d2h(s_idx, sizes, caps, gens, *anchors):
+    out_shape = tuple([1] * len(axis_names)) + (_DELTA_ROW_WIDTH,)
+    return jax.ffi.ffi_call(
+        "init_weight_synchronizer_and_d2h_delta",
+        jax.ShapeDtypeStruct(out_shape, jnp.int32),
+        has_side_effect=True,
+    )(
+        s_idx,
+        sizes,
+        caps,
+        gens,
+        *anchors,
+        local_port=np.int32(local_port),
+        parallelism=np.int32(parallelism),
+        num_layers=np.int32(num_layers),
+        listener_port=np.int32(listener_port),
+        num_shards=np.int32(num_shards),
+    )
+
+  index_spec = jax.sharding.PartitionSpec(*axis_names, None)
+  replicated_spec = jax.sharding.PartitionSpec(None)
+  in_specs = (
+      index_spec,
+      replicated_spec,
+      replicated_spec,
+      replicated_spec,
+  ) + array_specs
+  return jax.jit(
+      jax.shard_map(
+          _local_init_and_d2h,
+          mesh=mesh,
+          in_specs=in_specs,
+          out_specs=jax.sharding.PartitionSpec(*axis_names, None),
+      )
+  )
+
+
+def init_weight_synchronizer_and_d2h_delta(
+    device_arrays: Sequence[jax.Array],
+    shard_idx: jax.Array,
+    mesh: jax.sharding.Mesh,
+    slice_byte_sizes: jax.Array,
+    patch_capacities: Sequence[int],
+    *,
+    base_generation: int | None,
+    new_generation: int,
+    local_port: int = 0,
+    parallelism: int = 1,
+    listener_port: int = 0,
+    num_shards: int | None = None,
+) -> jax.Array:
+  """Runs the delta init-and-D2H FFI call on every device of the mesh.
+
+  As `init_weight_synchronizer_and_d2h`, and additionally writes the delta
+  segments of the delta-encoded arrays; see `start_weight_synchronizer`.
+
+  Args:
+    device_arrays: Every weight array, in layer order.
+    shard_idx: Sharding index array of shard IDs, or a packed descriptor.
+    mesh: JAX device mesh across all participating devices.
+    slice_byte_sizes: int32 array of the shard size in bytes of every array.
+    patch_capacities: Per array, the capacity of its delta segments in entries,
+      or 0 if it is not delta-encoded.
+    base_generation: Non-zero transfer uuid that every receiver last completed,
+      or None (0 is reserved on receivers for unknown staging generation).
+    new_generation: Non-zero transfer uuid that sends the weights in
+      `device_arrays`; must differ from `base_generation`.
+    local_port: Data port; 0 picks one.
+    parallelism: Number of transfer streams.
+    listener_port: Control port; must not be negative.
+    num_shards: Devices per synchronizer instance; derived if None.
+
+  Returns:
+    A sharded int32 array with one row of 16 elements per device: the
+    endpoints, then the device's delta status.
+
+  Raises:
+    NotImplementedError: With the direct device buffer handlers, which have no
+      delta variant.
+    ValueError: If `device_arrays` is empty, `listener_port` is negative,
+      `patch_capacities` or array dtypes are invalid, or a generation is zero,
+      out of range, or equal to `base_generation`.
+  """
+  if _use_direct_device_buffer():
+    raise NotImplementedError(
+        "Delta encoding is not available with"
+        f" {_DIRECT_DEVICE_BUFFER_ENV} enabled."
+    )
+  if listener_port < 0:
+    raise ValueError(
+        "Delta encoding needs the control endpoint columns: listener_port"
+        f" must not be negative, got {listener_port}."
+    )
+  if not device_arrays:
+    raise ValueError("device_arrays must be non-empty.")
+  patch_layer_infos(device_arrays, mesh, patch_capacities)
+  packed_generations = _pack_generations(base_generation, new_generation)
+  if num_shards is None:
+    num_processes = len(set(d.process_index for d in mesh.devices.flatten()))
+    num_shards = mesh.devices.size // num_processes
+
+  shard_info = _prepare_shard_info(shard_idx, mesh, num_shards)
+  replicated = jax.sharding.NamedSharding(
+      mesh, jax.sharding.PartitionSpec(None)
+  )
+  # Operands rather than attributes, paired with `_compiled_delta_init_and_d2h`,
+  # so that a new generation reuses the cached JIT program without re-tracing.
+  capacities = jax.device_put(
+      np.asarray([int(c) for c in patch_capacities], dtype=np.int32), replicated
+  )
+  generations = jax.device_put(packed_generations, replicated)
+  num_layers = len(device_arrays)
+  array_specs = tuple(arr.sharding.spec for arr in device_arrays)
+  fn = _compiled_delta_init_and_d2h(
+      mesh,
+      array_specs,
+      int(local_port),
+      int(parallelism),
+      int(num_layers),
+      int(listener_port),
+      int(num_shards),
+  )
+  return fn(
+      shard_info, slice_byte_sizes, capacities, generations, *device_arrays
+  )
 
 
 def prepare_extended_info(

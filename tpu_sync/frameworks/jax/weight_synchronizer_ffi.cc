@@ -25,7 +25,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,6 +60,8 @@
 #include "tpu_sync/telemetry/metrics_api.h"
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/weight_sync/delta/segment_encoder.h"
+#include "tpu_sync/weight_sync/delta/segment_format.h"
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
 
 namespace tpu_raiden {
@@ -315,11 +320,53 @@ absl::StatusOr<WeightSynchronizerBase*>
 WeightSynchronizerFfiManager::GetOrCreateSynchronizer(
     const FfiShardDescriptor& desc, int32_t listener_port, int32_t num_layers,
     int32_t parallelism, const std::vector<size_t>& slice_byte_sizes,
-    int32_t local_port, int32_t num_shards) {
+    int32_t local_port, int32_t num_shards,
+    absl::Span<const uint32_t> patch_capacities,
+    absl::Span<const uint32_t> patch_element_sizes) {
   const int32_t shard_idx = desc.shard_idx;
   if (shard_idx < 0 || static_cast<size_t>(shard_idx) >= kMaxShards) {
     return absl::InvalidArgumentError(absl::StrCat(
         "shard_idx out of bounds [0, ", kMaxShards, "): ", shard_idx));
+  }
+  if (!patch_capacities.empty() &&
+      (num_layers <= 0 ||
+       patch_capacities.size() != static_cast<size_t>(num_layers))) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Delta encoding for shard_idx ", shard_idx,
+        " needs one patch capacity per layer: got ", patch_capacities.size(),
+        " capacities for num_layers=", num_layers, "."));
+  }
+  // All-zero capacities mean no delta encoding, like no capacities at all.
+  std::vector<uint32_t> capacities;
+  std::vector<uint32_t> element_sizes;
+  if (std::any_of(patch_capacities.begin(), patch_capacities.end(),
+                  [](uint32_t capacity) { return capacity != 0; })) {
+    capacities.assign(patch_capacities.begin(), patch_capacities.end());
+    if (slice_byte_sizes.size() != static_cast<size_t>(num_layers)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Delta encoding for shard_idx ", shard_idx,
+          " needs one slice byte size per layer: got ", slice_byte_sizes.size(),
+          " sizes for num_layers=", num_layers, "."));
+    }
+    if (patch_element_sizes.size() != capacities.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Delta encoding for shard_idx ", shard_idx,
+          " needs one element size per layer: got ", patch_element_sizes.size(),
+          " element sizes for num_layers=", num_layers, "."));
+    }
+    element_sizes.assign(capacities.size(), 0);
+    for (size_t layer = 0; layer < capacities.size(); ++layer) {
+      if (capacities[layer] == 0) continue;
+      const uint32_t elem_size = patch_element_sizes[layer];
+      if (elem_size != 1 && elem_size != 2) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Cannot delta-encode layer ", layer, " of shard_idx ", shard_idx,
+            ": element size must be 1 or 2 bytes (sub-byte and wider dtypes "
+            "are unsupported), got ",
+            elem_size, "."));
+      }
+      element_sizes[layer] = elem_size;
+    }
   }
   if (num_shards <= 0) {
     return absl::InvalidArgumentError(
@@ -359,7 +406,8 @@ WeightSynchronizerFfiManager::GetOrCreateSynchronizer(
   }
   if (ws != nullptr) {
     ABSL_RETURN_IF_ERROR(ValidateReuse(ws, desc, num_layers, num_shards,
-                                       parallelism, slice_byte_sizes));
+                                       parallelism, slice_byte_sizes,
+                                       capacities, element_sizes));
   } else {
     // Positive ports are offset by the submanager index, so another key can
     // derive the same port, which this instance could not bind.
@@ -403,23 +451,76 @@ WeightSynchronizerFfiManager::GetOrCreateSynchronizer(
            .numa_node = slot_numa_nodes[static_cast<size_t>(s)]});
     }
 
+    // With delta encoding, one patch layer per delta-encoded weight layer
+    // follows the weight layers. Each shard of it holds one delta segment.
+    std::vector<size_t> layer_byte_sizes = slice_byte_sizes;
+    std::unique_ptr<FfiDeltaState> delta_state;
+    if (!capacities.empty()) {
+      delta_state = std::make_unique<FfiDeltaState>();
+      delta_state->layer_of_weight_layer.assign(capacities.size(), -1);
+      for (size_t layer = 0; layer < capacities.size(); ++layer) {
+        if (capacities[layer] == 0) continue;
+        const uint32_t elem_size = element_sizes[layer];
+        if (slice_byte_sizes[layer] % elem_size != 0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Cannot delta-encode layer ", layer, " of shard_idx ", shard_idx,
+              ": slice byte size ", slice_byte_sizes[layer],
+              " is not a multiple of element size ", elem_size, "."));
+        }
+        absl::StatusOr<delta::SegmentLayout> layout =
+            delta::SegmentLayout::Create(slice_byte_sizes[layer] / elem_size,
+                                         elem_size, capacities[layer]);
+        if (!layout.ok()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Cannot delta-encode layer ", layer, " of shard_idx ", shard_idx,
+              ": ", layout.status().message()));
+        }
+        if (layout->total_words() >
+            std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Cannot delta-encode layer ", layer, " of shard_idx ", shard_idx,
+              ": segment byte size overflows size_t (", layout->total_words(),
+              " words)."));
+        }
+        delta_state->layer_of_weight_layer[layer] =
+            static_cast<int>(delta_state->layers.size());
+        delta_state->layers.push_back(
+            {.weight_layer = layer,
+             .patch_layer = capacities.size() + delta_state->layers.size(),
+             .layout = *layout});
+        layer_byte_sizes.push_back(layout->total_words() * sizeof(uint32_t));
+      }
+      delta_state->slots.reserve(static_cast<size_t>(num_shards));
+      for (int32_t s = 0; s < num_shards; ++s) {
+        delta_state->slots.push_back(std::make_unique<FfiDeltaState::Slot>());
+      }
+    }
+
     // Shared instances are intentionally never freed (see ClearSharedWsMap).
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<WeightSynchronizerBase> created,
         WeightSynchronizerBase::Create(
-            static_cast<size_t>(num_layers), static_cast<size_t>(num_shards),
-            slice_byte_sizes, opt_local_port,
+            delta_state != nullptr ? layer_byte_sizes.size()
+                                   : static_cast<size_t>(num_layers),
+            static_cast<size_t>(num_shards), layer_byte_sizes, opt_local_port,
             /*host_blocks_to_allocate=*/std::nullopt, parallelism,
             opt_listener_port, /*bind_ip=*/std::nullopt, /*layer_names=*/{},
             /*auto_h2d=*/false, /*numa_nodes=*/{}, host_nics_(),
             std::move(shards)));
+    if (delta_state != nullptr) {
+      created->SetPatchLayers(static_cast<size_t>(num_layers));
+    }
     ws = created.release();
     ws_map_.emplace(key, ws);
     instances_.emplace(
         ws, InstanceInfo{.key = key,
                          .parallelism = parallelism,
                          .slice_byte_sizes = slice_byte_sizes,
-                         .slot_numa_nodes = std::move(slot_numa_nodes)});
+                         .slot_numa_nodes = std::move(slot_numa_nodes),
+                         .shards = {},
+                         .patch_capacities = std::move(capacities),
+                         .patch_element_sizes = std::move(element_sizes),
+                         .delta = std::move(delta_state)});
   }
   InstanceInfo& info = instances_.at(ws);
   if (auto it = info.shards.find(shard_idx); it != info.shards.end()) {
@@ -459,14 +560,29 @@ WeightSynchronizerFfiManager::GetOrCreateSynchronizer(
 absl::Status WeightSynchronizerFfiManager::ValidateReuse(
     WeightSynchronizerBase* ws, const FfiShardDescriptor& desc,
     int32_t num_layers, int32_t num_shards, int32_t parallelism,
-    const std::vector<size_t>& slice_byte_sizes) const {
+    const std::vector<size_t>& slice_byte_sizes,
+    absl::Span<const uint32_t> patch_capacities,
+    absl::Span<const uint32_t> patch_element_sizes) const {
   const InstanceInfo& info = instances_.at(ws);
   const int32_t shard_idx = desc.shard_idx;
   const absl::string_view action =
       info.shards.contains(shard_idx) ? "re-initialize" : "register";
-  if (static_cast<int64_t>(ws->num_layers()) != num_layers) {
-    return ReuseMismatchError(action, shard_idx, "num_layers", ws->num_layers(),
+  // The instance's patch layers are not part of the caller's layer count.
+  const size_t weight_layers =
+      ws->num_layers() - (info.delta ? info.delta->layers.size() : 0);
+  if (static_cast<int64_t>(weight_layers) != num_layers) {
+    return ReuseMismatchError(action, shard_idx, "num_layers", weight_layers,
                               num_layers);
+  }
+  if (absl::MakeConstSpan(info.patch_capacities) != patch_capacities) {
+    return ReuseMismatchError(action, shard_idx, "patch capacities",
+                              absl::StrJoin(info.patch_capacities, ","),
+                              absl::StrJoin(patch_capacities, ","));
+  }
+  if (absl::MakeConstSpan(info.patch_element_sizes) != patch_element_sizes) {
+    return ReuseMismatchError(action, shard_idx, "patch element sizes",
+                              absl::StrJoin(info.patch_element_sizes, ","),
+                              absl::StrJoin(patch_element_sizes, ","));
   }
   if (static_cast<int64_t>(ws->num_shards()) != num_shards) {
     return ReuseMismatchError(action, shard_idx, "num_shards", ws->num_shards(),
@@ -497,6 +613,18 @@ WeightSynchronizerBase* WeightSynchronizerFfiManager::GetSynchronizerForShard(
   }
   absl::MutexLock lock(mu_);
   return shard_table_[shard_idx];
+}
+
+FfiDeltaState* WeightSynchronizerFfiManager::GetDeltaState(
+    int32_t shard_idx) const {
+  if (shard_idx < 0 || static_cast<size_t>(shard_idx) >= kMaxShards) {
+    return nullptr;
+  }
+  absl::MutexLock lock(mu_);
+  WeightSynchronizerBase* ws = shard_table_[shard_idx];
+  if (ws == nullptr) return nullptr;
+  auto it = instances_.find(ws);
+  return it == instances_.end() ? nullptr : it->second.delta.get();
 }
 
 bool WeightSynchronizerFfiManager::HasActiveListener() const {
@@ -689,12 +817,534 @@ xla::ffi::Error TriggerWeightSynchronizerInitImpl(
   return xla::ffi::Error::Success();
 }
 
-// FFI execution handler for WeightSynchronizer Init and D2H (Host CPU Executed)
-xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
-    xla::ffi::AnyBuffer shard_idx_buf, xla::ffi::AnyBuffer slice_byte_sizes_buf,
-    absl::Span<const xla::ffi::AnyBuffer> jax_arrays, int32_t local_port,
-    int32_t parallelism, int32_t num_layers, int32_t listener_port,
-    int32_t num_shards, xla::ffi::Result<xla::ffi::AnyBuffer> out) {
+namespace {
+
+constexpr size_t kMaxPendingDenseStatsGenerations = 16;
+
+// The delta arguments of one init-and-D2H call.
+struct DeltaRequest {
+  // One entry per weight layer; see `GetOrCreateSynchronizer`.
+  std::vector<uint32_t> patch_capacities;
+  // The generation every receiver holds, if there is one.
+  std::optional<uint64_t> base_generation;
+  // The generation of the weights this call stages.
+  uint64_t new_generation = 0;
+};
+
+// Returns the storage bit width of |dtype|, or 0 for INVALID, TOKEN, or
+// unknown enum values. Avoids xla::ffi::StorageBitWidth (newer than pinned OSS
+// XLA headers) and xla::ffi::ByteWidth (UB on unknown enum values).
+uint32_t StorageBitWidthCompat(xla::ffi::DataType dtype) {
+  switch (dtype) {
+    case xla::ffi::DataType::S1:
+    case xla::ffi::DataType::U1:
+      return 1;
+    case xla::ffi::DataType::S2:
+    case xla::ffi::DataType::U2:
+      return 2;
+    case xla::ffi::DataType::S4:
+    case xla::ffi::DataType::U4:
+    case xla::ffi::DataType::F4E2M1FN:
+      return 4;
+    case xla::ffi::DataType::PRED:
+    case xla::ffi::DataType::S8:
+    case xla::ffi::DataType::U8:
+    case xla::ffi::DataType::F8E5M2:
+    case xla::ffi::DataType::F8E4M3:
+    case xla::ffi::DataType::F8E4M3FN:
+    case xla::ffi::DataType::F8E4M3B11FNUZ:
+    case xla::ffi::DataType::F8E5M2FNUZ:
+    case xla::ffi::DataType::F8E4M3FNUZ:
+    case xla::ffi::DataType::F8E3M4:
+    case xla::ffi::DataType::F8E8M0FNU:
+      return 8;
+    case xla::ffi::DataType::S16:
+    case xla::ffi::DataType::U16:
+    case xla::ffi::DataType::F16:
+    case xla::ffi::DataType::BF16:
+      return 16;
+    case xla::ffi::DataType::S32:
+    case xla::ffi::DataType::U32:
+    case xla::ffi::DataType::F32:
+      return 32;
+    case xla::ffi::DataType::S64:
+    case xla::ffi::DataType::U64:
+    case xla::ffi::DataType::F64:
+    case xla::ffi::DataType::C64:
+      return 64;
+    case xla::ffi::DataType::C128:
+      return 128;
+    case xla::ffi::DataType::INVALID:
+    case xla::ffi::DataType::TOKEN:
+      return 0;
+    default: {
+      // `XLA_FFI_DataType_F8E5M3FNU` (stable enum value 37, mirroring
+      // `xla.PrimitiveType`) is newer than older pinned OSS XLA headers; match
+      // by numeric value so 8-bit F8E5M3FNU works without breaking older OSS
+      // builds.
+      constexpr int kFfiDataTypeF8E5M3Fnu = 37;
+      return static_cast<int>(dtype) == kFfiDataTypeF8E5M3Fnu ? 8 : 0;
+    }
+  }
+}
+
+// Returns the whole-byte element size of |dtype|, or 0 for sub-byte /
+// unsupported / unknown types.
+uint32_t DeltaElementByteSize(xla::ffi::DataType dtype) {
+  const uint32_t bits = StorageBitWidthCompat(dtype);
+  return (bits >= 8 && bits % 8 == 0) ? (bits / 8) : 0;
+}
+
+absl::StatusOr<size_t> CheckedBufferByteSize(const xla::ffi::AnyBuffer& buf) {
+  const uint32_t bits = StorageBitWidthCompat(buf.element_type());
+  if (bits == 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unsupported buffer element type: ",
+                     static_cast<int>(buf.element_type()), "."));
+  }
+  size_t elements = 1;
+  for (const int64_t dim : buf.dimensions()) {
+    if (dim < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Buffer has negative dimension: ", dim, "."));
+    }
+    const size_t udim = static_cast<size_t>(dim);
+    if (udim == 0) {
+      elements = 0;
+    } else if (elements > std::numeric_limits<size_t>::max() / udim) {
+      return absl::InvalidArgumentError("Buffer element count overflows.");
+    } else {
+      elements *= udim;
+    }
+  }
+  if (elements == 0) return 0;
+  if (bits % 8 == 0) {
+    const size_t elem_bytes = bits / 8;
+    if (elements > std::numeric_limits<size_t>::max() / elem_bytes) {
+      return absl::InvalidArgumentError("Buffer byte size overflows.");
+    }
+    return elements * elem_bytes;
+  }
+  if (elements > (std::numeric_limits<size_t>::max() - 7) / bits) {
+    return absl::InvalidArgumentError("Buffer bit size overflows.");
+  }
+  return (elements * bits + 7) / 8;
+}
+
+absl::Status ValidateDeviceBuffer(const xla::ffi::AnyBuffer& buf,
+                                  size_t layer_idx, size_t required_bytes,
+                                  bool exact = false) {
+  if (!exact && required_bytes == 0) return absl::OkStatus();
+  if (required_bytes > 0 && buf.untyped_data() == nullptr) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Device buffer for layer ", layer_idx, " has null untyped data."));
+  }
+  ABSL_ASSIGN_OR_RETURN(const size_t actual_bytes, CheckedBufferByteSize(buf));
+  if (exact ? actual_bytes != required_bytes : actual_bytes < required_bytes) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Device buffer for layer ", layer_idx, " has ", actual_bytes,
+        " bytes, ", exact ? "expected exactly " : "need at least ",
+        required_bytes, "."));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateInt32Buffer(const xla::ffi::AnyBuffer& buf,
+                                 absl::string_view name) {
+  if (buf.untyped_data() == nullptr) {
+    return absl::InvalidArgumentError(absl::StrCat(name, " is null."));
+  }
+  if (buf.element_type() != xla::ffi::DataType::S32) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(name, " must have S32 dtype, got ",
+                     static_cast<int>(buf.element_type()), "."));
+  }
+  return absl::OkStatus();
+}
+
+// Copies |size| bytes of device memory at |src_device_ptr| to |dst_host_ptr|
+// on |stream|, or with memcpy if |stream| is null. With a stream the copy may
+// complete only once the stream is synchronized.
+absl::Status CopyDeviceToHost(stream_executor::Stream* stream,
+                              const uint8_t* src_device_ptr,
+                              uint8_t* dst_host_ptr, size_t size) {
+  if (size == 0) return absl::OkStatus();
+  if (stream == nullptr) {
+    if (dst_host_ptr != src_device_ptr) {
+      std::memcpy(dst_host_ptr, src_device_ptr, size);
+    }
+    return absl::OkStatus();
+  }
+  stream_executor::DeviceAddressBase device_src(
+      const_cast<uint8_t*>(src_device_ptr), size);
+  return stream->Memcpy(dst_host_ptr, device_src, size);
+}
+
+bool IsDenseBf16StatsEnabled() {
+  const char* env = std::getenv("RAIDEN_LOG_DENSE_BF16_STATS");
+  return env != nullptr && absl::string_view(env) == "1";
+}
+
+bool IsHostAccessible(stream_executor::Stream* stream) {
+  if (stream == nullptr) return true;
+  const stream_executor::StreamExecutor* parent = stream->parent();
+  return parent != nullptr && parent->GetPlatform() != nullptr &&
+         absl::EqualsIgnoreCase(parent->GetPlatform()->Name(), "host");
+}
+
+// Fused 16-bit bit-exact diff and copy for opt-in BF16 dense sparsity probing.
+// Uses memcpy per element to avoid strict-aliasing and alignment UB.
+uint64_t CompareAndCopyBf16(const uint8_t* src, uint8_t* dst, size_t size) {
+  const size_t n = size / sizeof(uint16_t);
+  uint64_t changed = 0;
+  for (size_t j = 0; j < n; ++j) {
+    uint16_t sv;
+    uint16_t dv;
+    std::memcpy(&sv, src + j * sizeof(uint16_t), sizeof(uint16_t));
+    std::memcpy(&dv, dst + j * sizeof(uint16_t), sizeof(uint16_t));
+    changed += (sv != dv);
+    std::memcpy(dst + j * sizeof(uint16_t), &sv, sizeof(uint16_t));
+  }
+  return changed;
+}
+
+struct DenseBf16LayerSample {
+  size_t layer_idx;
+  uint64_t changed;
+  uint64_t total;
+};
+
+// Accumulates one local slot's non-delta BF16 diff counts into |state| and
+// emits one per-host LOG(INFO) line once all local slots for |new_generation|
+// have reported with a matching |base_generation| and layer layout. Passing
+// `std::nullopt` for |base_generation| marks the round invalid so partial
+// entries from sibling shards are suppressed and reclaimed without leaking.
+void RecordDenseBf16Stats(FfiDeltaState& state, int32_t shard_idx,
+                          size_t local_slot,
+                          std::optional<uint64_t> base_generation,
+                          uint64_t new_generation,
+                          absl::Span<const DenseBf16LayerSample> samples) {
+  const size_t num_slots = state.slots.size();
+  if (local_slot >= num_slots) return;
+  std::optional<FfiDeltaState::DenseBf16RoundStats> completed;
+  {
+    absl::MutexLock lock(state.dense_stats_mu);
+    auto it = state.dense_stats_by_gen.find(new_generation);
+    if (it == state.dense_stats_by_gen.end()) {
+      while (state.dense_stats_by_gen.size() >=
+             kMaxPendingDenseStatsGenerations) {
+        auto oldest = std::min_element(
+            state.dense_stats_by_gen.begin(), state.dense_stats_by_gen.end(),
+            [](const auto& a, const auto& b) {
+              return a.second.insert_seq < b.second.insert_seq;
+            });
+        state.dense_stats_by_gen.erase(oldest);
+      }
+      it = state.dense_stats_by_gen
+               .emplace(new_generation, FfiDeltaState::DenseBf16RoundStats{})
+               .first;
+      it->second.insert_seq = state.next_dense_stats_seq++;
+      it->second.reported_slots.assign(num_slots, false);
+    }
+    FfiDeltaState::DenseBf16RoundStats& agg = it->second;
+    if (agg.reported_slots[local_slot]) return;
+    agg.reported_slots[local_slot] = true;
+    ++agg.slots_reported;
+    agg.first_shard = std::min(agg.first_shard, shard_idx);
+
+    if (!base_generation.has_value()) {
+      agg.valid = false;
+    } else if (agg.valid && !agg.has_base) {
+      agg.base_generation = *base_generation;
+      agg.has_base = true;
+      agg.layer_indices.reserve(samples.size());
+      agg.sum_changed.reserve(samples.size());
+      agg.max_shard_changed.reserve(samples.size());
+      agg.shard_totals.reserve(samples.size());
+      for (const DenseBf16LayerSample& sample : samples) {
+        agg.layer_indices.push_back(sample.layer_idx);
+        agg.sum_changed.push_back(sample.changed);
+        agg.max_shard_changed.push_back(sample.changed);
+        agg.shard_totals.push_back(sample.total);
+      }
+    } else if (agg.valid) {
+      if (agg.base_generation != *base_generation ||
+          samples.size() != agg.layer_indices.size()) {
+        agg.valid = false;
+      } else {
+        for (size_t j = 0; j < samples.size(); ++j) {
+          if (samples[j].layer_idx != agg.layer_indices[j] ||
+              samples[j].total != agg.shard_totals[j]) {
+            agg.valid = false;
+            break;
+          }
+          agg.sum_changed[j] += samples[j].changed;
+          agg.max_shard_changed[j] =
+              std::max(agg.max_shard_changed[j], samples[j].changed);
+        }
+      }
+    }
+    if (agg.slots_reported >= num_slots) {
+      if (agg.valid && agg.has_base && !agg.layer_indices.empty()) {
+        completed = std::move(agg);
+      }
+      state.dense_stats_by_gen.erase(it);
+    }
+  }
+  if (!completed.has_value()) return;
+
+  // Keep each LOG(INFO) line comfortably below absl's 15000-byte buffer limit.
+  constexpr size_t kMaxLayersChunkBytes = 12000;
+  uint64_t total_elements = 0;
+  uint64_t changed_elements = 0;
+  std::vector<std::string> layer_chunks;
+  std::string current_chunk;
+  for (size_t j = 0; j < completed->layer_indices.size(); ++j) {
+    total_elements += completed->shard_totals[j] * completed->slots_reported;
+    changed_elements += completed->sum_changed[j];
+    const std::string entry = absl::StrCat(
+        completed->layer_indices[j], ":", completed->sum_changed[j], ":",
+        completed->max_shard_changed[j], ":", completed->shard_totals[j]);
+    if (!current_chunk.empty() &&
+        current_chunk.size() + 1 + entry.size() > kMaxLayersChunkBytes) {
+      layer_chunks.push_back(std::move(current_chunk));
+      current_chunk.clear();
+    }
+    if (!current_chunk.empty()) current_chunk.push_back(',');
+    current_chunk.append(entry);
+  }
+  if (!current_chunk.empty()) {
+    layer_chunks.push_back(std::move(current_chunk));
+  }
+  const double frac = total_elements > 0
+                          ? static_cast<double>(changed_elements) /
+                                static_cast<double>(total_elements)
+                          : 0.0;
+  char frac_buf[32];
+  std::snprintf(frac_buf, sizeof(frac_buf), "%.6f", frac);
+  for (size_t c = 0; c < layer_chunks.size(); ++c) {
+    const std::string part =
+        layer_chunks.size() > 1
+            ? absl::StrCat(" part=", c + 1, "/", layer_chunks.size())
+            : "";
+    LOG(INFO) << "DENSE_BF16_STATS gen=" << new_generation
+              << " base=" << completed->base_generation
+              << " host_shards=" << completed->slots_reported
+              << " first_shard=" << completed->first_shard
+              << " total=" << total_elements << " changed=" << changed_elements
+              << " frac=" << frac_buf << part << " layers=" << layer_chunks[c];
+  }
+}
+
+// The D2H part of a delta init-and-D2H call for the shard at |local_slot| of
+// |ws|: stages every layer of |jax_arrays|, writes the delta segments of the
+// delta-encoded layers into the patch layers, and stores the device's delta
+// status in |out|, which has at least `kDeltaRowWidth` elements.
+//
+// A delta-encoded layer is first copied into the slot's scratch buffer; once
+// the copies are complete, one pass compares it with the staging buffer, which
+// still holds the previous round, and leaves the new bytes in staging.
+absl::Status DeltaD2h(WeightSynchronizerBase& ws, int32_t shard_idx,
+                      size_t local_slot, FfiDeltaState& state,
+                      absl::Span<const xla::ffi::AnyBuffer> jax_arrays,
+                      const DeltaRequest& request, absl::Span<int32_t> out) {
+  if (local_slot >= state.slots.size()) {
+    return absl::InternalError(absl::StrCat("Local slot ", local_slot,
+                                            " of shard_idx ", shard_idx,
+                                            " has no delta state."));
+  }
+  const bool log_dense_bf16 = IsDenseBf16StatsEnabled();
+  stream_executor::Stream* stream = g_streams[shard_idx].get();
+  const bool host_accessible = IsHostAccessible(stream);
+  std::optional<uint64_t> prev_dense_gen;
+  std::vector<DenseBf16LayerSample> dense_samples;
+  {
+    FfiDeltaState::Slot& slot = *state.slots[local_slot];
+    absl::MutexLock lock(slot.mu);
+
+    // Validate all device and host buffers before clearing staged generations
+    // or starting any copy, so malformed calls leave prior base state intact.
+    std::vector<absl::Span<uint8_t>> weight_host_bufs;
+    weight_host_bufs.reserve(jax_arrays.size());
+    for (size_t i = 0; i < jax_arrays.size(); ++i) {
+      const size_t size = ws.block_bytes(i);
+      const int k = state.layer_of_weight_layer[i];
+      ABSL_RETURN_IF_ERROR(
+          ValidateDeviceBuffer(jax_arrays[i], i, size, /*exact=*/k >= 0));
+      ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> host_buf,
+                            CheckedLocalHostBuffer(ws, i, local_slot, size));
+      if (k >= 0 && size != state.layers[k].layout.shard_bytes()) {
+        return absl::InternalError(
+            absl::StrCat("Layer ", i, " holds ", size,
+                         " bytes per shard but its delta layout was created "
+                         "for ",
+                         state.layers[k].layout.shard_bytes(), "."));
+      }
+      weight_host_bufs.push_back(host_buf);
+    }
+    std::vector<absl::Span<uint8_t>> patch_host_bufs;
+    patch_host_bufs.reserve(state.layers.size());
+    for (const FfiDeltaState::Layer& layer : state.layers) {
+      const size_t segment_bytes =
+          layer.layout.total_words() * sizeof(uint32_t);
+      ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> patch,
+                            CheckedLocalHostBuffer(ws, layer.patch_layer,
+                                                   local_slot, segment_bytes));
+      if (reinterpret_cast<uintptr_t>(patch.data()) % alignof(uint32_t) != 0) {
+        return absl::InternalError(absl::StrCat(
+            "Patch host buffer for layer ", layer.patch_layer, " local slot ",
+            local_slot, " is not ", alignof(uint32_t), "-byte aligned."));
+      }
+      patch_host_bufs.push_back(patch);
+    }
+
+    slot.scratch.resize(state.layers.size());
+    // The staging buffers hold no known generation from here until the segments
+    // are written, so that a call that fails midway cannot serve as a base.
+    std::vector<std::optional<uint64_t>> previous_generation =
+        std::move(slot.staged_generation);
+    previous_generation.resize(state.layers.size());
+    slot.staged_generation.assign(state.layers.size(), std::nullopt);
+    prev_dense_gen = slot.dense_staged_generation;
+    slot.dense_staged_generation = std::nullopt;
+
+    const bool probe_dense_bf16 =
+        log_dense_bf16 && prev_dense_gen.has_value() && host_accessible;
+    if (log_dense_bf16 && prev_dense_gen.has_value() && !host_accessible) {
+      LOG_FIRST_N(WARNING, 1)
+          << "RAIDEN_LOG_DENSE_BF16_STATS=1 skipped on non-host stream.";
+    }
+    bool enqueued_stream_copy = false;
+    for (size_t i = 0; i < jax_arrays.size(); ++i) {
+      const size_t size = ws.block_bytes(i);
+      uint8_t* dst_host_ptr = weight_host_bufs[i].data();
+      const int k = state.layer_of_weight_layer[i];
+      if (k >= 0) {
+        if (slot.scratch[k] == nullptr) {
+          // Left uninitialized: every byte is overwritten by the copy below.
+          slot.scratch[k].reset(new uint8_t[size]);
+        }
+        dst_host_ptr = slot.scratch[k].get();
+      } else if (probe_dense_bf16 &&
+                 jax_arrays[i].element_type() == xla::ffi::DataType::BF16 &&
+                 (size % sizeof(uint16_t)) == 0) {
+        const uint64_t changed = CompareAndCopyBf16(
+            reinterpret_cast<const uint8_t*>(jax_arrays[i].untyped_data()),
+            dst_host_ptr, size);
+        dense_samples.push_back({i, changed, size / sizeof(uint16_t)});
+        continue;
+      }
+      absl::Status status = CopyDeviceToHost(
+          stream,
+          reinterpret_cast<const uint8_t*>(jax_arrays[i].untyped_data()),
+          dst_host_ptr, size);
+      if (!status.ok()) {
+        if (enqueued_stream_copy) {
+          stream->BlockHostUntilDone().IgnoreError();
+        }
+        return absl::InternalError(absl::StrCat("D2H Memcpy failed for layer ",
+                                                i, ": ", status.message()));
+      }
+      if (stream != nullptr && size > 0) {
+        enqueued_stream_copy = true;
+      }
+    }
+    if (enqueued_stream_copy) {
+      absl::Status sync_status = stream->BlockHostUntilDone();
+      if (!sync_status.ok()) {
+        return absl::InternalError(
+            absl::StrCat("Stream sync failed at the end of D2H copies: ",
+                         sync_status.message()));
+      }
+    }
+
+    delta::SegmentStatus worst_status = delta::SegmentStatus::kOk;
+    uint64_t changed_elements = 0;
+    uint64_t max_segment_changed = 0;
+    for (size_t k = 0; k < state.layers.size(); ++k) {
+      const FfiDeltaState::Layer& layer = state.layers[k];
+      const size_t shard_bytes = layer.layout.shard_bytes();
+      delta::EncodeOptions options;
+      options.new_generation = request.new_generation;
+      // The staging buffer is a base only if it is known to hold the generation
+      // the caller says the receivers hold.
+      if (request.base_generation.has_value() &&
+          previous_generation[k] == request.base_generation) {
+        options.base_generation = request.base_generation;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          const delta::EncodeResult result,
+          delta::EncodeSegment(
+              layer.layout, options,
+              absl::MakeConstSpan(slot.scratch[k].get(), shard_bytes),
+              weight_host_bufs[layer.weight_layer].first(shard_bytes),
+              absl::MakeSpan(
+                  reinterpret_cast<uint32_t*>(patch_host_bufs[k].data()),
+                  layer.layout.total_words())));
+      slot.staged_generation[k] = request.new_generation;
+      // NO_BASE outranks OVERFLOW, which outranks OK; the values ascend so.
+      worst_status = std::max(worst_status, result.status);
+      changed_elements += result.changed_elements;
+      max_segment_changed =
+          std::max(max_segment_changed, result.changed_elements);
+    }
+    slot.dense_staged_generation = request.new_generation;
+
+    constexpr uint64_t kInt32Max = std::numeric_limits<int32_t>::max();
+    out[kDeltaRowStatus] = static_cast<int32_t>(worst_status);
+    out[kDeltaRowChangedLow] =
+        static_cast<int32_t>(static_cast<uint32_t>(changed_elements));
+    out[kDeltaRowChangedHigh] =
+        static_cast<int32_t>(static_cast<uint32_t>(changed_elements >> 32));
+    out[kDeltaRowMaxSegmentChanged] =
+        static_cast<int32_t>(std::min(max_segment_changed, kInt32Max));
+    out[kDeltaRowSegments] = static_cast<int32_t>(state.layers.size());
+    out[kDeltaRowSegments + 1] = 0;
+  }
+  if (log_dense_bf16 && host_accessible) {
+    RecordDenseBf16Stats(state, shard_idx, local_slot, prev_dense_gen,
+                         request.new_generation, dense_samples);
+  }
+  return absl::OkStatus();
+}
+
+// FFI execution handler for WeightSynchronizer Init and D2H (Host CPU
+// Executed). |delta| is null for a call without delta encoding.
+xla::ffi::Error InitAndD2h(xla::ffi::AnyBuffer shard_idx_buf,
+                           xla::ffi::AnyBuffer slice_byte_sizes_buf,
+                           absl::Span<const xla::ffi::AnyBuffer> jax_arrays,
+                           int32_t local_port, int32_t parallelism,
+                           int32_t num_layers, int32_t listener_port,
+                           int32_t num_shards, const DeltaRequest* delta,
+                           xla::ffi::Result<xla::ffi::AnyBuffer> out) {
+  if (delta != nullptr) {
+    if (num_layers <= 0 ||
+        jax_arrays.size() != static_cast<size_t>(num_layers)) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInvalidArgument,
+          absl::StrCat("Delta D2H needs every layer: got ", jax_arrays.size(),
+                       " arrays for num_layers=", num_layers, "."));
+    }
+    if (absl::Status s = ValidateInt32Buffer(*out, "out"); !s.ok()) {
+      return StatusToFfiError(s);
+    }
+    if (out->element_count() < kDeltaRowWidth) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInvalidArgument,
+          absl::StrCat("Delta D2H needs an output row of at least ",
+                       kDeltaRowWidth, " elements, got ", out->element_count(),
+                       "."));
+    }
+    if (absl::Status s = ValidateInt32Buffer(shard_idx_buf, "shard_idx_buf");
+        !s.ok()) {
+      return StatusToFfiError(s);
+    }
+    if (absl::Status s =
+            ValidateInt32Buffer(slice_byte_sizes_buf, "slice_byte_sizes_buf");
+        !s.ok()) {
+      return StatusToFfiError(s);
+    }
+  }
   // --- Init Part ---
   if (shard_idx_buf.untyped_data() == nullptr) {
     return xla::ffi::Error(xla::ffi::ErrorCode::kInvalidArgument,
@@ -716,6 +1366,12 @@ xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
   size_t num_sizes = slice_byte_sizes_buf.element_count();
   std::vector<size_t> slice_byte_sizes(num_sizes);
   for (size_t i = 0; i < num_sizes; ++i) {
+    if (delta != nullptr && sizes_ptr[i] < 0) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInvalidArgument,
+          absl::StrCat("slice_byte_sizes must not be negative, got ",
+                       sizes_ptr[i], " at layer ", i, "."));
+    }
     slice_byte_sizes[i] = static_cast<size_t>(sizes_ptr[i]);
   }
 
@@ -730,11 +1386,33 @@ xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
         << ", Global Shard: " << desc->global_shard_idx;
   }
 
+  std::vector<uint32_t> patch_element_sizes;
+  if (delta != nullptr) {
+    patch_element_sizes.reserve(jax_arrays.size());
+    for (size_t i = 0; i < jax_arrays.size(); ++i) {
+      const uint32_t elem_size =
+          DeltaElementByteSize(jax_arrays[i].element_type());
+      patch_element_sizes.push_back(elem_size);
+      const bool is_delta_layer = delta->patch_capacities[i] > 0;
+      if (slice_byte_sizes.size() >= jax_arrays.size() &&
+          (!is_delta_layer || elem_size == 1 || elem_size == 2)) {
+        if (absl::Status s =
+                ValidateDeviceBuffer(jax_arrays[i], i, slice_byte_sizes[i],
+                                     /*exact=*/is_delta_layer);
+            !s.ok()) {
+          return StatusToFfiError(s);
+        }
+      }
+    }
+  }
   absl::Status init_status =
       WeightSynchronizerFfiManager::Default()
-          .GetOrCreateSynchronizer(*desc, listener_port, num_layers,
-                                   parallelism, slice_byte_sizes, local_port,
-                                   num_shards)
+          .GetOrCreateSynchronizer(
+              *desc, listener_port, num_layers, parallelism, slice_byte_sizes,
+              local_port, num_shards,
+              delta != nullptr ? absl::MakeConstSpan(delta->patch_capacities)
+                               : absl::Span<const uint32_t>(),
+              patch_element_sizes)
           .status();
   if (!init_status.ok()) {
     return StatusToFfiError(init_status);
@@ -791,44 +1469,79 @@ xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
   size_t local_slot =
       WeightSynchronizerFfiManager::Default().GetLocalSlot(shard_idx);
 
-  for (size_t i = 0; i < jax_arrays.size(); ++i) {
-    auto anchor = jax_arrays[i];
-
-    size_t size = ws->block_bytes(i);
-    absl::StatusOr<absl::Span<uint8_t>> host_buf =
-        CheckedLocalHostBuffer(*ws, i, local_slot, size);
-    if (!host_buf.ok()) {
-      return StatusToFfiError(host_buf.status());
-    }
-    uint8_t* dst_host_ptr = host_buf->data();
-    const uint8_t* src_device_ptr =
-        reinterpret_cast<const uint8_t*>(anchor.untyped_data());
-
-    if (g_streams[shard_idx] == nullptr) {
-      std::memcpy(dst_host_ptr, src_device_ptr, size);
-    } else {
-      stream_executor::Stream* stream = g_streams[shard_idx].get();
-      stream_executor::DeviceAddressBase device_src(
-          const_cast<uint8_t*>(src_device_ptr), size);
-
-      absl::Status status = stream->Memcpy(dst_host_ptr, device_src, size);
-      if (!status.ok()) {
-        return xla::ffi::Error(xla::ffi::ErrorCode::kInternal,
-                               "D2H Memcpy failed for layer " +
-                                   std::to_string(i) + ": " +
-                                   std::string(status.message()));
+  FfiDeltaState* delta_state = nullptr;
+  if (delta != nullptr) {
+    const absl::Span<int32_t> row = absl::MakeSpan(
+        static_cast<int32_t*>(out->untyped_data()), out->element_count());
+    // Without a delta-encoded layer the device reports OK and no segments,
+    // and the layers are staged as in a call without delta encoding.
+    std::fill(row.begin() + kDeltaRowStatus, row.begin() + kDeltaRowWidth, 0);
+    delta_state =
+        WeightSynchronizerFfiManager::Default().GetDeltaState(shard_idx);
+    if (delta_state != nullptr) {
+      absl::Status delta_status = DeltaD2h(
+          *ws, shard_idx, local_slot, *delta_state, jax_arrays, *delta, row);
+      if (!delta_status.ok()) {
+        return StatusToFfiError(delta_status);
       }
     }
   }
 
-  // Sync stream once at the end (if using streams)
-  if (g_streams[shard_idx] != nullptr) {
+  if (delta_state == nullptr) {
+    if (delta != nullptr) {
+      // Pre-validate every device and host buffer before enqueueing any async
+      // copy so an early error never leaves earlier stream copies undrained.
+      for (size_t i = 0; i < jax_arrays.size(); ++i) {
+        const size_t size = ws->block_bytes(i);
+        if (absl::Status s = ValidateDeviceBuffer(jax_arrays[i], i, size);
+            !s.ok()) {
+          return StatusToFfiError(s);
+        }
+        if (absl::Status s =
+                CheckedLocalHostBuffer(*ws, i, local_slot, size).status();
+            !s.ok()) {
+          return StatusToFfiError(s);
+        }
+      }
+    }
     stream_executor::Stream* stream = g_streams[shard_idx].get();
-    absl::Status sync_status = stream->BlockHostUntilDone();
-    if (!sync_status.ok()) {
-      return xla::ffi::Error(xla::ffi::ErrorCode::kInternal,
-                             "Stream sync failed at the end of D2H copies: " +
-                                 std::string(sync_status.message()));
+    bool enqueued_stream_copy = false;
+    for (size_t i = 0; i < jax_arrays.size(); ++i) {
+      auto anchor = jax_arrays[i];
+      size_t size = ws->block_bytes(i);
+      absl::StatusOr<absl::Span<uint8_t>> host_buf =
+          CheckedLocalHostBuffer(*ws, i, local_slot, size);
+      if (!host_buf.ok()) {
+        if (enqueued_stream_copy) {
+          stream->BlockHostUntilDone().IgnoreError();
+        }
+        return StatusToFfiError(host_buf.status());
+      }
+      absl::Status status = CopyDeviceToHost(
+          stream, reinterpret_cast<const uint8_t*>(anchor.untyped_data()),
+          host_buf->data(), size);
+      if (!status.ok()) {
+        if (enqueued_stream_copy) {
+          stream->BlockHostUntilDone().IgnoreError();
+        }
+        return xla::ffi::Error(xla::ffi::ErrorCode::kInternal,
+                               absl::StrCat("D2H Memcpy failed for layer ", i,
+                                            ": ", status.message()));
+      }
+      if (stream != nullptr && size > 0) {
+        enqueued_stream_copy = true;
+      }
+    }
+
+    // Sync stream once at the end (if using streams)
+    if (enqueued_stream_copy) {
+      absl::Status sync_status = stream->BlockHostUntilDone();
+      if (!sync_status.ok()) {
+        return xla::ffi::Error(
+            xla::ffi::ErrorCode::kInternal,
+            absl::StrCat("Stream sync failed at the end of D2H copies: ",
+                         sync_status.message()));
+      }
     }
   }
   auto& d2h_store = telemetry::RaidenMetricStore::GetGlobalMetricStore();
@@ -841,26 +1554,142 @@ xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
   return xla::ffi::Error::Success();
 }
 
+// Collects the variadic weight operands of an init-and-D2H FFI call.
+xla::ffi::ErrorOr<std::vector<xla::ffi::AnyBuffer>> CollectArrays(
+    xla::ffi::RemainingArgs jax_arrays) {
+  std::vector<xla::ffi::AnyBuffer> arrays;
+  arrays.reserve(jax_arrays.size());
+  for (size_t i = 0; i < jax_arrays.size(); ++i) {
+    auto arr = jax_arrays.get<xla::ffi::AnyBuffer>(i);
+    if (arr.has_error()) {
+      return xla::ffi::Unexpected(xla::ffi::Error(
+          xla::ffi::ErrorCode::kInvalidArgument,
+          absl::StrCat("Failed to get anchor: ", arr.error().message())));
+    }
+    arrays.push_back(arr.value());
+  }
+  return arrays;
+}
+
+}  // namespace
+
+xla::ffi::Error TriggerWeightSynchronizerInitAndD2hHelper(
+    xla::ffi::AnyBuffer shard_idx_buf, xla::ffi::AnyBuffer slice_byte_sizes_buf,
+    absl::Span<const xla::ffi::AnyBuffer> jax_arrays, int32_t local_port,
+    int32_t parallelism, int32_t num_layers, int32_t listener_port,
+    int32_t num_shards, xla::ffi::Result<xla::ffi::AnyBuffer> out) {
+  return InitAndD2h(shard_idx_buf, slice_byte_sizes_buf, jax_arrays, local_port,
+                    parallelism, num_layers, listener_port, num_shards,
+                    /*delta=*/nullptr, out);
+}
+
+xla::ffi::Error TriggerWeightSynchronizerInitAndD2hDeltaHelper(
+    xla::ffi::AnyBuffer shard_idx_buf, xla::ffi::AnyBuffer slice_byte_sizes_buf,
+    xla::ffi::AnyBuffer patch_capacities_buf,
+    xla::ffi::AnyBuffer generations_buf,
+    absl::Span<const xla::ffi::AnyBuffer> jax_arrays, int32_t local_port,
+    int32_t parallelism, int32_t num_layers, int32_t listener_port,
+    int32_t num_shards, xla::ffi::Result<xla::ffi::AnyBuffer> out) {
+  if (absl::Status s =
+          ValidateInt32Buffer(patch_capacities_buf, "patch_capacities_buf");
+      !s.ok()) {
+    return StatusToFfiError(s);
+  }
+  if (absl::Status s = ValidateInt32Buffer(generations_buf, "generations_buf");
+      !s.ok()) {
+    return StatusToFfiError(s);
+  }
+  DeltaRequest request;
+  const absl::Span<const int32_t> raw_caps = Int32Span(patch_capacities_buf);
+  if (num_layers <= 0 || raw_caps.size() != static_cast<size_t>(num_layers)) {
+    return xla::ffi::Error(
+        xla::ffi::ErrorCode::kInvalidArgument,
+        absl::StrCat("patch_capacities_buf must hold one entry per layer: got ",
+                     raw_caps.size(), " capacities for num_layers=", num_layers,
+                     "."));
+  }
+  request.patch_capacities.reserve(raw_caps.size());
+  for (const int32_t capacity : raw_caps) {
+    if (capacity < 0) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInvalidArgument,
+          absl::StrCat("Patch capacities must not be negative, got ", capacity,
+                       "."));
+    }
+    request.patch_capacities.push_back(static_cast<uint32_t>(capacity));
+  }
+  const absl::Span<const int32_t> generations = Int32Span(generations_buf);
+  if (generations.size() != kDeltaGenerationsLength) {
+    return xla::ffi::Error(
+        xla::ffi::ErrorCode::kInvalidArgument,
+        absl::StrCat("generations_buf must hold ", kDeltaGenerationsLength,
+                     " elements, got ", generations.size(), "."));
+  }
+  auto from_halves = [](int32_t low, int32_t high) {
+    return uint64_t{static_cast<uint32_t>(low)} |
+           uint64_t{static_cast<uint32_t>(high)} << 32;
+  };
+  if (generations[0] != 0) {
+    const uint64_t base_gen = from_halves(generations[1], generations[2]);
+    if (base_gen == 0) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInvalidArgument,
+          "Delta base_generation must be non-zero when set (0 is reserved for "
+          "unknown staging generation).");
+    }
+    request.base_generation = base_gen;
+  }
+  request.new_generation = from_halves(generations[3], generations[4]);
+  if (request.new_generation == 0) {
+    return xla::ffi::Error(
+        xla::ffi::ErrorCode::kInvalidArgument,
+        "Delta new_generation must be non-zero (0 is reserved for unknown "
+        "staging generation).");
+  }
+  if (request.base_generation.has_value() &&
+      *request.base_generation == request.new_generation) {
+    return xla::ffi::Error(
+        xla::ffi::ErrorCode::kInvalidArgument,
+        absl::StrCat("Delta base_generation and new_generation must differ, "
+                     "got ",
+                     request.new_generation, " for both."));
+  }
+  return InitAndD2h(shard_idx_buf, slice_byte_sizes_buf, jax_arrays, local_port,
+                    parallelism, num_layers, listener_port, num_shards,
+                    &request, out);
+}
+
+xla::ffi::Error TriggerWeightSynchronizerInitAndD2hDeltaImpl(
+    xla::ffi::AnyBuffer shard_idx_buf, xla::ffi::AnyBuffer slice_byte_sizes_buf,
+    xla::ffi::AnyBuffer patch_capacities_buf,
+    xla::ffi::AnyBuffer generations_buf, xla::ffi::RemainingArgs jax_arrays,
+    int32_t local_port, int32_t parallelism, int32_t num_layers,
+    int32_t listener_port, int32_t num_shards,
+    xla::ffi::Result<xla::ffi::AnyBuffer> out) {
+  xla::ffi::ErrorOr<std::vector<xla::ffi::AnyBuffer>> arrays =
+      CollectArrays(jax_arrays);
+  if (arrays.has_error()) {
+    return arrays.error();
+  }
+  return TriggerWeightSynchronizerInitAndD2hDeltaHelper(
+      shard_idx_buf, slice_byte_sizes_buf, patch_capacities_buf,
+      generations_buf, arrays.value(), local_port, parallelism, num_layers,
+      listener_port, num_shards, out);
+}
+
 xla::ffi::Error TriggerWeightSynchronizerInitAndD2hImpl(
     xla::ffi::AnyBuffer shard_idx_buf, xla::ffi::AnyBuffer slice_byte_sizes_buf,
     xla::ffi::RemainingArgs jax_arrays, int32_t local_port, int32_t parallelism,
     int32_t num_layers, int32_t listener_port, int32_t num_shards,
     xla::ffi::Result<xla::ffi::AnyBuffer> out) {
-  std::vector<xla::ffi::AnyBuffer> arrays;
-  arrays.reserve(jax_arrays.size());
-  for (size_t i = 0; i < jax_arrays.size(); ++i) {
-    auto arr_or = jax_arrays.get<xla::ffi::AnyBuffer>(i);
-    if (arr_or.has_error()) {
-      return xla::ffi::Error(
-          xla::ffi::ErrorCode::kInvalidArgument,
-          "Failed to get anchor: " + arr_or.error().message());
-    }
-    arrays.push_back(arr_or.value());
+  xla::ffi::ErrorOr<std::vector<xla::ffi::AnyBuffer>> arrays =
+      CollectArrays(jax_arrays);
+  if (arrays.has_error()) {
+    return arrays.error();
   }
-
   return TriggerWeightSynchronizerInitAndD2hHelper(
-      shard_idx_buf, slice_byte_sizes_buf, arrays, local_port, parallelism,
-      num_layers, listener_port, num_shards, out);
+      shard_idx_buf, slice_byte_sizes_buf, arrays.value(), local_port,
+      parallelism, num_layers, listener_port, num_shards, out);
 }
 
 // FFI custom call handler executing asynchronous Host-to-Device (H2D) memory
@@ -1026,35 +1855,54 @@ xla::ffi::Error TriggerD2HImpl(xla::ffi::AnyBuffer anchor,
   size_t size = ws->block_bytes(layer_idx);
   size_t local_slot =
       WeightSynchronizerFfiManager::Default().GetLocalSlot(shard_idx);
-  absl::StatusOr<absl::Span<uint8_t>> host_buf =
-      CheckedLocalHostBuffer(*ws, layer_idx, local_slot, size);
-  if (!host_buf.ok()) {
-    return StatusToFfiError(host_buf.status());
-  }
-  uint8_t* dst_host_ptr = host_buf->data();
-  const uint8_t* src_device_ptr =
-      reinterpret_cast<const uint8_t*>(anchor.untyped_data());
-
-  if (g_streams[shard_idx] == nullptr) {
-    std::memcpy(dst_host_ptr, src_device_ptr, size);
-  } else {
-    stream_executor::Stream* stream = g_streams[shard_idx].get();
-    stream_executor::DeviceAddressBase device_src(
-        const_cast<uint8_t*>(src_device_ptr), size);
-
-    absl::Status status = stream->Memcpy(dst_host_ptr, device_src, size);
+  auto copy_layer = [&]() -> xla::ffi::Error {
+    absl::StatusOr<absl::Span<uint8_t>> host_buf =
+        CheckedLocalHostBuffer(*ws, layer_idx, local_slot, size);
+    if (!host_buf.ok()) {
+      return StatusToFfiError(host_buf.status());
+    }
+    absl::Status status = CopyDeviceToHost(
+        g_streams[shard_idx].get(),
+        reinterpret_cast<const uint8_t*>(anchor.untyped_data()),
+        host_buf->data(), size);
     if (!status.ok()) {
       return xla::ffi::Error(
           xla::ffi::ErrorCode::kInternal,
-          "D2H Memcpy failed: " + std::string(status.message()));
+          absl::StrCat("D2H Memcpy failed: ", status.message()));
     }
-
-    absl::Status sync_status = stream->BlockHostUntilDone();
-    if (!sync_status.ok()) {
-      return xla::ffi::Error(
-          xla::ffi::ErrorCode::kInternal,
-          "Stream sync failed: " + std::string(sync_status.message()));
+    if (g_streams[shard_idx] != nullptr) {
+      absl::Status sync_status = g_streams[shard_idx]->BlockHostUntilDone();
+      if (!sync_status.ok()) {
+        return xla::ffi::Error(
+            xla::ffi::ErrorCode::kInternal,
+            absl::StrCat("Stream sync failed: ", sync_status.message()));
+      }
     }
+    return xla::ffi::Error::Success();
+  };
+  // Hold the slot mutex across invalidation and the copy so a concurrent
+  // DeltaD2h cannot stamp a stale staged generation before staging is written.
+  xla::ffi::Error copy_err = xla::ffi::Error::Success();
+  if (FfiDeltaState* delta_state =
+          WeightSynchronizerFfiManager::Default().GetDeltaState(shard_idx);
+      delta_state != nullptr && local_slot < delta_state->slots.size() &&
+      layer_idx >= 0 &&
+      static_cast<size_t>(layer_idx) <
+          delta_state->layer_of_weight_layer.size()) {
+    FfiDeltaState::Slot& slot = *delta_state->slots[local_slot];
+    absl::MutexLock lock(slot.mu);
+    if (const int k = delta_state->layer_of_weight_layer[layer_idx];
+        k >= 0 && static_cast<size_t>(k) < slot.staged_generation.size()) {
+      slot.staged_generation[k] = std::nullopt;
+    } else {
+      slot.dense_staged_generation = std::nullopt;
+    }
+    copy_err = copy_layer();
+  } else {
+    copy_err = copy_layer();
+  }
+  if (!copy_err.success()) {
+    return copy_err;
   }
   auto& d2h_store = telemetry::RaidenMetricStore::GetGlobalMetricStore();
   if (d2h_store.HasBackends()) {
@@ -1083,6 +1931,22 @@ XLA_FFI_DEFINE_HANDLER(
     xla::ffi::Ffi::Bind()
         .Arg<xla::ffi::AnyBuffer>()  // shard_idx JAX input array (Arg 0)
         .Arg<xla::ffi::AnyBuffer>()  // slice_byte_sizes JAX input array (Arg 1)
+        .RemainingArgs()             // jax_arrays (variable count)
+        .Attr<int32_t>("local_port")
+        .Attr<int32_t>("parallelism")
+        .Attr<int32_t>("num_layers")
+        .Attr<int32_t>("listener_port")
+        .Attr<int32_t>("num_shards")
+        .Ret<xla::ffi::AnyBuffer>());  // return result buffer
+
+XLA_FFI_DEFINE_HANDLER(
+    kWSInitWeightSynchronizerAndD2hDelta,
+    TriggerWeightSynchronizerInitAndD2hDeltaImpl,
+    xla::ffi::Ffi::Bind()
+        .Arg<xla::ffi::AnyBuffer>()  // shard_idx JAX input array (Arg 0)
+        .Arg<xla::ffi::AnyBuffer>()  // slice_byte_sizes JAX input array (Arg 1)
+        .Arg<xla::ffi::AnyBuffer>()  // patch capacities, one per layer (Arg 2)
+        .Arg<xla::ffi::AnyBuffer>()  // base and new generation (Arg 3)
         .RemainingArgs()             // jax_arrays (variable count)
         .Attr<int32_t>("local_port")
         .Attr<int32_t>("parallelism")
@@ -1123,6 +1987,13 @@ XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
                          "init_weight_synchronizer_and_d2h", "TPU",
                          kWSInitWeightSynchronizerAndD2h);
+
+XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                         "init_weight_synchronizer_and_d2h_delta", "Host",
+                         kWSInitWeightSynchronizerAndD2hDelta);
+XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                         "init_weight_synchronizer_and_d2h_delta", "TPU",
+                         kWSInitWeightSynchronizerAndD2hDelta);
 
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_h2d", "Host", kH2D);
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_h2d", "TPU", kH2D);

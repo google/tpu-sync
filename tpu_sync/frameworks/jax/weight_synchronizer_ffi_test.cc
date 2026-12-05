@@ -18,21 +18,28 @@
 #include <netinet/in.h>
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/base/log_severity.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/ffi.h"
@@ -43,6 +50,8 @@
 #include "tpu_sync/frameworks/jax/weight_synchronizer_ffi_internal.h"
 #include "tpu_sync/telemetry/metrics_api.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/weight_sync/delta/segment_format.h"
+#include "tpu_sync/weight_sync/delta/segment_reader.h"
 #include "tpu_sync/weight_sync/weight_synchronizer_base.h"
 
 namespace tpu_raiden {
@@ -953,6 +962,995 @@ TEST_F(WeightSynchronizerFfiTest,
   EXPECT_EQ(h2d_samples.count("tpu_raiden_weight_sync_h2d_transfer_time_ms"),
             0u);
   store.SetBackends({});
+}
+
+// What one delta init-and-D2H call returned.
+struct DeltaCallResult {
+  xla::ffi::Error error = xla::ffi::Error::Success();
+  // The device's output row: endpoints, then the delta status columns.
+  std::vector<int32_t> row;
+};
+
+// Arguments of a delta init-and-D2H call that the delta tests vary.
+struct DeltaCallOptions {
+  std::optional<uint64_t> base_generation;
+  uint64_t new_generation = 0;
+  int32_t num_shards = 1;
+  // Number of layers the synchronizer is created with; the number of layers
+  // passed if negative.
+  int32_t num_layers = -1;
+  size_t row_width = kDeltaRowWidth;
+  // Optional slice_byte_sizes operand; derived from `layers` if empty.
+  std::vector<int32_t> raw_sizes;
+  // The generations operand; built from the generations above if empty.
+  std::vector<int32_t> raw_generations;
+  // Optional per-layer XLA FFI dtypes (defaults to U8 for every layer).
+  std::vector<XLA_FFI_DataType> layer_dtypes;
+  XLA_FFI_DataType capacities_dtype = XLA_FFI_DataType_S32;
+  XLA_FFI_DataType generations_dtype = XLA_FFI_DataType_S32;
+  XLA_FFI_DataType out_dtype = XLA_FFI_DataType_S32;
+  bool null_first_layer_data = false;
+};
+
+// Runs the delta init-and-D2H handler for |shard_idx| with |layers| as the
+// device contents of every weight layer.
+DeltaCallResult DeltaCall(int32_t shard_idx,
+                          std::vector<std::vector<uint8_t>>& layers,
+                          std::vector<int32_t> capacities,
+                          const DeltaCallOptions& options) {
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &shard_idx, {1});
+  std::vector<int32_t> sizes = options.raw_sizes;
+  const bool derive_sizes = sizes.empty();
+  std::vector<FfiBufferFixture> anchor_fixtures;
+  anchor_fixtures.reserve(layers.size());
+  std::vector<xla::ffi::AnyBuffer> anchors;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    std::vector<uint8_t>& layer = layers[i];
+    if (derive_sizes) {
+      sizes.push_back(static_cast<int32_t>(layer.size()));
+    }
+    const XLA_FFI_DataType dtype = i < options.layer_dtypes.size()
+                                       ? options.layer_dtypes[i]
+                                       : XLA_FFI_DataType_U8;
+    int64_t elem_count = static_cast<int64_t>(layer.size());
+    if (dtype == XLA_FFI_DataType_BF16) {
+      elem_count = static_cast<int64_t>(layer.size()) / 2;
+    } else if (dtype == XLA_FFI_DataType_F32) {
+      elem_count = static_cast<int64_t>(layer.size()) / 4;
+    } else if (dtype == XLA_FFI_DataType_S4 ||
+               dtype == XLA_FFI_DataType_F4E2M1FN) {
+      elem_count = static_cast<int64_t>(layer.size()) * 2;
+    }
+    void* data = (i == 0 && options.null_first_layer_data)
+                     ? nullptr
+                     : static_cast<void*>(layer.data());
+    anchor_fixtures.emplace_back(dtype, data, std::vector<int64_t>{elem_count});
+    anchors.push_back(anchor_fixtures.back().AsAnyBuffer());
+  }
+  FfiBufferFixture sizes_fixture(XLA_FFI_DataType_S32, sizes.data(),
+                                 {static_cast<int64_t>(sizes.size())});
+  int32_t empty_cap_sentinel = 0;
+  FfiBufferFixture capacities_fixture(
+      options.capacities_dtype,
+      capacities.empty() ? &empty_cap_sentinel : capacities.data(),
+      {static_cast<int64_t>(capacities.size())});
+  std::vector<int32_t> generations = options.raw_generations;
+  if (generations.empty()) {
+    const uint64_t base = options.base_generation.value_or(0);
+    generations = {
+        options.base_generation.has_value() ? 1 : 0,
+        static_cast<int32_t>(static_cast<uint32_t>(base)),
+        static_cast<int32_t>(static_cast<uint32_t>(base >> 32)),
+        static_cast<int32_t>(static_cast<uint32_t>(options.new_generation)),
+        static_cast<int32_t>(
+            static_cast<uint32_t>(options.new_generation >> 32))};
+  }
+  FfiBufferFixture generations_fixture(
+      options.generations_dtype, generations.data(),
+      {static_cast<int64_t>(generations.size())});
+  DeltaCallResult result;
+  // Poisoned, so that a column the handler leaves unwritten is noticed.
+  result.row.assign(options.row_width, -7);
+  FfiBufferFixture out_fixture(options.out_dtype, result.row.data(),
+                               {static_cast<int64_t>(result.row.size())});
+  result.error = TriggerWeightSynchronizerInitAndD2hDeltaHelper(
+      shard_fixture.AsAnyBuffer(), sizes_fixture.AsAnyBuffer(),
+      capacities_fixture.AsAnyBuffer(), generations_fixture.AsAnyBuffer(),
+      anchors, /*local_port=*/0, /*parallelism=*/1,
+      options.num_layers >= 0 ? options.num_layers
+                              : static_cast<int32_t>(layers.size()),
+      /*listener_port=*/0, options.num_shards, out_fixture.AsAnyBuffer());
+  return result;
+}
+
+struct ScopedEnvVar {
+  const char* name;
+  std::optional<std::string> prev;
+  ScopedEnvVar(const char* env_name, const char* value) : name(env_name) {
+    if (const char* cur = std::getenv(name); cur != nullptr) {
+      prev = cur;
+    }
+    setenv(name, value, /*overwrite=*/1);
+  }
+  ~ScopedEnvVar() {
+    if (prev.has_value()) {
+      setenv(name, prev->c_str(), /*overwrite=*/1);
+    } else {
+      unsetenv(name);
+    }
+  }
+};
+
+// Returns a copy of the first |size| bytes of the staging buffer of
+// (|layer|, |slot|) in |shard_idx|'s synchronizer.
+std::vector<uint8_t> Staging(int32_t shard_idx, size_t layer, size_t size,
+                             size_t slot = 0) {
+  absl::StatusOr<absl::Span<uint8_t>> buffer =
+      StandardWs(shard_idx)->GetHostBufferWithLocalIndex(layer, slot).Await();
+  CHECK_OK(buffer.status());
+  CHECK_GE(buffer->size(), size);
+  return std::vector<uint8_t>(buffer->begin(), buffer->begin() + size);
+}
+
+// Returns the delta segment in the patch layer |patch_layer| of |slot|, for a
+// weight shard of |shard_elements| elements of |element_size| bytes and
+// |capacity| entries.
+std::vector<uint32_t> Segment(int32_t shard_idx, size_t patch_layer,
+                              size_t shard_elements, uint32_t capacity,
+                              size_t slot = 0, uint32_t element_size = 1) {
+  absl::StatusOr<delta::SegmentLayout> layout =
+      delta::SegmentLayout::Create(shard_elements, element_size, capacity);
+  CHECK_OK(layout.status());
+  const std::vector<uint8_t> bytes =
+      Staging(shard_idx, patch_layer, layout->total_words() * 4, slot);
+  std::vector<uint32_t> words(layout->total_words());
+  std::memcpy(words.data(), bytes.data(), bytes.size());
+  return words;
+}
+
+// Returns `size` bytes that differ from one `seed` to the next in every byte.
+std::vector<uint8_t> PatternBytes(size_t size, uint8_t seed) {
+  std::vector<uint8_t> bytes(size);
+  for (size_t i = 0; i < size; ++i) {
+    bytes[i] = static_cast<uint8_t>(i * 31 + seed);
+  }
+  return bytes;
+}
+
+uint64_t ChangedElementsOf(const std::vector<int32_t>& row) {
+  return uint64_t{static_cast<uint32_t>(row[kDeltaRowChangedLow])} |
+         uint64_t{static_cast<uint32_t>(row[kDeltaRowChangedHigh])} << 32;
+}
+
+constexpr int32_t kStatusOk = static_cast<int32_t>(delta::SegmentStatus::kOk);
+constexpr int32_t kStatusOverflow =
+    static_cast<int32_t>(delta::SegmentStatus::kOverflow);
+constexpr int32_t kStatusNoBase =
+    static_cast<int32_t>(delta::SegmentStatus::kNoBase);
+
+TEST_F(WeightSynchronizerFfiTest, DeltaFirstCallHasNoBaseAndStagesWeights) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(1000, 1)};
+
+  // The caller names a base, but the staging buffer has never been filled.
+  DeltaCallResult result =
+      DeltaCall(0, layers, {64}, {.base_generation = 4, .new_generation = 5});
+
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(ChangedElementsOf(result.row), 0);
+  EXPECT_EQ(result.row[kDeltaRowMaxSegmentChanged], 0);
+  EXPECT_EQ(result.row[kDeltaRowSegments], 1);
+  EXPECT_EQ(result.row[kDeltaRowSegments + 1], 0);
+  EXPECT_GT(result.row[4], 0) << "data port column";
+  EXPECT_EQ(Staging(0, 0, 1000), layers[0]);
+  TF_ASSERT_OK_AND_ASSIGN(const delta::SegmentLayout layout,
+                       delta::SegmentLayout::Create(1000, 1, 64));
+  const std::vector<uint32_t> segment = Segment(0, 1, 1000, 64);
+  TF_ASSERT_OK_AND_ASSIGN(const delta::ValidatedSegment validated,
+                       delta::ValidateSegment(layout, segment));
+  EXPECT_EQ(validated.status(), delta::SegmentStatus::kNoBase);
+  EXPECT_EQ(validated.new_generation(), 5);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaSecondCallWritesTheByteDiff) {
+  const std::vector<uint8_t> old_bytes = PatternBytes(5000, 1);
+  std::vector<uint8_t> new_bytes = old_bytes;
+  for (const size_t index : {size_t{0}, size_t{7}, size_t{63}, size_t{64},
+                             size_t{2500}, size_t{4999}}) {
+    new_bytes[index] ^= 0x80;
+  }
+  std::vector<std::vector<uint8_t>> layers = {old_bytes};
+  ASSERT_TRUE(
+      DeltaCall(0, layers, {64}, {.new_generation = 10}).error.success());
+  layers[0] = new_bytes;
+
+  // Generations above 2^32 check that both halves travel.
+  const uint64_t new_generation = (uint64_t{3} << 32) + 11;
+  DeltaCallResult result =
+      DeltaCall(0, layers, {64},
+                {.base_generation = 10, .new_generation = new_generation});
+
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(result.row), 6);
+  EXPECT_EQ(result.row[kDeltaRowMaxSegmentChanged], 6);
+  EXPECT_EQ(result.row[kDeltaRowSegments], 1);
+  EXPECT_EQ(Staging(0, 0, 5000), new_bytes);
+  // Applying the segment to the old bytes must give the new bytes.
+  TF_ASSERT_OK_AND_ASSIGN(const delta::SegmentLayout layout,
+                       delta::SegmentLayout::Create(5000, 1, 64));
+  const std::vector<uint32_t> segment = Segment(0, 1, 5000, 64);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const delta::ValidatedSegment validated,
+      delta::ValidateSegment(
+          layout, segment,
+          {.base_generation = 10, .new_generation = new_generation}));
+  ASSERT_EQ(validated.status(), delta::SegmentStatus::kOk);
+  EXPECT_EQ(validated.entry_count(), 6);
+  std::vector<uint8_t> patched = old_bytes;
+  ABSL_ASSERT_OK(delta::ApplySegment(validated, absl::MakeSpan(patched),
+                                     delta::MapIdentity));
+  EXPECT_EQ(patched, new_bytes);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaWithoutChangesGivesEmptyOkSegment) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(300, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {8}, {.new_generation = 1}).error.success());
+
+  DeltaCallResult result =
+      DeltaCall(0, layers, {8}, {.base_generation = 1, .new_generation = 2});
+
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(result.row), 0);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaBaseThatIsNotTheStagedOneGivesNoBase) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(300, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {8}, {.new_generation = 1}).error.success());
+  layers[0][5] ^= 1;
+
+  // Staging holds generation 1; the receivers are said to hold 9.
+  DeltaCallResult wrong_base =
+      DeltaCall(0, layers, {8}, {.base_generation = 9, .new_generation = 2});
+  ASSERT_TRUE(wrong_base.error.success()) << wrong_base.error.message();
+  EXPECT_EQ(wrong_base.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(Staging(0, 0, 300), layers[0]);
+
+  // No base named at all.
+  layers[0][6] ^= 1;
+  DeltaCallResult no_base = DeltaCall(0, layers, {8}, {.new_generation = 3});
+  ASSERT_TRUE(no_base.error.success()) << no_base.error.message();
+  EXPECT_EQ(no_base.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(Staging(0, 0, 300), layers[0]);
+
+  // A NO_BASE round still leaves a base for the next one.
+  layers[0][7] ^= 1;
+  DeltaCallResult ok =
+      DeltaCall(0, layers, {8}, {.base_generation = 3, .new_generation = 4});
+  ASSERT_TRUE(ok.error.success()) << ok.error.message();
+  EXPECT_EQ(ok.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(ok.row), 1);
+}
+
+TEST_F(WeightSynchronizerFfiTest,
+       DeltaDenseBf16StatsProbeLogsExactCountsAcrossShards) {
+  ScopedEnvVar env("RAIDEN_LOG_DENSE_BF16_STATS", "1");
+
+  // Layers 0 (8 bf16) and 2 (4 bf16) are non-delta BF16; layer 1 is delta U8;
+  // layer 3 is non-delta U8 (must be excluded from BF16 stats).
+  const std::vector<int32_t> capacities = {0, 16, 0, 0};
+  const std::vector<XLA_FFI_DataType> dtypes = {
+      XLA_FFI_DataType_BF16, XLA_FFI_DataType_U8, XLA_FFI_DataType_BF16,
+      XLA_FFI_DataType_U8};
+  std::vector<std::vector<uint8_t>> shard0 = {
+      PatternBytes(16, 1), PatternBytes(32, 2), PatternBytes(8, 3),
+      PatternBytes(12, 4)};
+  std::vector<std::vector<uint8_t>> shard1 = {
+      PatternBytes(16, 5), PatternBytes(32, 6), PatternBytes(8, 7),
+      PatternBytes(12, 8)};
+
+  // R0 (no prior dense staging): must NOT emit DENSE_BF16_STATS.
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, ::testing::_,
+                         ::testing::HasSubstr("DENSE_BF16_STATS")))
+        .Times(0);
+    log.StartCapturingLogs();
+    const DeltaCallOptions r0 = {
+        .new_generation = 1, .num_shards = 2, .layer_dtypes = dtypes};
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r0).error.success());
+    ASSERT_TRUE(DeltaCall(1, shard1, capacities, r0).error.success());
+  }
+
+  // R1 (delta round):
+  // - layer 0 (8 bf16/shard): shard0 changes 1 elem, shard1 changes 5 elems
+  //   (including flipping both bytes of one 16-bit element -> counts as 1).
+  // - layer 2 (4 bf16/shard): shard0 changes 3 elems, shard1 changes 0 elems.
+  // - layer 3 (non-delta U8): mutated on both shards, ignored by BF16 probe.
+  shard0[0][0] ^= 0x01;  // elem 0 low byte
+  shard0[2][0] ^= 0x01;  // elem 0
+  shard0[2][3] ^= 0x80;  // elem 1 high byte
+  shard0[2][6] ^= 0x04;  // elem 3
+  shard0[3][0] ^= 0xff;
+  shard1[0][0] ^= 0x01;   // elem 0 low byte
+  shard1[0][1] ^= 0x02;   // elem 0 high byte (same bf16 element!)
+  shard1[0][2] ^= 0x01;   // elem 1
+  shard1[0][5] ^= 0x01;   // elem 2
+  shard1[0][8] ^= 0x01;   // elem 4
+  shard1[0][15] ^= 0x01;  // elem 7
+  shard1[3][1] ^= 0xff;
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, ::testing::_,
+                         ::testing::StrEq(
+                             "DENSE_BF16_STATS gen=2 base=1 host_shards=2 "
+                             "first_shard=0 total=24 changed=9 frac=0.375000 "
+                             "layers=0:6:5:8,2:3:3:4")))
+        .Times(1);
+    log.StartCapturingLogs();
+    const DeltaCallOptions r1 = {.base_generation = 1,
+                                 .new_generation = 2,
+                                 .num_shards = 2,
+                                 .layer_dtypes = dtypes};
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r1).error.success());
+    ASSERT_TRUE(DeltaCall(1, shard1, capacities, r1).error.success());
+  }
+  // Fused compare-and-copy must leave staging identical to the new weights.
+  for (size_t layer = 0; layer < shard0.size(); ++layer) {
+    EXPECT_EQ(Staging(0, layer, shard0[layer].size(), /*slot=*/0),
+              shard0[layer]);
+    EXPECT_EQ(Staging(1, layer, shard1[layer].size(), /*slot=*/1),
+              shard1[layer]);
+  }
+
+  // R2 (FULL round with base_generation=nullopt): still logs dense BF16 diff
+  // against R1's staged dense weights.
+  shard0[0][4] ^= 0x01;   // elem 2
+  shard0[0][10] ^= 0x01;  // elem 5
+  shard1[2][2] ^= 0x01;   // elem 1
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, ::testing::_,
+                         ::testing::StrEq(
+                             "DENSE_BF16_STATS gen=3 base=2 host_shards=2 "
+                             "first_shard=0 total=24 changed=3 frac=0.125000 "
+                             "layers=0:2:2:8,2:1:1:4")))
+        .Times(1);
+    log.StartCapturingLogs();
+    const DeltaCallOptions r2 = {
+        .new_generation = 3, .num_shards = 2, .layer_dtypes = dtypes};
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r2).error.success());
+    ASSERT_TRUE(DeltaCall(1, shard1, capacities, r2).error.success());
+  }
+
+  // Plain single-layer D2H on a non-delta layer invalidates shard 0's dense
+  // base, so R3 must not emit a stale host-wide diff and must reclaim gen=4.
+  std::vector<uint8_t> other = PatternBytes(16, 99);
+  int32_t shard0_idx = 0;
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &shard0_idx, {1});
+  FfiBufferFixture other_fixture(XLA_FFI_DataType_BF16, other.data(), {8});
+  ASSERT_TRUE(TriggerD2HImpl(other_fixture.AsAnyBuffer(),
+                             shard_fixture.AsAnyBuffer(), /*layer_idx=*/0,
+                             other_fixture.AsAnyBuffer())
+                  .success());
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, ::testing::_,
+                         ::testing::HasSubstr("DENSE_BF16_STATS")))
+        .Times(0);
+    log.StartCapturingLogs();
+    const DeltaCallOptions r3 = {.base_generation = 3,
+                                 .new_generation = 4,
+                                 .num_shards = 2,
+                                 .layer_dtypes = dtypes};
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r3).error.success());
+    ASSERT_TRUE(DeltaCall(1, shard1, capacities, r3).error.success());
+  }
+  FfiDeltaState* delta_state =
+      WeightSynchronizerFfiManager::Default().GetDeltaState(0);
+  ASSERT_NE(delta_state, nullptr);
+  {
+    absl::MutexLock lock(delta_state->dense_stats_mu);
+    EXPECT_TRUE(delta_state->dense_stats_by_gen.empty());
+  }
+}
+
+TEST_F(WeightSynchronizerFfiTest,
+       DeltaDenseBf16StatsSuppressesMismatchedBaseAndDuplicateSlot) {
+  ScopedEnvVar env("RAIDEN_LOG_DENSE_BF16_STATS", "1");
+  const std::vector<int32_t> capacities = {0, 8};
+  const std::vector<XLA_FFI_DataType> dtypes = {XLA_FFI_DataType_BF16,
+                                                XLA_FFI_DataType_U8};
+  std::vector<std::vector<uint8_t>> shard0 = {PatternBytes(8, 1),
+                                              PatternBytes(16, 2)};
+  std::vector<std::vector<uint8_t>> shard1 = {PatternBytes(8, 3),
+                                              PatternBytes(16, 4)};
+  const DeltaCallOptions r0 = {
+      .new_generation = 1, .num_shards = 2, .layer_dtypes = dtypes};
+  ASSERT_TRUE(DeltaCall(0, shard0, capacities, r0).error.success());
+  ASSERT_TRUE(DeltaCall(1, shard1, capacities, r0).error.success());
+
+  // Duplicate call on shard 0 for gen=2 must not flush before shard 1 reports.
+  shard0[0][0] ^= 0x01;
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, ::testing::_,
+                         ::testing::HasSubstr("DENSE_BF16_STATS")))
+        .Times(0);
+    log.StartCapturingLogs();
+    const DeltaCallOptions r1 = {
+        .base_generation = 1,
+        .new_generation = 2,
+        .num_shards = 2,
+        .layer_dtypes = dtypes,
+    };
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r1).error.success());
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r1).error.success());
+  }
+
+  // Shard 0 is now at gen=2 while shard 1 is still at gen=1; gen=3 must not
+  // mix diffs from different base generations.
+  {
+    absl::ScopedMockLog log(absl::MockLogDefault::kIgnoreUnexpected);
+    EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, ::testing::_,
+                         ::testing::HasSubstr("DENSE_BF16_STATS")))
+        .Times(0);
+    log.StartCapturingLogs();
+    const DeltaCallOptions r2 = {
+        .new_generation = 3, .num_shards = 2, .layer_dtypes = dtypes};
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, r2).error.success());
+    ASSERT_TRUE(DeltaCall(1, shard1, capacities, r2).error.success());
+  }
+}
+
+TEST_F(WeightSynchronizerFfiTest,
+       DeltaDenseBf16StatsEvictsOldestInsertedForNonMonotonicGenerations) {
+  ScopedEnvVar env("RAIDEN_LOG_DENSE_BF16_STATS", "1");
+  const std::vector<int32_t> capacities = {0, 8};
+  const std::vector<XLA_FFI_DataType> dtypes = {XLA_FFI_DataType_BF16,
+                                                XLA_FFI_DataType_U8};
+  std::vector<std::vector<uint8_t>> shard0 = {PatternBytes(8, 1),
+                                              PatternBytes(16, 2)};
+  std::vector<std::vector<uint8_t>> shard1 = {PatternBytes(8, 3),
+                                              PatternBytes(16, 4)};
+  const DeltaCallOptions baseline = {
+      .new_generation = 1, .num_shards = 2, .layer_dtypes = dtypes};
+  ASSERT_TRUE(DeltaCall(0, shard0, capacities, baseline).error.success());
+  ASSERT_TRUE(DeltaCall(1, shard1, capacities, baseline).error.success());
+
+  // Only shard 0 reports 17 descending generations (100..84), exceeding the
+  // pending cap (16). FIFO eviction drops 100 (oldest inserted) and keeps 85;
+  // min-key eviction would have dropped 85 and kept 100.
+  for (uint64_t gen = 100; gen >= 84; --gen) {
+    const DeltaCallOptions opts = {
+        .new_generation = gen, .num_shards = 2, .layer_dtypes = dtypes};
+    ASSERT_TRUE(DeltaCall(0, shard0, capacities, opts).error.success());
+  }
+  FfiDeltaState* delta_state =
+      WeightSynchronizerFfiManager::Default().GetDeltaState(0);
+  ASSERT_NE(delta_state, nullptr);
+  {
+    absl::MutexLock lock(delta_state->dense_stats_mu);
+    EXPECT_EQ(delta_state->dense_stats_by_gen.size(), 16u);
+    EXPECT_FALSE(delta_state->dense_stats_by_gen.contains(100));
+    EXPECT_TRUE(delta_state->dense_stats_by_gen.contains(99));
+    EXPECT_TRUE(delta_state->dense_stats_by_gen.contains(85));
+    EXPECT_TRUE(delta_state->dense_stats_by_gen.contains(84));
+  }
+}
+
+TEST_F(WeightSynchronizerFfiTest,
+       DeltaBf16TwoByteElementsEncodeValidateMultiPageAndReuseChecks) {
+  // Layer 0: multi-page BF16 delta (65,536 + 100 elems = 2 pages = 131,272 B).
+  // Layer 1: 1-byte U8 delta (256 elems = 1 page).
+  // Layer 2: non-delta F32 (64 bytes, allowed because capacity == 0).
+  constexpr size_t kBf16Elems = 65536 + 100;
+  constexpr uint32_t kBf16Cap = 16;
+  constexpr uint32_t kU8Cap = 8;
+  const std::vector<int32_t> capacities = {kBf16Cap, kU8Cap, 0};
+  const std::vector<XLA_FFI_DataType> dtypes = {
+      XLA_FFI_DataType_BF16, XLA_FFI_DataType_U8, XLA_FFI_DataType_F32};
+
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(kBf16Elems * 2, 1),
+                                              PatternBytes(256, 2),
+                                              PatternBytes(64, 3)};
+  const std::vector<uint8_t> old_bf16 = layers[0];
+
+  // R0: NO_BASE stages all layers.
+  DeltaCallResult r0 = DeltaCall(0, layers, capacities,
+                                 {.new_generation = 1, .layer_dtypes = dtypes});
+  ASSERT_TRUE(r0.error.success()) << r0.error.message();
+  EXPECT_EQ(r0.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(r0.row[kDeltaRowSegments], 2);
+  EXPECT_EQ(StandardWs(0)->num_layers(), 5);  // 3 weight + 2 patch layers.
+
+  // R1: mutate 3 BF16 elements spanning page 0 and page 1 + 1 U8 byte.
+  layers[0][0] ^= 0x01;              // page 0, elem 0 (low byte)
+  layers[0][65535 * 2 + 1] ^= 0x80;  // page 0, elem 65535 (high byte)
+  layers[0][65536 * 2] ^= 0x55;      // page 1, elem 0 (both bytes)
+  layers[0][65536 * 2 + 1] ^= 0xAA;
+  layers[1][42] ^= 0x07;
+  DeltaCallResult r1 = DeltaCall(
+      0, layers, capacities,
+      {.base_generation = 1, .new_generation = 2, .layer_dtypes = dtypes});
+  ASSERT_TRUE(r1.error.success()) << r1.error.message();
+  EXPECT_EQ(r1.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(r1.row), 4);
+  EXPECT_EQ(r1.row[kDeltaRowMaxSegmentChanged], 3);
+  EXPECT_EQ(Staging(0, 0, kBf16Elems * 2), layers[0]);
+
+  // Validate and apply the 2-page BF16 segment from patch layer 3.
+  TF_ASSERT_OK_AND_ASSIGN(
+      const delta::SegmentLayout bf16_layout,
+      delta::SegmentLayout::Create(kBf16Elems, /*element_size=*/2, kBf16Cap));
+  ASSERT_EQ(bf16_layout.num_pages(), 2);
+  const std::vector<uint32_t> seg_words =
+      Segment(0, /*patch_layer=*/3, kBf16Elems, kBf16Cap, /*slot=*/0,
+              /*element_size=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const delta::ValidatedSegment validated,
+      delta::ValidateSegment(bf16_layout, seg_words,
+                             {.base_generation = 1, .new_generation = 2}));
+  EXPECT_EQ(validated.status(), delta::SegmentStatus::kOk);
+  EXPECT_EQ(validated.entry_count(), 3);
+  std::vector<uint8_t> patched = old_bf16;
+  ABSL_ASSERT_OK(delta::ApplySegment(
+      validated, absl::MakeSpan(patched),
+      [](absl::Span<const uint64_t> src, absl::Span<uint64_t> pos) {
+        for (size_t i = 0; i < src.size(); ++i) pos[i] = src[i] * 2;
+      }));
+  EXPECT_EQ(patched, layers[0]);
+
+  // R2: zero changes produces valid 0-entry kOk segment.
+  DeltaCallResult r2 = DeltaCall(
+      0, layers, capacities,
+      {.base_generation = 2, .new_generation = 3, .layer_dtypes = dtypes});
+  ASSERT_TRUE(r2.error.success()) << r2.error.message();
+  EXPECT_EQ(r2.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(r2.row), 0);
+
+  // Reuse with a different element size on layer 0 (U8 instead of BF16) fails.
+  const std::vector<XLA_FFI_DataType> mismatched_dtypes = {
+      XLA_FFI_DataType_U8, XLA_FFI_DataType_U8, XLA_FFI_DataType_F32};
+  DeltaCallResult bad_reuse = DeltaCall(0, layers, capacities,
+                                        {.base_generation = 3,
+                                         .new_generation = 4,
+                                         .layer_dtypes = mismatched_dtypes});
+  EXPECT_EQ(bad_reuse.error.errc(), xla::ffi::ErrorCode::kFailedPrecondition);
+  EXPECT_THAT(bad_reuse.error.message(),
+              ::testing::HasSubstr("patch element sizes"));
+
+  // Fresh instance rejects delta-encoding 4-byte F32 and sub-byte dtypes.
+  WeightSynchronizerFfiManager::Default().Clear(/*delete_instances=*/true);
+  ClearSharedWsMap();
+  std::vector<std::vector<uint8_t>> unsupported = {PatternBytes(64, 9)};
+  for (const XLA_FFI_DataType bad_dtype :
+       {XLA_FFI_DataType_F32, XLA_FFI_DataType_S4, XLA_FFI_DataType_F4E2M1FN}) {
+    DeltaCallResult bad =
+        DeltaCall(0, unsupported, {8},
+                  {.new_generation = 1, .layer_dtypes = {bad_dtype}});
+    EXPECT_EQ(bad.error.errc(), xla::ffi::ErrorCode::kInvalidArgument)
+        << "dtype=" << static_cast<int>(bad_dtype);
+    EXPECT_THAT(bad.error.message(),
+                ::testing::HasSubstr("element size must be 1 or 2"));
+  }
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaOverflowStagesWeightsAndKeepsCounting) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(300, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {4}, {.new_generation = 1}).error.success());
+  for (size_t i = 0; i < 5; ++i) layers[0][i * 50] ^= 1;
+
+  DeltaCallResult overflow =
+      DeltaCall(0, layers, {4}, {.base_generation = 1, .new_generation = 2});
+
+  ASSERT_TRUE(overflow.error.success()) << overflow.error.message();
+  EXPECT_EQ(overflow.row[kDeltaRowStatus], kStatusOverflow);
+  EXPECT_EQ(ChangedElementsOf(overflow.row), 5);
+  EXPECT_EQ(overflow.row[kDeltaRowMaxSegmentChanged], 5);
+  EXPECT_EQ(Staging(0, 0, 300), layers[0]);
+  TF_ASSERT_OK_AND_ASSIGN(const delta::SegmentLayout layout,
+                       delta::SegmentLayout::Create(300, 1, 4));
+  const std::vector<uint32_t> overflow_seg = Segment(0, 1, 300, 4);
+  TF_ASSERT_OK_AND_ASSIGN(const delta::ValidatedSegment validated,
+                       delta::ValidateSegment(layout, overflow_seg));
+  EXPECT_EQ(validated.status(), delta::SegmentStatus::kOverflow);
+
+  // The overflowed round was staged in full, so it is a base for the next.
+  layers[0][1] ^= 1;
+  DeltaCallResult ok =
+      DeltaCall(0, layers, {4}, {.base_generation = 2, .new_generation = 3});
+  ASSERT_TRUE(ok.error.success()) << ok.error.message();
+  EXPECT_EQ(ok.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(ok.row), 1);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaPatchLayersFollowTheWeightLayers) {
+  // Layers 1 and 3 are delta-encoded; 0 and 2 are not.
+  std::vector<std::vector<uint8_t>> layers = {
+      PatternBytes(100, 1), PatternBytes(200, 2), PatternBytes(300, 3),
+      PatternBytes(400, 4)};
+  const std::vector<int32_t> capacities = {0, 16, 0, 32};
+  ASSERT_TRUE(
+      DeltaCall(0, layers, capacities, {.new_generation = 1}).error.success());
+  const std::vector<std::vector<uint8_t>> old_layers = layers;
+  layers[0][3] ^= 1;
+  layers[1][4] ^= 1;
+  layers[2][5] ^= 1;
+  layers[3][6] ^= 1;
+  layers[3][7] ^= 1;
+
+  DeltaCallResult result = DeltaCall(
+      0, layers, capacities, {.base_generation = 1, .new_generation = 2});
+
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(result.row), 3);
+  EXPECT_EQ(result.row[kDeltaRowMaxSegmentChanged], 2);
+  EXPECT_EQ(result.row[kDeltaRowSegments], 2);
+  // Four weight layers at their own indices, then two patch layers.
+  EXPECT_EQ(StandardWs(0)->num_layers(), 6);
+  for (size_t layer = 0; layer < layers.size(); ++layer) {
+    EXPECT_EQ(Staging(0, layer, layers[layer].size()), layers[layer])
+        << "layer " << layer;
+  }
+  struct Expected {
+    size_t weight_layer;
+    size_t patch_layer;
+    uint32_t capacity;
+    uint32_t entries;
+  };
+  for (const Expected& expected :
+       {Expected{1, 4, 16, 1}, Expected{3, 5, 32, 2}}) {
+    const size_t size = layers[expected.weight_layer].size();
+    TF_ASSERT_OK_AND_ASSIGN(
+        const delta::SegmentLayout layout,
+        delta::SegmentLayout::Create(size, 1, expected.capacity));
+    const std::vector<uint32_t> segment =
+        Segment(0, expected.patch_layer, size, expected.capacity);
+    TF_ASSERT_OK_AND_ASSIGN(const delta::ValidatedSegment validated,
+                         delta::ValidateSegment(layout, segment));
+    EXPECT_EQ(validated.entry_count(), expected.entries);
+    std::vector<uint8_t> patched = old_layers[expected.weight_layer];
+    ABSL_ASSERT_OK(delta::ApplySegment(validated, absl::MakeSpan(patched),
+                                       delta::MapIdentity));
+    EXPECT_EQ(patched, layers[expected.weight_layer]);
+  }
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaShardsOfOneInstanceKeepSeparateState) {
+  std::vector<std::vector<uint8_t>> shard0 = {PatternBytes(256, 1)};
+  std::vector<std::vector<uint8_t>> shard1 = {PatternBytes(256, 2)};
+  const DeltaCallOptions first = {.new_generation = 1, .num_shards = 2};
+  ASSERT_TRUE(DeltaCall(0, shard0, {8}, first).error.success());
+  ASSERT_TRUE(DeltaCall(1, shard1, {8}, first).error.success());
+  ASSERT_EQ(StandardWs(0), StandardWs(1));
+  shard0[0][10] ^= 1;
+  shard1[0][20] ^= 1;
+  shard1[0][21] ^= 1;
+
+  const DeltaCallOptions second = {
+      .base_generation = 1, .new_generation = 2, .num_shards = 2};
+  DeltaCallResult result0 = DeltaCall(0, shard0, {8}, second);
+  DeltaCallResult result1 = DeltaCall(1, shard1, {8}, second);
+
+  ASSERT_TRUE(result0.error.success()) << result0.error.message();
+  ASSERT_TRUE(result1.error.success()) << result1.error.message();
+  EXPECT_EQ(ChangedElementsOf(result0.row), 1);
+  EXPECT_EQ(ChangedElementsOf(result1.row), 2);
+  EXPECT_EQ(Staging(0, 0, 256, /*slot=*/0), shard0[0]);
+  EXPECT_EQ(Staging(0, 0, 256, /*slot=*/1), shard1[0]);
+  TF_ASSERT_OK_AND_ASSIGN(const delta::SegmentLayout layout,
+                       delta::SegmentLayout::Create(256, 1, 8));
+  const std::vector<uint32_t> raw_seg0 = Segment(0, 1, 256, 8, /*slot=*/0);
+  const std::vector<uint32_t> raw_seg1 = Segment(0, 1, 256, 8, /*slot=*/1);
+  TF_ASSERT_OK_AND_ASSIGN(const delta::ValidatedSegment segment0,
+                       delta::ValidateSegment(layout, raw_seg0));
+  TF_ASSERT_OK_AND_ASSIGN(const delta::ValidatedSegment segment1,
+                       delta::ValidateSegment(layout, raw_seg1));
+  EXPECT_EQ(segment0.entry_count(), 1);
+  EXPECT_EQ(segment1.entry_count(), 2);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaShardThatMissedARoundHasNoBase) {
+  std::vector<std::vector<uint8_t>> shard0 = {PatternBytes(256, 1)};
+  std::vector<std::vector<uint8_t>> shard1 = {PatternBytes(256, 2)};
+  ASSERT_TRUE(DeltaCall(0, shard0, {8}, {.new_generation = 1, .num_shards = 2})
+                  .error.success());
+  ASSERT_TRUE(DeltaCall(1, shard1, {8}, {.new_generation = 1, .num_shards = 2})
+                  .error.success());
+  // Only shard 0 takes part in generation 2.
+  ASSERT_TRUE(
+      DeltaCall(0, shard0, {8},
+                {.base_generation = 1, .new_generation = 2, .num_shards = 2})
+          .error.success());
+
+  const DeltaCallOptions third = {
+      .base_generation = 2, .new_generation = 3, .num_shards = 2};
+  DeltaCallResult result0 = DeltaCall(0, shard0, {8}, third);
+  DeltaCallResult result1 = DeltaCall(1, shard1, {8}, third);
+
+  EXPECT_EQ(result0.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(result1.row[kDeltaRowStatus], kStatusNoBase);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaWithAllZeroCapacitiesAddsNoLayers) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(100, 1),
+                                              PatternBytes(200, 2)};
+
+  DeltaCallResult result =
+      DeltaCall(0, layers, {0, 0}, {.base_generation = 1, .new_generation = 2});
+
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(result.row[kDeltaRowSegments], 0);
+  EXPECT_EQ(ChangedElementsOf(result.row), 0);
+  EXPECT_EQ(StandardWs(0)->num_layers(), 2);
+  EXPECT_EQ(Staging(0, 0, 100), layers[0]);
+  EXPECT_EQ(Staging(0, 1, 200), layers[1]);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaSettingsArePartOfTheReuseCheck) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(100, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {8}, {.new_generation = 1}).error.success());
+  WeightSynchronizerBase* ws = StandardWs(0);
+
+  // Another capacity.
+  DeltaCallResult other_capacity =
+      DeltaCall(0, layers, {16}, {.new_generation = 2});
+  EXPECT_EQ(other_capacity.error.errc(),
+            xla::ffi::ErrorCode::kFailedPrecondition);
+  EXPECT_THAT(other_capacity.error.message(),
+              ::testing::HasSubstr("patch capacities"));
+
+  // Delta turned off, through the handler without delta.
+  int32_t shard_idx = 0;
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &shard_idx, {1});
+  int32_t size = 100;
+  FfiBufferFixture sizes_fixture(XLA_FFI_DataType_S32, &size, {1});
+  FfiBufferFixture anchor_fixture(XLA_FFI_DataType_U8, layers[0].data(), {100});
+  std::vector<xla::ffi::AnyBuffer> anchors = {anchor_fixture.AsAnyBuffer()};
+  std::vector<int32_t> row(6, 0);
+  FfiBufferFixture out_fixture(XLA_FFI_DataType_S32, row.data(), {6});
+  xla::ffi::Error without_delta = TriggerWeightSynchronizerInitAndD2hHelper(
+      shard_fixture.AsAnyBuffer(), sizes_fixture.AsAnyBuffer(), anchors,
+      /*local_port=*/0, /*parallelism=*/1, /*num_layers=*/1,
+      /*listener_port=*/0, /*num_shards=*/1, out_fixture.AsAnyBuffer());
+  EXPECT_EQ(without_delta.errc(), xla::ffi::ErrorCode::kFailedPrecondition);
+  EXPECT_THAT(without_delta.message(),
+              ::testing::HasSubstr("patch capacities"));
+
+  // The same settings again are accepted and keep the instance.
+  DeltaCallResult same =
+      DeltaCall(0, layers, {8}, {.base_generation = 1, .new_generation = 3});
+  EXPECT_TRUE(same.error.success()) << same.error.message();
+  EXPECT_EQ(same.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(StandardWs(0), ws);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaCannotBeAddedToAnInstanceWithoutIt) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(100, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {0}, {.new_generation = 1}).error.success());
+
+  DeltaCallResult result = DeltaCall(0, layers, {8}, {.new_generation = 2});
+
+  EXPECT_EQ(result.error.errc(), xla::ffi::ErrorCode::kFailedPrecondition);
+  EXPECT_THAT(result.error.message(), ::testing::HasSubstr("patch capacities"));
+}
+
+TEST_F(WeightSynchronizerFfiTest, PlainD2hOfADeltaLayerDropsItsBase) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(128, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {8}, {.new_generation = 1}).error.success());
+  // The single-layer D2H handler overwrites staging behind the delta state.
+  std::vector<uint8_t> other = PatternBytes(128, 9);
+  int32_t shard_idx = 0;
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &shard_idx, {1});
+  FfiBufferFixture anchor_fixture(XLA_FFI_DataType_U8, other.data(), {128});
+  xla::ffi::Error d2h_error =
+      TriggerD2HImpl(anchor_fixture.AsAnyBuffer(), shard_fixture.AsAnyBuffer(),
+                     /*layer_idx=*/0, anchor_fixture.AsAnyBuffer());
+  ASSERT_TRUE(d2h_error.success()) << d2h_error.message();
+  ASSERT_EQ(Staging(0, 0, 128), other);
+
+  DeltaCallResult result =
+      DeltaCall(0, layers, {8}, {.base_generation = 1, .new_generation = 2});
+
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(Staging(0, 0, 128), layers[0]);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaRejectsMalformedArguments) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(100, 1),
+                                              PatternBytes(100, 2)};
+
+  // Fewer arrays than layers.
+  EXPECT_EQ(
+      DeltaCall(0, layers, {8, 8, 8}, {.new_generation = 1, .num_layers = 3})
+          .error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  // A capacity list that does not match the layers (non-zero or all-zero).
+  EXPECT_EQ(DeltaCall(0, layers, {8}, {.new_generation = 1}).error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(DeltaCall(0, layers, {0}, {.new_generation = 1}).error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(DeltaCall(0, layers, {8, -1}, {.new_generation = 1}).error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  // Negative slice_byte_sizes.
+  EXPECT_EQ(DeltaCall(0, layers, {8, 8},
+                      {.new_generation = 1, .raw_sizes = {-1, 100}})
+                .error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  // Non-S32 metadata or output buffers.
+  EXPECT_EQ(
+      DeltaCall(0, layers, {8, 8},
+                {.new_generation = 1, .capacities_dtype = XLA_FFI_DataType_F32})
+          .error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(DeltaCall(0, layers, {8, 8},
+                      {.new_generation = 1,
+                       .generations_dtype = XLA_FFI_DataType_F32})
+                .error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(DeltaCall(0, layers, {8, 8},
+                      {.new_generation = 1, .out_dtype = XLA_FFI_DataType_F32})
+                .error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  // An output row without room for the status columns.
+  EXPECT_EQ(DeltaCall(0, layers, {8, 8}, {.new_generation = 1, .row_width = 10})
+                .error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  // A generations operand of the wrong length, zero, or equal base and new.
+  EXPECT_EQ(
+      DeltaCall(0, layers, {8, 8}, {.raw_generations = {1, 2, 3}}).error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(DeltaCall(0, layers, {8, 8}, {.new_generation = 0}).error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(
+      DeltaCall(0, layers, {8, 8}, {.base_generation = 0, .new_generation = 1})
+          .error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(
+      DeltaCall(0, layers, {8, 8}, {.base_generation = 5, .new_generation = 5})
+          .error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  // Non-null empty patch_capacities_buf is rejected.
+  EXPECT_EQ(DeltaCall(0, layers, {}, {.new_generation = 1}).error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  // Missing patch_element_sizes with non-zero capacity is rejected.
+  EXPECT_THAT(
+      WeightSynchronizerFfiManager::Default().GetOrCreateSynchronizer(
+          FfiShardDescriptor{.shard_idx = 0}, /*listener_port=*/0,
+          /*num_layers=*/2, /*parallelism=*/1, {100, 100}, /*local_port=*/0,
+          /*num_shards=*/1, /*patch_capacities=*/{8, 0}),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             ::testing::HasSubstr("element size per layer")));
+  // Delta-encoded layers require exact logical buffer size before instance
+  // creation (both smaller and larger slice_byte_sizes are rejected, including
+  // 0); non-delta layers still reject undersized buffers before creation.
+  for (const std::vector<int32_t>& bad_sizes :
+       {std::vector<int32_t>{80, 100}, std::vector<int32_t>{120, 100},
+        std::vector<int32_t>{0, 100}, std::vector<int32_t>{100, 120}}) {
+    DeltaCallResult bad = DeltaCall(
+        0, layers, {8, 0}, {.new_generation = 1, .raw_sizes = bad_sizes});
+    EXPECT_EQ(bad.error.errc(), xla::ffi::ErrorCode::kInvalidArgument)
+        << "sizes=" << absl::StrJoin(bad_sizes, ",");
+  }
+  // None of them created an instance.
+  EXPECT_EQ(StandardWs(0), nullptr);
+
+  // Valid round followed by undersized, oversized (delta layer), or null device
+  // buffers fails cleanly without discarding the staged generation.
+  ASSERT_TRUE(
+      DeltaCall(0, layers, {8, 0}, {.new_generation = 1}).error.success());
+  std::vector<std::vector<uint8_t>> undersized = {PatternBytes(50, 1),
+                                                  PatternBytes(100, 2)};
+  EXPECT_EQ(
+      DeltaCall(
+          0, undersized, {8, 0},
+          {.base_generation = 1, .new_generation = 2, .raw_sizes = {100, 100}})
+          .error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  std::vector<std::vector<uint8_t>> oversized_delta = {PatternBytes(120, 1),
+                                                       PatternBytes(100, 2)};
+  EXPECT_EQ(
+      DeltaCall(
+          0, oversized_delta, {8, 0},
+          {.base_generation = 1, .new_generation = 2, .raw_sizes = {100, 100}})
+          .error.errc(),
+      xla::ffi::ErrorCode::kInvalidArgument);
+  EXPECT_EQ(DeltaCall(0, layers, {8, 0},
+                      {.base_generation = 1,
+                       .new_generation = 2,
+                       .null_first_layer_data = true})
+                .error.errc(),
+            xla::ffi::ErrorCode::kInvalidArgument);
+  // Non-delta layer (capacity 0) still accepts a larger backing buffer.
+  std::vector<std::vector<uint8_t>> oversized_dense = {layers[0],
+                                                       PatternBytes(120, 2)};
+  DeltaCallResult after_bad = DeltaCall(
+      0, oversized_dense, {8, 0},
+      {.base_generation = 1, .new_generation = 2, .raw_sizes = {100, 100}});
+  ASSERT_TRUE(after_bad.error.success()) << after_bad.error.message();
+  EXPECT_EQ(after_bad.row[kDeltaRowStatus], kStatusOk);
+}
+
+TEST_F(WeightSynchronizerFfiTest,
+       NonDeltaPreservesNumLayersWhenExtraSliceSizesPassed) {
+  WeightSynchronizerFfiManager manager;
+  const std::vector<size_t> extra_sizes = {1024, 2048};
+  TF_ASSERT_OK_AND_ASSIGN(
+      WeightSynchronizerBase * ws0,
+      manager.GetOrCreateSynchronizer(
+          FfiShardDescriptor{.shard_idx = 0}, /*listener_port=*/0,
+          /*num_layers=*/1, /*parallelism=*/1, extra_sizes, /*local_port=*/0,
+          /*num_shards=*/2));
+  TF_ASSERT_OK_AND_ASSIGN(
+      WeightSynchronizerBase * ws1,
+      manager.GetOrCreateSynchronizer(
+          FfiShardDescriptor{.shard_idx = 1}, /*listener_port=*/0,
+          /*num_layers=*/1, /*parallelism=*/1, extra_sizes, /*local_port=*/0,
+          /*num_shards=*/2));
+  EXPECT_EQ(ws0, ws1);
+  EXPECT_EQ(ws0->num_layers(), 1u);
+  manager.Clear(/*delete_instances=*/true);
+}
+
+TEST_F(WeightSynchronizerFfiTest, DeltaSupportsF8E5M3FnuByStableEnumValue) {
+  // Stable enum value of XLA_FFI_DataType_F8E5M3FNU (= 37), matched numerically
+  // for compatibility with older pinned OSS XLA headers.
+  constexpr auto kF8E5M3Fnu = static_cast<XLA_FFI_DataType>(37);
+  const std::vector<int32_t> capacities = {8, 0};
+  const std::vector<XLA_FFI_DataType> dtypes = {kF8E5M3Fnu, kF8E5M3Fnu};
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(64, 1),
+                                              PatternBytes(32, 2)};
+  const std::vector<uint8_t> old_delta = layers[0];
+
+  DeltaCallResult r0 = DeltaCall(0, layers, capacities,
+                                 {.new_generation = 1, .layer_dtypes = dtypes});
+  ASSERT_TRUE(r0.error.success()) << r0.error.message();
+  EXPECT_EQ(r0.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(Staging(0, 1, 32), layers[1]);
+
+  layers[0][5] ^= 0x3C;
+  layers[0][63] ^= 0x01;
+  layers[1][10] ^= 0xFF;
+  DeltaCallResult r1 = DeltaCall(
+      0, layers, capacities,
+      {.base_generation = 1, .new_generation = 2, .layer_dtypes = dtypes});
+  ASSERT_TRUE(r1.error.success()) << r1.error.message();
+  EXPECT_EQ(r1.row[kDeltaRowStatus], kStatusOk);
+  EXPECT_EQ(ChangedElementsOf(r1.row), 2);
+  EXPECT_EQ(Staging(0, 1, 32), layers[1]);
+
+  TF_ASSERT_OK_AND_ASSIGN(const delta::SegmentLayout layout,
+                       delta::SegmentLayout::Create(64, 1, 8));
+  const std::vector<uint32_t> seg = Segment(0, /*patch_layer=*/2, 64, 8);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const delta::ValidatedSegment validated,
+      delta::ValidateSegment(layout, seg,
+                             {.base_generation = 1, .new_generation = 2}));
+  std::vector<uint8_t> patched = old_delta;
+  ABSL_ASSERT_OK(delta::ApplySegment(validated, absl::MakeSpan(patched),
+                                     delta::MapIdentity));
+  EXPECT_EQ(patched, layers[0]);
+}
+
+TEST_F(WeightSynchronizerFfiTest,
+       DeltaAllZeroCapacitiesPreValidatesBuffersBeforeCopying) {
+  std::vector<std::vector<uint8_t>> initial = {PatternBytes(64, 1),
+                                               PatternBytes(64, 2)};
+  ASSERT_TRUE(
+      DeltaCall(0, initial, {0, 0}, {.new_generation = 1}).error.success());
+  std::vector<std::vector<uint8_t>> bad = {PatternBytes(64, 9),
+                                           PatternBytes(32, 8)};
+  DeltaCallResult res = DeltaCall(
+      0, bad, {0, 0},
+      {.base_generation = 1, .new_generation = 2, .raw_sizes = {64, 64}});
+  EXPECT_EQ(res.error.errc(), xla::ffi::ErrorCode::kInvalidArgument);
+  // Layer 0 was not overwritten because layer 1 failed pre-validation.
+  EXPECT_EQ(Staging(0, 0, 64), initial[0]);
 }
 
 std::string UnpackIpFromInt32s(const int32_t* words) {

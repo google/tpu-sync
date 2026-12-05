@@ -18,3 +18,8 @@ build:ci --remote_local_fallback
 # targets set per-target and the flags kokoro presubmit passes globally.
 build --cxxopt=-std=c++20
 build --host_cxxopt=-std=c++20
+
+# rules_foreign_cc sets block-network on BootstrapGNUMake and CcCmakeMakeRule,
+# causing Bazel's linux-sandbox to enter a network namespace and call
+# ioctl(SIOCSIFFLAGS) on lo, which fails with ENOTTY on sandboxed CI runners.
+build --modify_execution_info=Bootstrap.*=-block-network,Cc.*MakeRule=-block-network

@@ -14,13 +14,19 @@
 
 #include "tpu_sync/kv_cache_offload/backends/backend.h"
 
+#include <cstddef>
+#include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/tsl/platform/statusor.h"
 #include "tpu_sync/kv_cache_offload/backends/storage/posix_backend.h"
 
@@ -30,7 +36,32 @@ namespace backends {
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::tpu_raiden::kv_cache::backends::storage::PosixKVCacheStoreBackend;
 using ::tpu_raiden::kv_cache::backends::storage::PosixPathMapper;
+
+// Minimal KVBackend that leaves Direct Storage hooks at their defaults.
+class StubKVBackend : public KVBackend {
+ public:
+  std::string name() const override { return "stub"; }
+  void WriteAsync(const BlockKey&, absl::Span<const HostBufferDescriptor>,
+                  size_t, std::function<void(absl::Status)> cb) override {
+    if (cb) cb(absl::OkStatus());
+  }
+  void ReadAsync(const BlockKey&, absl::Span<const HostBufferDescriptor>,
+                 size_t, std::function<void(absl::Status)> cb) override {
+    if (cb) cb(absl::OkStatus());
+  }
+  void BatchExistsAsync(
+      absl::Span<const BlockKey>,
+      std::function<void(std::vector<absl::StatusOr<bool>>)> cb) override {
+    if (cb) cb({});
+  }
+};
+
+class DirectStubKVBackend : public StubKVBackend {
+ public:
+  bool SupportsDirectStorage() const override { return true; }
+};
 
 TEST(HostBufferDescriptorTest, DefaultValues) {
   HostBufferDescriptor desc;
@@ -38,6 +69,38 @@ TEST(HostBufferDescriptorTest, DefaultValues) {
   EXPECT_EQ(desc.size, 0);
   EXPECT_EQ(desc.fd, -1);
   EXPECT_EQ(desc.offset, 0);
+}
+
+TEST(DeviceBufferDescriptorTest, DefaultValues) {
+  DeviceBufferDescriptor desc;
+  EXPECT_EQ(desc.size, 0);
+  EXPECT_EQ(desc.fd, -1);
+  EXPECT_EQ(desc.offset, 0);
+}
+
+TEST(KVBackendDirectStorageTest, DefaultsReturnFalseAndUnimplemented) {
+  StubKVBackend backend;
+  EXPECT_FALSE(backend.SupportsDirectStorage());
+  EXPECT_THAT(backend.RegisterDeviceMemory({}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+
+  absl::Status write_status;
+  backend.WriteDeviceAsync(BlockKey{}, {},
+                           [&](absl::Status s) { write_status = s; });
+  EXPECT_THAT(write_status, StatusIs(absl::StatusCode::kUnimplemented));
+
+  absl::Status read_status;
+  backend.ReadDeviceAsync(BlockKey{}, {},
+                          [&](absl::Status s) { read_status = s; });
+  EXPECT_THAT(read_status, StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(PosixKVCacheStoreBackendTest, ForwardsSupportsDirectStorage) {
+  PosixKVCacheStoreBackend staged(std::make_shared<StubKVBackend>());
+  EXPECT_FALSE(staged.SupportsDirectStorage());
+
+  PosixKVCacheStoreBackend direct(std::make_shared<DirectStubKVBackend>());
+  EXPECT_TRUE(direct.SupportsDirectStorage());
 }
 
 TEST(PosixPathMapperTest, MapKeyDefaultOptions) {

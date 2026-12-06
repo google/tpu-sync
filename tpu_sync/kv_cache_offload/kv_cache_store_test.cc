@@ -39,6 +39,7 @@
 #include "absl/base/log_severity.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/scoped_mock_log.h"
@@ -9701,6 +9702,33 @@ TEST_F(SecondaryBackendTopologyTest,
   EXPECT_EQ(store_->backend()->GetPinCount("host_blk"), 1);
   store_->Release({"host_blk"});
   EXPECT_EQ(store_->backend()->GetPinCount("host_blk"), 0);
+}
+
+TEST(KVCacheStoreDirectStorageEnvTest, CachesEnableDirectStorageFlagOnCreate) {
+  auto cleanup =
+      absl::MakeCleanup([] { unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE"); });
+  auto make_store = []() {
+    BackendConfig cfg;
+    cfg.type = "HostOffloadBackend";
+    cfg.capacity = 4;
+    return KVCacheStore::Create(cfg, /*capacity=*/4,
+                                /*global_registry_address=*/"",
+                                RaidenId{"env_test", "0", "kv", 0},
+                                /*num_shards=*/1, /*shard_size_bytes=*/512,
+                                /*store_server_ip=*/"127.0.0.1");
+  };
+
+  unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  TF_ASSERT_OK_AND_ASSIGN(auto off_store, make_store());
+  EXPECT_FALSE(off_store->enable_direct_storage());
+
+  setenv("RAIDEN_ENABLE_DIRECT_STORAGE", "1", /*overwrite=*/1);
+  TF_ASSERT_OK_AND_ASSIGN(auto on_store, make_store());
+  EXPECT_TRUE(on_store->enable_direct_storage());
+
+  // Changing the env var after construction does not mutate the cached value.
+  unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  EXPECT_TRUE(on_store->enable_direct_storage());
 }
 }  // namespace
 }  // namespace kv_cache

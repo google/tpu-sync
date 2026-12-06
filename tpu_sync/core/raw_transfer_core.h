@@ -160,6 +160,18 @@ inline int64_t GetMajorSliceByteSize(const xla::Shape& shape,
   return physical_size / major;
 }
 
+// Physical PCIe BAR2 `dma-buf` access to an on-device PJRT buffer in TPU HBM.
+// While `owner` is alive, PJRT keeps the buffer pinned at
+// `[offset, offset + size)` inside `dma_buf_fd` so external DMA engines can
+// access it without HBM compaction relocating it. Drop once all external DMA
+// and BAR2 registrations finish.
+struct ExternalDmaAccess {
+  int dma_buf_fd = -1;
+  size_t offset = 0;
+  size_t size = 0;
+  std::shared_ptr<void> owner;
+};
+
 struct RaidenBufferHandle {
   xla::PjRtBuffer* buffer =
       nullptr;  // ABSL_DEPRECATED("Use shape/device or raw handles instead")
@@ -316,6 +328,14 @@ struct RaidenBufferHandle {
         c_hold->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args);
     if (err) return PjrtErrorToStatusLocal(c_hold->c_api, err);
     return args.event;
+  }
+
+  // Acquires this buffer's PCIe BAR2 `dma-buf` access via PJRT's RawBuffer
+  // C-API, blocking until the allocation-ready device event resolves. The
+  // returned object keeps the HBM buffer pinned while its `owner` is alive.
+  absl::StatusOr<ExternalDmaAccess> AcquireExternalDmaAccess() const {
+    return absl::UnimplementedError(
+        "PJRT external DMA access is not supported in this build.");
   }
 };
 

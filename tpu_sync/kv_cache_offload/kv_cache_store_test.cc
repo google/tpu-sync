@@ -39,6 +39,7 @@
 #include "absl/base/log_severity.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/scoped_mock_log.h"
@@ -9701,6 +9702,89 @@ TEST_F(SecondaryBackendTopologyTest,
   EXPECT_EQ(store_->backend()->GetPinCount("host_blk"), 1);
   store_->Release({"host_blk"});
   EXPECT_EQ(store_->backend()->GetPinCount("host_blk"), 0);
+}
+
+TEST(KVCacheStoreDirectStorageEnvTest, CachesEnableDirectStorageFlagOnCreate) {
+  auto cleanup =
+      absl::MakeCleanup([] { unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE"); });
+  auto make_store = []() {
+    BackendConfig cfg;
+    cfg.type = "HostOffloadBackend";
+    cfg.capacity = 4;
+    return KVCacheStore::Create(cfg, /*capacity=*/4,
+                                /*global_registry_address=*/"",
+                                RaidenId{"env_test", "0", "kv", 0},
+                                /*num_shards=*/1, /*shard_size_bytes=*/512,
+                                /*store_server_ip=*/"127.0.0.1");
+  };
+
+  unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  TF_ASSERT_OK_AND_ASSIGN(auto off_store, make_store());
+  EXPECT_FALSE(off_store->enable_direct_storage());
+
+  setenv("RAIDEN_ENABLE_DIRECT_STORAGE", "1", /*overwrite=*/1);
+  TF_ASSERT_OK_AND_ASSIGN(auto on_store, make_store());
+  EXPECT_TRUE(on_store->enable_direct_storage());
+
+  // Changing the env var after construction does not mutate the cached value.
+  unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  EXPECT_TRUE(on_store->enable_direct_storage());
+}
+
+TEST(KVCacheStoreDirectStorageEnvTest,
+     DirectStorageRecallStubMarksPendingBlocksFailed) {
+  class DirectStorageStubBackend : public KVCacheStoreBackend {
+   public:
+    std::string name() const override { return "direct_stub"; }
+    bool SupportsDirectStorage() const override { return true; }
+    absl::StatusOr<BlockSliceList> Lookup(
+        absl::Span<const std::string> /*block_hashes*/,
+        const LookupOptions& /*options*/) override {
+      return BlockSliceList{};
+    }
+    bool Insert(absl::Span<const std::string> /*block_hashes*/,
+                absl::Span<const RaidenBlockId> /*slices*/,
+                InsertOption /*option*/) override {
+      return false;
+    }
+    size_t Delete(absl::Span<const std::string> /*block_hashes*/,
+                  const DeleteOptions& /*options*/) override {
+      return 0;
+    }
+    bool Pin(absl::Span<const std::string> /*block_hashes*/) override {
+      return false;
+    }
+    void Release(absl::Span<const std::string> /*block_hashes*/) override {}
+    int GetPinCount(const std::string& /*hash*/) const override { return 0; }
+    size_t GetCapacity() const override { return 0; }
+    size_t GetSize() const override { return 0; }
+    size_t GetAvailableSpace() const override { return 0; }
+  };
+
+  auto cleanup =
+      absl::MakeCleanup([] { unsetenv("RAIDEN_ENABLE_DIRECT_STORAGE"); });
+  setenv("RAIDEN_ENABLE_DIRECT_STORAGE", "1", /*overwrite=*/1);
+
+  BackendConfig cfg;
+  cfg.type = "HostOffloadBackend";
+  cfg.capacity = 4;
+  const RaidenId rid{"direct_stub_test", "0", "kv", /*data_replica_idx=*/0};
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto store, KVCacheStore::Create(cfg, /*capacity=*/4,
+                                       /*global_registry_address=*/"", rid,
+                                       /*num_shards=*/1,
+                                       /*shard_size_bytes=*/512,
+                                       /*store_server_ip=*/"127.0.0.1"));
+  KVCacheStoreTest::AddBackend(*store,
+                               std::make_shared<DirectStorageStubBackend>());
+
+  const RaidenBlockId slice{rid, /*host_block_id=*/-1,
+                            BlockStatus::SHARED_STORAGE};
+  ABSL_ASSERT_OK(store->Load({"blk_0"}, {slice}, {/*device_block_id=*/0}));
+  auto status = store->PollLoadStatus();
+  EXPECT_THAT(status.failed, testing::ElementsAre("blk_0"));
+  EXPECT_TRUE(status.done.empty());
+  EXPECT_EQ(store->backend()->GetAvailableSpace(), 4);
 }
 }  // namespace
 }  // namespace kv_cache

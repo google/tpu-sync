@@ -402,6 +402,9 @@ class KVCacheStore {
     return backend_configs_;
   }
 
+  // Cached at construction from `RAIDEN_ENABLE_DIRECT_STORAGE` ("1"/"true").
+  bool enable_direct_storage() const { return enable_direct_storage_; }
+
   const std::shared_ptr<KVCacheStoreBackend>& backend() const {
     return backends_[0];
   }
@@ -665,6 +668,7 @@ class KVCacheStore {
   // Monitor and sweep knobs from the tier-0 BackendConfig, with zeros
   // resolved to the built-in defaults in Create.
   StoreMonitorConfig monitor_config_;
+  bool enable_direct_storage_ = false;
   // Pressure-episode state, touched only by SweepOnce on the monitor's
   // thread. One episode = the run of sweep steps from free blocks falling
   // below the low watermark until they recover to the high watermark (or
@@ -763,6 +767,15 @@ class KVCacheStore {
   // Must be called without `mutex_` held.
   void LoadFromSecondaryBackend(absl::Span<const std::string> block_hashes,
                                 absl::Span<const int> device_block_ids);
+
+  bool IsSecondaryDirectStorage() const;
+
+  // Direct Storage recall path (stub; marks pending blocks failed).
+  // Must be called without `mutex_` held.
+  void LoadFromDirectStorageBackend(
+      const std::shared_ptr<KVCacheStoreBackend>& secondary_backend,
+      absl::Span<const std::string> block_hashes,
+      absl::Span<const int> device_block_ids);
 
  public:
   // Lowers the outstanding-write-through bound so a test can reach it without

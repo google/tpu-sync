@@ -317,6 +317,14 @@ struct RaidenBufferHandle {
     if (err) return PjrtErrorToStatusLocal(c_hold->c_api, err);
     return args.event;
   }
+
+  // Acquires this buffer's PCIe BAR2 `dma-buf` access via PJRT.
+  // TODO(b/553525109): Implement via PJRT RawBuffer C-API.
+  absl::StatusOr<std::shared_ptr<PJRT_ExternalDmaAccess>>
+  AcquireExternalDmaAccess() const {
+    return absl::UnimplementedError(
+        "PJRT external DMA access is not implemented yet.");
+  }
 };
 
 using BufferHoldAndAlias = RaidenBufferHandle;

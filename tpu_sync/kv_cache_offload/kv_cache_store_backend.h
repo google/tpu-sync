@@ -228,6 +228,9 @@ class KVCacheStoreBackend {
   // "HostOffloadBackend", "posix").
   virtual std::string name() const = 0;
 
+  // Returns true if this backend supports direct HBM <-> storage transfers.
+  virtual bool SupportsDirectStorage() const { return false; }
+
   // Queries cached block hashes according to `options` (see LookupOptions for
   // prefix vs. subset/snapshot matching, host-residency filtering, and
   // pinning). Custom implementations must honor `options.match_mode`,

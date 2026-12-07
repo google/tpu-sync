@@ -25,6 +25,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "peregrine/src/api/transport.h"
+#include "peregrine/src/api/transport_metrics.h"
 #include "peregrine/src/api/transport_types.h"
 #include "tpu_sync/transport/lib/adapter/transport_adapter.h"
 #include "tpu_sync/transport/lib/metadata.h"
@@ -61,6 +62,11 @@ class PeregrineTransportAdapter : public TransportAdapter {
   absl::StatusOr<Status> Poll(Handle handle) override;
 
   int local_port() const override { return local_port_; }
+
+  // Snapshot of the Peregrine transport's cumulative metrics.
+  ::peregrine::TransportMetrics GetTransportMetrics() const {
+    return transport_->GetTransportMetrics();
+  }
 
  private:
   PeregrineTransportAdapter(std::unique_ptr<::peregrine::Transport> transport,

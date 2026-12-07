@@ -25,7 +25,6 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "peregrine/src/api/transport_metrics.h"
 #include "peregrine/src/api/transport_types.h"
 
 namespace tpu_raiden {
@@ -145,10 +144,6 @@ class TransportAdapter {
 
   // Port peers use to reach this transport.
   virtual int local_port() const = 0;
-
-  virtual ::peregrine::TransportMetrics GetTransportMetrics() const {
-    return {};
-  }
 };
 
 }  // namespace lib

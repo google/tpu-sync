@@ -2756,6 +2756,38 @@ TEST(TransportBackendTest, ExplicitPushOverPeregrineIsReceiverResolved) {
   }
 }
 
+TEST(TransportBackendTest, PushOverPeregrineExportsTransportMetrics) {
+  constexpr size_t kSize = 256;
+  auto cleanup =
+      absl::MakeCleanup([] { unsetenv("TPU_RAIDEN_ENABLE_PEREGRINE"); });
+  setenv("TPU_RAIDEN_ENABLE_PEREGRINE", "6", 1);
+  ScopedPrometheusBackend scoped_telemetry;
+  MockDelegate sender_delegate(kSize, /*max_blocks=*/2, /*num_layers=*/1,
+                               /*num_shards=*/1);
+  MockDelegate receiver_delegate(kSize, /*max_blocks=*/2, /*num_layers=*/1,
+                                 /*num_shards=*/1);
+
+  BlockTransport sender(&sender_delegate, 0);
+  BlockTransport receiver(&receiver_delegate, 0);
+  const std::vector<PeerEndpoint> peers = {
+      {absl::StrCat("127.0.0.1:", receiver.local_port()),
+       absl::StrCat("127.0.0.1:", receiver.peregrine_local_port())}};
+
+  ABSL_ASSERT_OK(sender
+                     .AsyncPush(peers, /*src_block_ids=*/{0, 1},
+                                /*dst_block_ids=*/{1, 0}, /*parallelism=*/1,
+                                MajorOrder::kLayerMajor, /*uuid=*/503,
+                                /*layer_idx=*/0)
+                     .Await());
+  ASSERT_TRUE(WaitForLayerCompletions(receiver_delegate, 1));
+
+  // Two 256-byte blocks of one layer and one shard.
+  constexpr absl::string_view kExpectedBytesMetric =
+      "tpu_raiden_peregrine_bytes_total{direction=\"write\"} 512";
+  EXPECT_THAT(WaitForMetricSnapshot(kExpectedBytesMetric),
+              HasSubstr(kExpectedBytesMetric));
+}
+
 TEST(TransportBackendTest, AllLayerPushOverPeregrineWithUuidZero) {
   constexpr size_t kSize = 128;
   constexpr size_t kLayers = 3;

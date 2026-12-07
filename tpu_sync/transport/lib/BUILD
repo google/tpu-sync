@@ -129,7 +129,6 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
-        "@peregrine//peregrine/src/api:transport_metrics",
         "@peregrine//peregrine/src/api:transport_types",
     ],
 )
@@ -154,6 +153,7 @@ cc_library(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:span",
         "@peregrine//peregrine/src/api:transport",
+        "@peregrine//peregrine/src/api:transport_metrics",
         "@peregrine//peregrine/src/api:transport_types",
         "@peregrine//peregrine/src/api:transport_util",
     ],

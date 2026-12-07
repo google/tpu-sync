@@ -339,12 +339,14 @@ BlockTransport::BlockTransport(BlockTransportDelegate* delegate, int local_port,
             << ", local_ips=" << absl::StrJoin(local_ips, ",")
             << ", parallelism=" << parallelism_
             << ", numa_send_adapters=" << numa_adapters_.size();
-  metrics_thread_ = std::thread([this]() {
-    while (!stop_metrics_thread_.WaitForNotificationWithTimeout(
-        kTransportMetricsPollInterval)) {
-      metrics_exporter_.Export(transport_adapter_->GetTransportMetrics());
-    }
-  });
+  if (peregrine_adapter_ != nullptr) {
+    metrics_thread_ = std::thread([this]() {
+      while (!stop_metrics_thread_.WaitForNotificationWithTimeout(
+          kTransportMetricsPollInterval)) {
+        metrics_exporter_.Export(peregrine_adapter_->GetTransportMetrics());
+      }
+    });
+  }
 }
 
 std::unique_ptr<lib::PeregrineTransportAdapter>
@@ -379,14 +381,15 @@ BlockTransport::StartPeregrineIfConfigured(
 }
 
 BlockTransport::~BlockTransport() {
-  // Stop Peregrine before tearing down the rest: its receive threads invoke
-  // ResolveRecvBuffer/OnRecvComplete on this object, and destroying the
-  // adapter joins those threads.
-  peregrine_adapter_.reset();
+  // The metrics thread reads the adapter, so it must stop first.
   stop_metrics_thread_.Notify();
   if (metrics_thread_.joinable()) {
     metrics_thread_.join();
   }
+  // Stop Peregrine before tearing down the rest: its receive threads invoke
+  // ResolveRecvBuffer/OnRecvComplete on this object, and destroying the
+  // adapter joins those threads.
+  peregrine_adapter_.reset();
   std::vector<std::shared_ptr<BlockTransportServerPullSession>> pull_sessions;
   std::vector<std::shared_ptr<BlockTransportServerPushSession>> push_sessions;
   {

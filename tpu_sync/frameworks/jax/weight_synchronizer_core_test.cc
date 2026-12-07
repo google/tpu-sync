@@ -213,6 +213,85 @@ TEST(WeightSynchronizerTest,
   EXPECT_THAT(d_lit->data<float>(), Each(7.5f));
 }
 
+TEST(WeightSynchronizerTest, UnbindWeightsFailsTransfersUntilRebound) {
+  xla::CpuClientOptions options;
+  options.cpu_device_count = 1;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
+                       xla::GetXlaPjrtCpuClient(options));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  struct SingleLayer {
+    std::unique_ptr<xla::PjRtBuffer> owner;
+    std::vector<std::vector<raiden::RaidenBufferHandle>> handles;
+  };
+  auto make_layer = [&](float fill_val) -> absl::StatusOr<SingleLayer> {
+    std::vector<float> data(4 * 4, fill_val);
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<xla::PjRtBuffer> buf,
+        client->BufferFromHostBuffer(
+            data.data(), xla::PrimitiveType::F32, {4, 4},
+            /*byte_strides=*/std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+            /*on_done_with_host_buffer=*/nullptr, memory_space,
+            /*device_layout=*/nullptr));
+    ABSL_ASSIGN_OR_RETURN(raiden::RaidenBufferHandle handle,
+                          raiden::RaidenBufferHandle::Acquire(buf.get()));
+    handle.shape =
+        xla::ShapeUtil::MakeShapeWithDescendingLayout(xla::F32, {4, 4});
+    SingleLayer result;
+    result.owner = std::move(buf);
+    result.handles = {{std::move(handle)}};
+    return result;
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(SingleLayer initial, make_layer(3.0f));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightSynchronizer> ws,
+      WeightSynchronizer::CreateFromLayerBuffers(
+          initial.handles, /*delta=*/{}, /*local_port=*/0, /*parallelism=*/1,
+          /*unsafe_skip_buffer_lock=*/true));
+
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture d2h_future, ws->D2h(/*uuid=*/1));
+  ABSL_ASSERT_OK(d2h_future.Await());
+
+  // Unbinding twice is idempotent, preserves host staging, and blocks device
+  // transfers until weights are rebound.
+  ws->UnbindWeights();
+  ws->UnbindWeights();
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      absl::Span<uint8_t> host_buf,
+      ws->GetHostBufferWithLocalIndex(/*layer_idx=*/0, /*local_shard_idx=*/0)
+          .Await());
+  float staged_val = 0.0f;
+  std::memcpy(&staged_val, host_buf.data(), sizeof(float));
+  EXPECT_EQ(staged_val, 3.0f);
+
+  EXPECT_THAT(ws->D2h(/*uuid=*/2),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(ws->H2d(/*uuid=*/2),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+
+  // Rebinding re-arms device transfers on the new buffers without modifying the
+  // previously bound buffers.
+  TF_ASSERT_OK_AND_ASSIGN(SingleLayer rebound, make_layer(0.0f));
+  ABSL_ASSERT_OK(ws->BindLayerBuffers(rebound.handles));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_future, ws->H2d(/*uuid=*/3));
+  ABSL_ASSERT_OK(h2d_future.Await());
+
+  ws->UnbindWeights();
+  ws.reset();
+
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> rebound_lit,
+                       rebound.owner->ToLiteralSync());
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<xla::Literal> initial_lit,
+                       initial.owner->ToLiteralSync());
+  EXPECT_THAT(rebound_lit->data<float>(), Each(3.0f));
+  EXPECT_THAT(initial_lit->data<float>(), Each(3.0f));
+}
+
 }  // namespace
 }  // namespace jax
 }  // namespace tpu_raiden

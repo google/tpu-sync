@@ -564,6 +564,10 @@ NB_MODULE(_tpu_raiden_jax, m) {
             }
           },
           nb::arg("jax_arrays"))
+      .def(
+          "unbind_weights",
+          [](WeightSynchronizer& self) { self.UnbindWeights(); },
+          nb::call_guard<nb::gil_scoped_release>())
 
       .def(
           "get_host_buffer",

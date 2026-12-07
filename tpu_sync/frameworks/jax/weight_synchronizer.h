@@ -76,6 +76,14 @@ class WeightSynchronizer {
       const std::vector<std::vector<raiden::RaidenBufferHandle>>&
           layer_buffers);
 
+  // Releases all bound device buffer holds while keeping the synchronizer
+  // (host staging memory, listeners, and endpoints) alive for a later
+  // BindWeights()/BindLayerBuffers(). D2h()/H2d() and pushes that must read
+  // device buffers fail with FailedPrecondition until weights are re-bound.
+  // Once D2h() has completed, UnbindWeights() may be called even while a
+  // skip_d2h=true H2H push streams from host staging memory.
+  void UnbindWeights();
+
   ~WeightSynchronizer();
 
   absl::StatusOr<raiden::PjRtCopyFuture> D2h(uint64_t uuid = 0);

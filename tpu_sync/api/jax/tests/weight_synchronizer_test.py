@@ -14,6 +14,7 @@
 
 """Integration tests for JAX WeightSynchronizer Python API."""
 
+import gc
 import os
 
 from absl.testing import absltest  # pylint: disable=g-import-not-at-top
@@ -1216,6 +1217,191 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
         ws_dest.d2h()
         self.assertEqual(ws_dest.staging_generation(0), 0)
         self.assertEqual(ws_dest.staging_generation(1), 0)
+
+  def test_unbind_weights_and_rebind(self):
+    """Verifies unbind_weights(), unbound guards, and rebind with persistent dest."""
+    for auto_h2d in (True, False):
+      with self.subTest(auto_h2d=auto_h2d):
+        src_v1 = [
+            jax.device_put(
+                jnp.full(self.shape, 5.0, dtype=self.dtype), self.sharding
+            )
+        ]
+        dst_arrs = [
+            jax.device_put(
+                jnp.zeros(self.shape, dtype=self.dtype), self.sharding
+            )
+        ]
+        src_v1[0].block_until_ready()
+        dst_arrs[0].block_until_ready()
+
+        ws_source = WeightSynchronizer(
+            jax_arrays=src_v1,
+            local_port=0,
+            unsafe_skip_buffer_lock=True,
+            listener_port=0,
+            bind_ip="127.0.0.1",
+        )
+        ws_dest = WeightSynchronizer(
+            jax_arrays=dst_arrs,
+            local_port=0,
+            unsafe_skip_buffer_lock=True,
+            listener_port=0,
+            bind_ip="127.0.0.1",
+            auto_h2d=auto_h2d,
+        )
+        self.addCleanup(ws_source.shutdown)
+        self.addCleanup(ws_dest.shutdown)
+
+        # Round 1: transfer V1 (5.0 -> 0.0).
+        ws_source.d2h()
+        shard_bytes = (
+            (self.shape[0] // len(self.devices)) * self.shape[1] * 4
+        )
+        _run_layer_transfer(
+            self,
+            ws_source,
+            ws_dest,
+            uuid=93001 if auto_h2d else 93002,
+            layer_shard_bytes=((0, shard_bytes),),
+            num_shards=len(self.devices),
+        )
+        if not auto_h2d:
+          ws_dest.h2d()
+        np.testing.assert_array_equal(_live_np(dst_arrs[0]), 5.0)
+
+        # Unbind source twice (idempotent); ports and host staging stay alive.
+        orig_port = ws_source.local_port
+        orig_listener = ws_source.listener_port
+        orig_host_size = ws_source.get_host_buffer(
+            layer_idx=0, shard_idx=0
+        ).size
+        ws_source.unbind_weights()
+        ws_source.unbind_weights()
+        self.assertEqual(ws_source.local_port, orig_port)
+        self.assertEqual(ws_source.listener_port, orig_listener)
+        self.assertEqual(
+            ws_source.get_host_buffer(layer_idx=0, shard_idx=0).size,
+            orig_host_size,
+        )
+        self.assertGreaterEqual(orig_host_size, shard_bytes)
+
+        # Device transfers fail loudly while unbound; empty bind stays invalid.
+        with self.assertRaisesRegex(RuntimeError, "unbound"):
+          ws_source.d2h()
+        with self.assertRaisesRegex(RuntimeError, "unbound"):
+          ws_source.h2d()
+        with self.assertRaises(RuntimeError):
+          ws_source.bind_weights([])
+
+        # Round 2: re-bind source to V2 (10.0) without re-binding destination.
+        src_v2 = [
+            jax.device_put(
+                jnp.full(self.shape, 10.0, dtype=self.dtype), self.sharding
+            )
+        ]
+        src_v2[0].block_until_ready()
+        ws_source.bind_weights(src_v2)
+        ws_source.d2h()
+        _run_layer_transfer(
+            self,
+            ws_source,
+            ws_dest,
+            uuid=93003 if auto_h2d else 93004,
+            layer_shard_bytes=((0, shard_bytes),),
+            num_shards=len(self.devices),
+        )
+        if not auto_h2d:
+          ws_dest.h2d()
+        np.testing.assert_array_equal(_live_np(dst_arrs[0]), 10.0)
+        np.testing.assert_array_equal(_live_np(src_v1[0]), 5.0)
+
+        # Unbinding after shutdown is a safe no-op.
+        ws_source.shutdown()
+        ws_source.unbind_weights()
+
+  def test_unbind_weights_releases_device_memory(self):
+    """Verifies unbind_weights() releases native device HBM holds."""
+    is_tpu = self.devices[0].platform == "tpu"
+    if is_tpu:
+      for dev in self.devices:
+        self.assertIsNotNone(dev.memory_stats())
+    has_mem_stats = self.devices[0].memory_stats() is not None
+    # Use an (8, N) per-shard shape (tile-aligned on TPU) = 64 MiB/shard on TPU.
+    cols = 2 * 1024 * 1024 if has_mem_stats else 128
+    shard_bytes = 8 * cols * 4  # float32
+    shape = (len(self.devices) * 8, cols)
+
+    def bytes_in_use_per_device():
+      return [dev.memory_stats()["bytes_in_use"] for dev in self.devices]
+
+    make_tmp = jax.jit(
+        lambda val: jnp.full(shape, val, dtype=jnp.float32),
+        out_shardings=self.sharding,
+    )
+    # Warm up compilation before measuring baseline HBM.
+    warmup = make_tmp(0.0)
+    warmup.block_until_ready()
+    del warmup
+    gc.collect()
+
+    baseline = bytes_in_use_per_device() if has_mem_stats else []
+
+    # Round 1: initial WeightSynchronizer construction pins HBM.
+    tmp1 = make_tmp(3.0)
+    tmp1.block_until_ready()
+    ws = WeightSynchronizer(
+        jax_arrays=[tmp1],
+        local_port=0,
+        unsafe_skip_buffer_lock=True,
+        bind_ip="127.0.0.1",
+    )
+    self.addCleanup(ws.shutdown)
+    ws.d2h()
+
+    r1_bound = bytes_in_use_per_device() if has_mem_stats else []
+    del tmp1
+    gc.collect()
+    r1_after_py_drop = bytes_in_use_per_device() if has_mem_stats else []
+    ws.unbind_weights()
+    gc.collect()
+    r1_after_unbind = bytes_in_use_per_device() if has_mem_stats else []
+
+    if has_mem_stats:
+      for i in range(len(self.devices)):
+        self.assertGreaterEqual(r1_bound[i] - baseline[i], shard_bytes // 2)
+        # Dropping Python refs alone does not free HBM while native holds live.
+        self.assertGreaterEqual(
+            r1_after_py_drop[i] - baseline[i], shard_bytes // 2
+        )
+        # unbind_weights() drops native buffer_holds_ and reclaims HBM.
+        self.assertLessEqual(r1_after_unbind[i], r1_bound[i] - shard_bytes // 2)
+
+    with self.assertRaisesRegex(RuntimeError, "unbound"):
+      ws.d2h()
+
+    # Round 2: re-binding via bind_weights() and unbinding again frees HBM too.
+    tmp2 = make_tmp(7.0)
+    tmp2.block_until_ready()
+    ws.bind_weights([tmp2])
+    ws.d2h()
+    r2_bound = bytes_in_use_per_device() if has_mem_stats else []
+    del tmp2
+    gc.collect()
+    r2_after_py_drop = bytes_in_use_per_device() if has_mem_stats else []
+    ws.unbind_weights()
+    gc.collect()
+    r2_after_unbind = bytes_in_use_per_device() if has_mem_stats else []
+
+    if has_mem_stats:
+      for i in range(len(self.devices)):
+        self.assertGreaterEqual(
+            r2_after_py_drop[i] - r1_after_unbind[i], shard_bytes // 2
+        )
+        self.assertLessEqual(r2_after_unbind[i], r2_bound[i] - shard_bytes // 2)
+
+    with self.assertRaisesRegex(RuntimeError, "unbound"):
+      ws.d2h()
 
 
 if __name__ == "__main__":

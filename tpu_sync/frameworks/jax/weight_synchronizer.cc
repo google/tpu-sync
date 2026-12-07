@@ -154,6 +154,12 @@ absl::Status WeightSynchronizer::BindLayerBuffers(
   return base_->BindWeights(layer_buffers);
 }
 
+void WeightSynchronizer::UnbindWeights() {
+  if (base_ != nullptr) {
+    base_->UnbindWeights();
+  }
+}
+
 WeightSynchronizer::WeightSynchronizer(
     std::unique_ptr<weight_sync::WeightSynchronizerBase> base)
     : base_(std::move(base)) {}

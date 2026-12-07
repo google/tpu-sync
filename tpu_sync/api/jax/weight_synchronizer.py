@@ -428,6 +428,21 @@ class WeightSynchronizer:
     """
     self._impl.bind_weights(jax_arrays)
 
+  def unbind_weights(self) -> None:
+    """Releases all bound device buffer holds without tearing down staging.
+
+    Host staging buffers, listeners, and transport endpoints stay alive for a
+    later `bind_weights()`. After unbinding, `d2h()`, `h2d()`, and any push
+    that must read device buffers raise until `bind_weights()` is called again.
+
+    Once `d2h()` finishes, `unbind_weights()` may be called while a
+    `skip_d2h=True` transfer streams from host memory (await that transfer
+    before calling `bind_weights()` / `d2h()` for the next sync).
+    """
+    if self._impl is None:
+      return
+    self._impl.unbind_weights()
+
   def get_host_buffer(self, layer_idx: int = 0, shard_idx: int = 0) -> any:
     """Returns a zero-copy Host-side CPU NumPy ndarray view of the C++ staging buffer.
 

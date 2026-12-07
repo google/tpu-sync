@@ -26,11 +26,11 @@ permissions:
 jobs:
   record:
     name: Run H2H Multi-Host Record
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@df45de4a2390d7510af1e9d747f47cd6f6b9bb94 # main
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     permissions:
       contents: read
       pull-requests: write
     with:
       registry_file: "tpu_sync/benchmarks/benchmark_registry_h2h_multihost_record.pbtxt"
-      bap_ref: "df45de4a2390d7510af1e9d747f47cd6f6b9bb94"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
       runner: "linux-x86-n4-8"

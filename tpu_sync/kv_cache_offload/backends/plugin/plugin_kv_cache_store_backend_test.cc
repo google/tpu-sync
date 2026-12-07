@@ -273,11 +273,66 @@ TEST_F(DynamicLinkedKVCacheStoreBackendTest,
 
 const RaidenStorageOutofTreePluginV1* g_mock_vtable = nullptr;
 size_t g_probed_keys = 0;
+size_t g_batch_calls = 0;
 
 void CountingBatchExists(void* ctx, const RaidenBlockKey* keys, size_t num_keys,
                          RaidenBatchExistsCallback callback, void* user_data) {
+  ++g_batch_calls;
   g_probed_keys += num_keys;
   g_mock_vtable->batch_exists_async(ctx, keys, num_keys, callback, user_data);
+}
+
+TEST_F(DynamicLinkedKVCacheStoreBackendTest,
+       PrefixColdMissFastFailsOnFirstBlockInShardKeyMode) {
+  g_mock_vtable = vtable_;
+  g_probed_keys = 0;
+  g_batch_calls = 0;
+  RaidenStorageOutofTreePluginV1 counting_vtable = *vtable_;
+  counting_vtable.batch_exists_async = &CountingBatchExists;
+
+  // Block "b0" is missing rank 1's shard; blocks "b1".."b9" are fully written.
+  WriteShard("b0", /*tp_rank=*/0);
+  std::vector<std::string> blocks = {"b0"};
+  for (int i = 1; i < 10; ++i) {
+    const std::string block_hash = absl::StrCat("b", i);
+    WriteBlock(block_hash);
+    blocks.push_back(block_hash);
+  }
+
+  DynamicLinkedKVCacheStoreBackend store(
+      CreatePluginBackend(&counting_vtable, /*tp_rank=*/0), "counting_plugin",
+      {.lookup_batch_size = 32});
+
+  // Chunk 0 probes only the 2 shards of "b0", catches rank 1 missing in one
+  // call, and never probes "b1".."b9".
+  EXPECT_THAT(LookupHashes(store, blocks, PrefixOptions()), IsEmpty());
+  EXPECT_EQ(g_batch_calls, 1);
+  EXPECT_EQ(g_probed_keys, kTpSize);
+}
+
+TEST_F(DynamicLinkedKVCacheStoreBackendTest,
+       PrefixColdMissFastFailsOnFirstBlockInBlockLevelMode) {
+  g_mock_vtable = vtable_;
+  g_probed_keys = 0;
+  g_batch_calls = 0;
+  RaidenStorageOutofTreePluginV1 block_level_vtable = *vtable_;
+  block_level_vtable.map_key = nullptr;
+  block_level_vtable.batch_exists_async = &CountingBatchExists;
+
+  DynamicLinkedKVCacheStoreBackend store(
+      CreatePluginBackend(&block_level_vtable, /*tp_rank=*/0), "block_level",
+      {.lookup_batch_size = 32});
+
+  std::vector<std::string> blocks;
+  blocks.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    blocks.push_back(absl::StrCat("cold_", i));
+  }
+
+  // Without map_key, Chunk 0 probes strictly 1 block key and stops on miss.
+  EXPECT_THAT(LookupHashes(store, blocks, PrefixOptions()), IsEmpty());
+  EXPECT_EQ(g_batch_calls, 1);
+  EXPECT_EQ(g_probed_keys, 1);
 }
 
 TEST_F(DynamicLinkedKVCacheStoreBackendTest,

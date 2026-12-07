@@ -150,9 +150,11 @@ absl::StatusOr<BlockSliceList> StorageLookupHelper::Lookup(
 // - Phase 1 (cache): marks the shard keys that `cached_fresh` reports as
 //   present.
 // - Phase 2 (storage): probes the other shard keys in chunks of
-//   `lookup_batch_size_` (`kPrefix` exits early after the first chunk with an
-//   absent key; `kSubset` probes all chunks) and passes the confirmed keys to
-//   `cache_insert`.
+//   `lookup_batch_size_` (`kPrefix` bounds Chunk 0 to the first uncached block
+//   so cold prompts and randomly evicted shards fail fast without wasting
+//   cross-block probes, ramps to `lookup_batch_size_` for subsequent chunks,
+//   and exits early after the first chunk with an absent key; `kSubset` probes
+//   all chunks) and passes the confirmed keys to `cache_insert`.
 // - Phase 3 (merge): emits SHARED_STORAGE entries (`kPrefix` up to the first
 //   unavailable block; `kSubset` for all available blocks).
 absl::StatusOr<BlockSliceList> StorageLookupHelper::Lookup(
@@ -217,10 +219,22 @@ absl::StatusOr<BlockSliceList> StorageLookupHelper::Lookup(
   uint64_t stat_hits = 0;
   uint64_t stat_misses = 0;
   std::vector<const BlockKey*> confirmed;
-  for (size_t offset = 0; offset < misses.size();
-       offset += lookup_batch_size_) {
-    const size_t chunk_len =
-        std::min(lookup_batch_size_, misses.size() - offset);
+  for (size_t offset = 0; offset < misses.size();) {
+    size_t chunk_len = std::min(lookup_batch_size_, misses.size() - offset);
+    if (options.match_mode == LookupMatchMode::kPrefix && offset == 0) {
+      // Bound Chunk 0 of a kPrefix lookup to the first uncached block so cold
+      // prompts and unique suffixes fail fast without wasting cross-block
+      // metadata probes. Probing all uncached shards of `misses[0].block`
+      // catches arbitrary single-shard eviction in one RTT; if all pass,
+      // subsequent chunks ramp to full `lookup_batch_size_`.
+      const size_t first_block = misses[0].block;
+      size_t first_block_len = 1;
+      while (first_block_len < chunk_len &&
+             misses[first_block_len].block == first_block) {
+        ++first_block_len;
+      }
+      chunk_len = first_block_len;
+    }
     std::vector<BlockKey> chunk_keys;
     chunk_keys.reserve(chunk_len);
     for (size_t k = 0; k < chunk_len; ++k) {
@@ -245,6 +259,7 @@ absl::StatusOr<BlockSliceList> StorageLookupHelper::Lookup(
     if (options.match_mode == LookupMatchMode::kPrefix && chunk_has_absent) {
       break;  // Early exit; see Phase 2 above.
     }
+    offset += chunk_len;
   }
   if (should_record_probe_duration) {
     const double probe_duration_ms =

@@ -325,10 +325,99 @@ TEST(StorageLookupHelperTest, PrefixStopsProbingAfterChunkWithAbsentKey) {
   storage.StoreBlock("c");
   storage.StoreBlock("d");
 
-  // "b" is absent in the first chunk {a, b}, so {c, d} is never probed.
+  // Chunk 0 probes only the first uncached block {"a"} (hit), then Chunk 1
+  // probes {"b", "c"} where "b" is absent, so {"d"} is never probed.
   EXPECT_THAT(FakeStorage::Hashes(
                   storage.Lookup({"a", "b", "c", "d"}, PrefixOptions())),
               ElementsAre("a"));
+  EXPECT_THAT(storage.probe_sizes(), ElementsAre(1, 2));
+}
+
+TEST(StorageLookupHelperTest, PrefixColdMissProbesOnlyFirstBlock) {
+  FakeStorage storage({.tp_size = 1}, /*lookup_batch_size=*/32);
+  std::vector<std::string> blocks;
+  blocks.reserve(40);
+  for (int i = 0; i < 40; ++i) {
+    blocks.push_back(absl::StrCat("cold_", i));
+  }
+
+  EXPECT_THAT(FakeStorage::Hashes(storage.Lookup(blocks, PrefixOptions())),
+              IsEmpty());
+  EXPECT_THAT(storage.probe_sizes(), ElementsAre(1));
+}
+
+TEST(StorageLookupHelperTest,
+     PrefixArbitraryShardEvictionProbesOnlyFirstBlock) {
+  FakeStorage storage({.tp_size = 4}, /*lookup_batch_size=*/32);
+  // Block "b0" has shard 2 evicted; blocks "b1".."b9" are fully stored.
+  storage.StoreBlock("b0");
+  storage.EvictKey("b0/pp-1/pcp-1/tp2");
+  std::vector<std::string> blocks = {"b0"};
+  for (int i = 1; i < 10; ++i) {
+    const std::string block_hash = absl::StrCat("b", i);
+    storage.StoreBlock(block_hash);
+    blocks.push_back(block_hash);
+  }
+
+  // Chunk 0 checks all 4 shards of "b0", catches shard 2 missing in one RTT,
+  // and breaks with zero probes on "b1".."b9".
+  EXPECT_THAT(FakeStorage::Hashes(storage.Lookup(blocks, PrefixOptions())),
+              IsEmpty());
+  EXPECT_THAT(storage.probe_sizes(), ElementsAre(4));
+}
+
+TEST(StorageLookupHelperTest, PrefixFirstBlockHitRampsToFullBatchSize) {
+  FakeStorage storage({.tp_size = 1}, /*lookup_batch_size=*/4);
+  std::vector<std::string> blocks;
+  blocks.reserve(10);
+  for (int i = 0; i < 10; ++i) {
+    const std::string block_hash = absl::StrCat("hit_", i);
+    storage.StoreBlock(block_hash);
+    blocks.push_back(block_hash);
+  }
+
+  // Chunk 0 probes block 0 (1 shard); subsequent chunks ramp to batch_size=4.
+  EXPECT_THAT(FakeStorage::Hashes(storage.Lookup(blocks, PrefixOptions())),
+              ElementsAre("hit_0", "hit_1", "hit_2", "hit_3", "hit_4", "hit_5",
+                          "hit_6", "hit_7", "hit_8", "hit_9"));
+  EXPECT_THAT(storage.probe_sizes(), ElementsAre(1, 4, 4, 1));
+}
+
+TEST(StorageLookupHelperTest,
+     PrefixCachedPrefixBoundsChunkZeroToFirstUncachedBlock) {
+  FakeStorage storage({.tp_size = 2}, /*lookup_batch_size=*/8);
+  storage.StoreBlock("a");
+  ASSERT_THAT(
+      FakeStorage::Hashes(storage.LookupWithCache({"a"}, PrefixOptions())),
+      ElementsAre("a"));
+  storage.ResetProbes();
+
+  // "a" hits cache, "b" is missing shard 1, and "c".."e" are uncached.
+  storage.StoreKey("b/pp-1/pcp-1/tp0");
+  storage.StoreBlock("c");
+  storage.StoreBlock("d");
+  storage.StoreBlock("e");
+
+  EXPECT_THAT(FakeStorage::Hashes(storage.LookupWithCache(
+                  {"a", "b", "c", "d", "e"}, PrefixOptions())),
+              ElementsAre("a"));
+  // Chunk 0 checks only the 2 uncached shards of "b"; "c".."e" are untouched.
+  EXPECT_THAT(storage.probe_sizes(), ElementsAre(2));
+}
+
+TEST(StorageLookupHelperTest,
+     PrefixFirstBlockLargerThanBatchSizeIsCappedByBatchSize) {
+  FakeStorage storage({.tp_size = 4}, /*lookup_batch_size=*/2);
+  // "b0" is missing shard 1; "b1" is fully stored.
+  storage.StoreBlock("b0");
+  storage.EvictKey("b0/pp-1/pcp-1/tp1");
+  storage.StoreBlock("b1");
+
+  // Chunk 0 is capped at lookup_batch_size_=2, catches shard 1 missing, and
+  // stops without probing shards 2..3 or "b1".
+  EXPECT_THAT(
+      FakeStorage::Hashes(storage.Lookup({"b0", "b1"}, PrefixOptions())),
+      IsEmpty());
   EXPECT_THAT(storage.probe_sizes(), ElementsAre(2));
 }
 
@@ -403,7 +492,8 @@ TEST(StorageLookupHelperTest, ConfirmedKeysAreCachedAndNotProbedAgain) {
   EXPECT_THAT(
       FakeStorage::Hashes(storage.LookupWithCache({"a", "b"}, PrefixOptions())),
       ElementsAre("a", "b"));
-  EXPECT_THAT(storage.probe_sizes(), ElementsAre(4));
+  // Chunk 0 probes "a" (2 shards); Chunk 1 ramps to batch_size and probes "b".
+  EXPECT_THAT(storage.probe_sizes(), ElementsAre(2, 2));
   EXPECT_THAT(storage.cached_keys(),
               UnorderedElementsAre("a/pp-1/pcp-1/tp0", "a/pp-1/pcp-1/tp1",
                                    "b/pp-1/pcp-1/tp0", "b/pp-1/pcp-1/tp1"));

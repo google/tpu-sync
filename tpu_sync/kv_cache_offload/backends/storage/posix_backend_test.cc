@@ -2279,7 +2279,8 @@ TEST_F(MetadataCacheTest, CachedHitSkipsStorageProbe) {
   for (const char* hash : {"a", "b", "c"}) env.CreateBlock(hash);
 
   EXPECT_EQ(env.LookupCount({"a", "b", "c"}), 3);
-  EXPECT_EQ(env.backend->batch_calls(), 1);
+  // Chunk 0 probes the first block {"a"}, then Chunk 1 probes {"b", "c"}.
+  EXPECT_EQ(env.backend->batch_calls(), 2);
   EXPECT_EQ(env.store->metadata_cache_size(), 3);
 
   env.backend->ResetCounts();
@@ -2663,8 +2664,9 @@ TEST_F(MetadataCacheTest, PrefixMergesCacheAndStorage) {
     EXPECT_EQ(block.raiden_id.job_replica_id, "shared");
     EXPECT_EQ(block.raiden_id.data_name, "posix");
   }
-  // Only the cache misses ("b", "d") were probed, in one batch.
-  EXPECT_EQ(env.backend->batch_calls(), 1);
+  // Only the cache misses ("b", "d") were probed: Chunk 0 probes "b", then
+  // Chunk 1 probes "d".
+  EXPECT_EQ(env.backend->batch_calls(), 2);
   EXPECT_EQ(env.backend->probed_keys(), 2);
 }
 
@@ -2683,20 +2685,37 @@ TEST_F(MetadataCacheTest, ColdLookupProbesOnlyUntilFirstMissingChunk) {
   env.CreateBlock(hashes[0]);
   env.CreateBlock(hashes[1]);
 
+  // Chunk 0 probes block_0 (hit), then Chunk 1 probes block_1..block_4 where
+  // block_2 is absent, so block_5..block_11 are never probed.
   EXPECT_EQ(env.LookupCount(hashes), 2);
+  EXPECT_EQ(env.backend->batch_calls(), 2);
+  EXPECT_EQ(env.backend->probed_keys(), 5);
+}
+
+TEST_F(MetadataCacheTest, ColdPrefixMissDoesNotProbeSubsequentBlocks) {
+  Env env = CreateEnv(Enabled(), /*batch_size=*/4);
+  env.CreateBlock("b");
+  env.CreateBlock("c");
+  // Chunk 0 probes only "a" (absent), so "b" and "c" are neither probed nor
+  // cached.
+  EXPECT_EQ(env.LookupCount({"a", "b", "c"}), 0);
   EXPECT_EQ(env.backend->batch_calls(), 1);
-  EXPECT_EQ(env.backend->probed_keys(), 4);
+  EXPECT_EQ(env.backend->probed_keys(), 1);
+  EXPECT_EQ(env.store->metadata_cache_size(), 0);
 }
 
 TEST_F(MetadataCacheTest, ConfirmedBlocksPastThePrefixAreCached) {
   Env env = CreateEnv(Enabled(), /*batch_size=*/4);
-  env.CreateBlock("b");
+  env.CreateBlock("a");
   env.CreateBlock("c");
-  EXPECT_EQ(env.LookupCount({"a", "b", "c"}), 0);
-  EXPECT_EQ(env.store->metadata_cache_size(), 2);
+  env.CreateBlock("d");
+  // Chunk 0 confirms "a", then Chunk 1 probes {"b", "c", "d"}; "b" breaks the
+  // prefix, while confirmed blocks "c" and "d" in that chunk are still cached.
+  EXPECT_EQ(env.LookupCount({"a", "b", "c", "d"}), 1);
+  EXPECT_EQ(env.store->metadata_cache_size(), 3);
 
   env.backend->ResetCounts();
-  EXPECT_EQ(env.LookupCount({"b", "c"}), 2);
+  EXPECT_EQ(env.LookupCount({"c", "d"}), 2);
   EXPECT_EQ(env.backend->batch_calls(), 0);
 }
 

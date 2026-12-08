@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -29,9 +30,10 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
-#include "tpu_sync/common/control_pipe/grpc_control_pipe.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
@@ -39,16 +41,13 @@
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_bundle_registry.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
 
 constexpr int kMaxPort = 65535;
-constexpr size_t kMaxStartTransferPayloadBytes = 64 * 1024;
-constexpr size_t kMaxPublishBundlesPayloadBytes = 1024 * 1024;
-constexpr size_t kMaxGetAvailablePeersPayloadBytes = 4 * 1024;
+constexpr size_t kMaxControlPayloadBytes = 100 * 1024 * 1024;
 constexpr int kMaxBundleIdsPerPublish = 65536;
 constexpr size_t kMaxEndpointLength = 1024;
 
@@ -84,12 +83,8 @@ HandleStartTransfer(const ::tpu_sync::proto::StartWeightTransferRequest& req) {
 }
 
 absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> HandlePublishBundles(
-    WeightBundleRegistry* registry,
+    WeightBundleRegistry* absl_nonnull registry,
     const ::tpu_sync::proto::PublishBundlesRequest& req) {
-  if (registry == nullptr) {
-    return absl::FailedPreconditionError(
-        "WeightBundleRegistry is not enabled on this host");
-  }
   ABSL_RETURN_IF_ERROR(registry->PublishBundles(
       req.uuid(), absl::MakeConstSpan(req.bundle_ids()), req.peer_endpoint()));
   return ::tpu_sync::proto::PublishBundlesResponse{};
@@ -97,12 +92,8 @@ absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> HandlePublishBundles(
 
 absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse>
 HandleGetAvailablePeers(
-    WeightBundleRegistry* registry,
+    WeightBundleRegistry* absl_nonnull registry,
     const ::tpu_sync::proto::GetAvailablePeersRequest& req) {
-  if (registry == nullptr) {
-    return absl::FailedPreconditionError(
-        "WeightBundleRegistry is not enabled on this host");
-  }
   ABSL_ASSIGN_OR_RETURN(
       std::vector<std::string> peers,
       registry->GetAvailablePeers(req.uuid(), req.bundle_id()));
@@ -114,17 +105,22 @@ HandleGetAvailablePeers(
   return resp;
 }
 
-std::unique_ptr<ControlPipeServer> MakeControlServer(
+absl::StatusOr<absl_nonnull std::unique_ptr<ControlPipe>> MakeControlPipe(
     const ControlPipeConfig& config,
     std::shared_ptr<GrpcCredentialFactory> credential_factory,
-    WeightBundleRegistry* bundle_registry) {
-  std::unique_ptr<ControlPipeServer> server =
-      (config.backend_type == ControlPipeBackendType::kGrpc &&
-       credential_factory != nullptr)
-          ? std::make_unique<GrpcControlPipeServer>(
-                config, std::move(credential_factory))
-          : CreateControlPipeServer(config);
-  ControlDispatcher& dispatcher = server->dispatcher();
+    WeightBundleRegistry* absl_nonnull bundle_registry) {
+  std::unique_ptr<ControlPipe> pipe;
+  if (config.backend_type == ControlPipeBackendType::kGrpc) {
+    ABSL_ASSIGN_OR_RETURN(
+        pipe, CreateGrpcControlPipe(config, std::move(credential_factory)));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(pipe,
+                          ControlPipe::Create(CreateControlPipeClient(config),
+                                              CreateControlPipeServer(config)));
+  }
+  ControlDispatcher& dispatcher = pipe->server()->dispatcher();
+  const size_t max_payload_bytes =
+      std::min(kMaxControlPayloadBytes, config.max_frame_bytes);
   dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest,
                              ::tpu_sync::proto::StartWeightTransferResponse>(
       [](const ControlContext& /*ctx*/,
@@ -132,8 +128,7 @@ std::unique_ptr<ControlPipeServer> MakeControlServer(
         return HandleStartTransfer(req);
       },
       HandlerOptions<::tpu_sync::proto::StartWeightTransferRequest>()
-          .WithMaxPayloadBytes(
-              std::min(kMaxStartTransferPayloadBytes, config.max_frame_bytes))
+          .WithMaxPayloadBytes(max_payload_bytes)
           .WithValidator(
               [](const ControlContext& /*ctx*/,
                  const ::tpu_sync::proto::StartWeightTransferRequest& req)
@@ -152,8 +147,7 @@ std::unique_ptr<ControlPipeServer> MakeControlServer(
         return HandlePublishBundles(bundle_registry, req);
       },
       HandlerOptions<::tpu_sync::proto::PublishBundlesRequest>()
-          .WithMaxPayloadBytes(
-              std::min(kMaxPublishBundlesPayloadBytes, config.max_frame_bytes))
+          .WithMaxPayloadBytes(max_payload_bytes)
           .WithValidator([](const ControlContext& /*ctx*/,
                             const ::tpu_sync::proto::PublishBundlesRequest& req)
                              -> absl::Status {
@@ -177,9 +171,8 @@ std::unique_ptr<ControlPipeServer> MakeControlServer(
         return HandleGetAvailablePeers(bundle_registry, req);
       },
       HandlerOptions<::tpu_sync::proto::GetAvailablePeersRequest>()
-          .WithMaxPayloadBytes(std::min(kMaxGetAvailablePeersPayloadBytes,
-                                        config.max_frame_bytes)));
-  return server;
+          .WithMaxPayloadBytes(max_payload_bytes));
+  return pipe;
 }
 
 }  // namespace
@@ -206,12 +199,20 @@ WeightTransferEngine::Create(HostBufferProvider host_buffer_provider,
         absl::StrCat("WeightTransferEngine control_port must be in [0, ",
                      kMaxPort, "], got ", options.control_port));
   }
+  auto bundle_registry = std::make_unique<WeightBundleRegistry>();
+  ABSL_ASSIGN_OR_RETURN(
+      absl_nonnull std::unique_ptr<ControlPipe> control_pipe,
+      MakeControlPipe(ResolveControlPipeConfig(options.control_pipe_config),
+                      options.credential_factory, bundle_registry.get()));
   return std::unique_ptr<WeightTransferEngine>(new WeightTransferEngine(
-      std::move(host_buffer_provider), std::move(options)));
+      std::move(host_buffer_provider), std::move(options),
+      std::move(bundle_registry), std::move(control_pipe)));
 }
 
 WeightTransferEngine::WeightTransferEngine(
-    HostBufferProvider host_buffer_provider, Options options)
+    HostBufferProvider host_buffer_provider, Options options,
+    absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
+    absl_nonnull std::unique_ptr<ControlPipe> control_pipe)
     : options_(std::move(options)),
       host_buffer_provider_(std::move(host_buffer_provider)),
       transport_client_(std::make_unique<GrpcTransportClient>(
@@ -221,20 +222,12 @@ WeightTransferEngine::WeightTransferEngine(
       transport_server_(std::make_unique<GrpcTransportServer>(
           transport_delegate_.get(), options_.server_config,
           options_.credential_factory)),
-      bundle_registry_(options_.enable_bundle_registry
-                           ? std::make_unique<WeightBundleRegistry>()
-                           : nullptr),
+      bundle_registry_(std::move(bundle_registry)),
       plan_cache_(std::make_unique<TransferPlanCache>()),
       session_manager_(std::make_unique<WeightTransferSessionManager>(
           transport_client_.get(), transport_delegate_.get(),
           host_buffer_provider_)),
-      controller_client_(options_.controller_client),
-      control_server_(
-          options_.enable_control_server
-              ? MakeControlServer(
-                    ResolveControlPipeConfig(options_.control_pipe_config),
-                    options_.credential_factory, bundle_registry_.get())
-              : nullptr) {}
+      control_pipe_(std::move(control_pipe)) {}
 
 WeightTransferEngine::~WeightTransferEngine() { Shutdown(); }
 
@@ -250,26 +243,21 @@ absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {
   }
   ABSL_ASSIGN_OR_RETURN(const int bound_data_port,
                         transport_server_->Start(options_.data_port));
-  int bound_control_port = 0;
-  if (control_server_ != nullptr) {
-    absl::StatusOr<int> control_port =
-        control_server_->Start(options_.control_port);
-    if (!control_port.ok()) {
-      transport_server_->Stop();
-      return control_port.status();
-    }
-    bound_control_port = *control_port;
+  absl::StatusOr<int> control_port =
+      control_pipe_->server()->Start(options_.control_port);
+  if (!control_port.ok()) {
+    transport_server_->Stop();
+    return control_port.status();
   }
   state_ = State::kStarted;
   return BoundPorts{.data_port = bound_data_port,
-                    .control_port = bound_control_port};
+                    .control_port = *control_port};
 }
 
 void WeightTransferEngine::Shutdown() {
-  std::unique_ptr<ControlPipeServer> control_server;
+  std::unique_ptr<ControlPipe> control_pipe;
   std::unique_ptr<WeightTransferSessionManager> session_manager;
   std::unique_ptr<TransferPlanCache> plan_cache;
-  std::shared_ptr<WeightTransferControllerClient> controller_client;
   std::unique_ptr<WeightBundleRegistry> bundle_registry;
   std::unique_ptr<GrpcTransportServer> transport_server;
   std::unique_ptr<WeightGrpcTransportDelegate> transport_delegate;
@@ -280,24 +268,20 @@ void WeightTransferEngine::Shutdown() {
       return;
     }
     state_ = State::kStopped;
-    control_server = std::move(control_server_);
+    control_pipe = std::move(control_pipe_);
     session_manager = std::move(session_manager_);
     plan_cache = std::move(plan_cache_);
-    controller_client = std::move(controller_client_);
     bundle_registry = std::move(bundle_registry_);
     transport_server = std::move(transport_server_);
     transport_delegate = std::move(transport_delegate_);
     transport_client = std::move(transport_client_);
   }
 
-  // 1. Stop control-plane ingress and drain in-flight RPC handlers while all
-  //    engine components remain alive.
-  if (control_server != nullptr) {
-    control_server->Stop();
-    control_server.reset();
-  }
-  // 2. Cancel and drain active sessions while data transport and controller
-  //    client remain alive.
+  // 1. Stop control-plane ingress and drain in-flight RPC handlers while
+  //    keeping the outbound ControlPipe client and all engine components alive.
+  control_pipe->server()->Stop();
+  // 2. Cancel and drain active sessions while data transport and outbound
+  //    ControlPipe client remain alive.
   session_manager.reset();
   // 3. Stop inbound data transport ingress and await active RPCs before
   //    destroying the delegate.
@@ -305,11 +289,9 @@ void WeightTransferEngine::Shutdown() {
     transport_server->Stop();
   }
   // 4. Clear registry and destroy remaining components in reverse order.
-  if (bundle_registry != nullptr) {
-    bundle_registry->Clear();
-  }
+  bundle_registry->Clear();
   plan_cache.reset();
-  controller_client.reset();
+  control_pipe.reset();
   bundle_registry.reset();
   transport_server.reset();
   transport_delegate.reset();

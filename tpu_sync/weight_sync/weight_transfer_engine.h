@@ -18,10 +18,11 @@
 #include <memory>
 #include <optional>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
-#include "tpu_sync/common/control_pipe/control_pipe_server.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
@@ -29,22 +30,20 @@
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_bundle_registry.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
 
 namespace tpu_raiden::weight_sync {
 
-// Single-host weight transfer engine owning data transport, control-plane
-// server, plan cache, optional bundle registry, controller client, and session
-// manager with explicit reverse-order teardown. Callers must not invoke methods
-// concurrently with Shutdown() or destruction.
+// Single-host weight transfer engine owning data transport, control pipe, plan
+// cache, bundle registry, and session manager with explicit reverse-order
+// teardown. Callers must not invoke methods concurrently with Shutdown() or
+// destruction.
 class WeightTransferEngine {
  public:
   using HostBufferProvider = WeightTransferSessionManager::HostBufferProvider;
 
   struct BoundPorts {
     int data_port = 0;
-    // 0 when Options::enable_control_server is false.
     int control_port = 0;
   };
 
@@ -57,21 +56,11 @@ class WeightTransferEngine {
     std::shared_ptr<GrpcCredentialFactory> credential_factory;
 
     // Control plane.
-    // Mounts a ControlPipeServer on this host for control-plane RPCs
-    // (StartTransfer, PublishBundles, GetAvailablePeers).
-    bool enable_control_server = true;
-    // Port to bind the control-plane server on when |enable_control_server| is
-    // true; 0 selects an ephemeral port.
+    // Port to bind the control-plane server on; 0 selects an ephemeral port.
     int control_port = 0;
     // Optional ControlPipeConfig override; when unset, defaults to gRPC without
     // legacy framing.
     std::optional<ControlPipeConfig> control_pipe_config;
-    // Default controller client for pull-mode peer discovery.
-    std::shared_ptr<WeightTransferControllerClient> controller_client;
-
-    // Host state.
-    // Mounts an in-memory WeightBundleRegistry on this host (Trainer nodes).
-    bool enable_bundle_registry = false;
   };
 
   // Creates an engine backed by |host_buffer_provider|.
@@ -87,8 +76,8 @@ class WeightTransferEngine {
   WeightTransferEngine(const WeightTransferEngine&) = delete;
   WeightTransferEngine& operator=(const WeightTransferEngine&) = delete;
 
-  // Starts the data transport server and (if enabled) the control-plane server,
-  // returning their bound ports.
+  // Starts the data transport server and the control-plane server, returning
+  // their bound ports.
   absl::StatusOr<BoundPorts> Start();
 
   // Idempotently stops control-plane ingress, cancels active sessions, stops
@@ -103,8 +92,10 @@ class WeightTransferEngine {
     kStopped,
   };
 
-  WeightTransferEngine(HostBufferProvider host_buffer_provider,
-                       Options options);
+  WeightTransferEngine(
+      HostBufferProvider host_buffer_provider, Options options,
+      absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
+      absl_nonnull std::unique_ptr<ControlPipe> control_pipe);
 
   const Options options_;
 
@@ -122,19 +113,17 @@ class WeightTransferEngine {
   std::unique_ptr<GrpcTransportServer> transport_server_ ABSL_GUARDED_BY(mu_);
 
   // Host state & sessions.
+  // Non-null until Shutdown() moves owned components out for teardown.
   std::unique_ptr<WeightBundleRegistry> bundle_registry_ ABSL_GUARDED_BY(mu_);
   std::unique_ptr<TransferPlanCache> plan_cache_ ABSL_GUARDED_BY(mu_);
   std::unique_ptr<WeightTransferSessionManager> session_manager_
       ABSL_GUARDED_BY(mu_);
 
   // Control plane.
-  // TODO(justinlu): Encapsulate controller_client_ and control_server_ in a
-  // single ControlPipe class (preserving two-phase teardown: stop inbound
-  // control server before draining sessions, destroy client after sessions
-  // drain).
-  std::shared_ptr<WeightTransferControllerClient> controller_client_
-      ABSL_GUARDED_BY(mu_);
-  std::unique_ptr<ControlPipeServer> control_server_ ABSL_GUARDED_BY(mu_);
+  // Non-null until Shutdown(). Shutdown() runs two-phase teardown: stop
+  // control_pipe_->server() before draining sessions, then destroy
+  // control_pipe_ after sessions drain.
+  std::unique_ptr<ControlPipe> control_pipe_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace tpu_raiden::weight_sync

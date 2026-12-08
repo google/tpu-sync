@@ -267,9 +267,13 @@ cc_test(
 
 cc_library(
     name = "control_pipe",
-    srcs = ["control_pipe_factory.cc"],
+    srcs = [
+        "control_pipe.cc",
+        "control_pipe_factory.cc",
+    ],
     hdrs = [
         "control_dispatcher.h",
+        "control_pipe.h",
         "control_pipe_client.h",
         "control_pipe_server.h",
         "control_pipe_types.h",
@@ -287,6 +291,7 @@ cc_library(
         ":grpc_control_pipe",
         ":tcp_control_pipe",
         ":zmq_control_pipe",
+        "//tpu_sync/platform:grpc_credential_factory",
         "//tpu_sync/proto:control_pipe_cc_proto",
         "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/base:core_headers",

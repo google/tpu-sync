@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -19,8 +21,10 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
@@ -1099,6 +1103,138 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<ControlPipeBackendType>& info) {
       return std::string(ControlPipeBackendTypeName(info.param));
     });
+
+TEST(ControlPipeTest, ControlPipeCreateValidatesArguments) {
+  ControlPipeConfig grpc_cfg;
+  grpc_cfg.backend_type = ControlPipeBackendType::kGrpc;
+  ControlPipeConfig tcp_cfg;
+  tcp_cfg.backend_type = ControlPipeBackendType::kTcp;
+
+  EXPECT_THAT(ControlPipe::Create(/*client=*/nullptr,
+                                  CreateControlPipeServer(grpc_cfg)),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ControlPipe::Create(CreateControlPipeClient(grpc_cfg),
+                                  /*server=*/nullptr),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(ControlPipe::Create(CreateControlPipeClient(tcp_cfg),
+                                  CreateControlPipeServer(grpc_cfg)),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       ::testing::HasSubstr("does not match")));
+}
+
+TEST(ControlPipeTest, CreateGrpcControlPipeValidatesConfig) {
+  {
+    ControlPipeConfig bad_zero;
+    bad_zero.max_frame_bytes = 0;
+    EXPECT_THAT(
+        CreateGrpcControlPipe(bad_zero),
+        ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                 ::testing::HasSubstr("max_frame_bytes")));
+  }
+  {
+    ControlPipeConfig bad_large;
+    bad_large.max_frame_bytes =
+        static_cast<size_t>(std::numeric_limits<int>::max()) + 1;
+    EXPECT_THAT(
+        CreateGrpcControlPipe(bad_large),
+        ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                 ::testing::HasSubstr("max_frame_bytes")));
+  }
+
+  // Default ControlPipeConfig{} has backend_type=kTcp; CreateGrpcControlPipe
+  // forces kGrpc.
+  absl::StatusOr<std::unique_ptr<ControlPipe>> pipe = CreateGrpcControlPipe();
+  ABSL_ASSERT_OK(pipe);
+  ASSERT_NE((*pipe)->client(), nullptr);
+  ASSERT_NE((*pipe)->server(), nullptr);
+  EXPECT_EQ((*pipe)->client()->backend_type(), ControlPipeBackendType::kGrpc);
+  EXPECT_EQ((*pipe)->server()->backend_type(), ControlPipeBackendType::kGrpc);
+}
+
+TEST(ControlPipeTest, CreateGrpcControlPipeRoundTripAndTwoPhaseTeardown) {
+  std::shared_ptr<GrpcCredentialFactory> creds = CreateGrpcCredentialFactory();
+  std::atomic<uint64_t> last_ack_on_b{0};
+  FakePeregrineService peregrine_service;
+  absl::StatusOr<std::unique_ptr<ControlPipe>> pipe_a =
+      CreateGrpcControlPipe(ControlPipeConfig{}, creds);
+  ABSL_ASSERT_OK(pipe_a);
+  absl::StatusOr<std::unique_ptr<ControlPipe>> pipe_b =
+      CreateGrpcControlPipe(ControlPipeConfig{}, creds);
+  ABSL_ASSERT_OK(pipe_b);
+
+  (*pipe_a)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<PullStreamRequest, PullStreamResponse>(
+          [](const ControlContext& /*ctx*/, const PullStreamRequest& req)
+              -> absl::StatusOr<PullStreamResponse> {
+            PullStreamResponse resp;
+            resp.set_status(0);
+            resp.set_data_port(req.consumer_data_port() + 1);
+            return resp;
+          });
+  (*pipe_b)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<PullStreamRequest, PullStreamResponse>(
+          [](const ControlContext& /*ctx*/, const PullStreamRequest& req)
+              -> absl::StatusOr<PullStreamResponse> {
+            PullStreamResponse resp;
+            resp.set_status(0);
+            resp.set_data_port(req.consumer_data_port() + 2);
+            return resp;
+          });
+  (*pipe_b)->server()->dispatcher().RegisterOneWayHandler<AckRequest>(
+      [&last_ack_on_b](const ControlContext& /*ctx*/, const AckRequest& req) {
+        last_ack_on_b.store(req.uuid());
+        return absl::OkStatus();
+      });
+
+  ABSL_ASSERT_OK((*pipe_b)->server()->RegisterGrpcService(&peregrine_service));
+
+  absl::StatusOr<int> port_a = (*pipe_a)->server()->Start(/*requested_port=*/0);
+  ABSL_ASSERT_OK(port_a);
+  EXPECT_EQ((*pipe_a)->server()->bound_port(), *port_a);
+
+  absl::StatusOr<int> port_b = (*pipe_b)->server()->Start(/*requested_port=*/0);
+  ABSL_ASSERT_OK(port_b);
+  EXPECT_EQ((*pipe_b)->server()->bound_port(), *port_b);
+
+  const std::string addr_a = absl::StrCat("127.0.0.1:", *port_a);
+  const std::string addr_b = absl::StrCat("127.0.0.1:", *port_b);
+
+  PullStreamRequest req;
+  req.set_uuid(100);
+  req.set_consumer_data_port(9000);
+  absl::StatusOr<PullStreamResponse> resp_from_b =
+      (*pipe_a)->client()->Call<PullStreamRequest, PullStreamResponse>(addr_b,
+                                                                       req);
+  ABSL_ASSERT_OK(resp_from_b);
+  EXPECT_EQ(resp_from_b->data_port(), 9002);
+
+  absl::StatusOr<PullStreamResponse> resp_from_a =
+      (*pipe_b)->client()->Call<PullStreamRequest, PullStreamResponse>(addr_a,
+                                                                       req);
+  ABSL_ASSERT_OK(resp_from_a);
+  EXPECT_EQ(resp_from_a->data_port(), 9001);
+
+  AckRequest ack_req;
+  ack_req.set_uuid(4242);
+  ABSL_EXPECT_OK((*pipe_a)->client()->SendOneWay(addr_b, ack_req));
+  EXPECT_EQ(last_ack_on_b.load(), 4242);
+
+  // Two-phase teardown: stopping pipe_a's inbound server keeps its outbound
+  // client alive to call pipe_b.
+  (*pipe_a)->server()->Stop();
+  req.set_consumer_data_port(9100);
+  absl::StatusOr<PullStreamResponse> resp_after_stop =
+      (*pipe_a)->client()->Call<PullStreamRequest, PullStreamResponse>(addr_b,
+                                                                       req);
+  ABSL_ASSERT_OK(resp_after_stop);
+  EXPECT_EQ(resp_after_stop->data_port(), 9102);
+
+  (*pipe_b)->server()->Stop();
+}
 
 }  // namespace
 }  // namespace tpu_raiden

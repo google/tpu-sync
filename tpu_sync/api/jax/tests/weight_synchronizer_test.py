@@ -761,6 +761,12 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
     self.assertGreater(m2["last_h2d_time_ms"], 0.0)
     self.assertEqual(m2["total_h2d_time_ms"], m2["last_h2d_time_ms"])
     self.assertGreater(m2["h2d_bandwidth_gbps"], 0.0)
+    self.assertGreater(m2["last_h2d_active_ms"], 0.0)
+    self.assertGreater(m2["last_h2d_span_ms"], 0.0)
+    self.assertGreater(m2["last_h2d_work_ms"], 0.0)
+    self.assertGreaterEqual(m2["last_h2d_work_ms"], m2["last_h2d_active_ms"])
+    self.assertGreaterEqual(m2["last_h2d_span_ms"], m2["last_h2d_active_ms"])
+    self.assertEqual(m2["last_h2h_recv_span_ms"], 0.0)
 
     ws.d2h()
     ws.h2d()
@@ -774,6 +780,10 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
     self.assertEqual(m_reset["d2h_call_count"], 0)
     self.assertEqual(m_reset["total_h2d_bytes"], 0)
     self.assertEqual(m_reset["total_h2d_time_ms"], 0.0)
+    self.assertEqual(m_reset["last_h2h_recv_span_ms"], 0.0)
+    self.assertEqual(m_reset["last_h2d_active_ms"], 0.0)
+    self.assertEqual(m_reset["last_h2d_span_ms"], 0.0)
+    self.assertEqual(m_reset["last_h2d_work_ms"], 0.0)
 
   def test_push_to_local_shard_when_global_shard_indices_collide(self):
     ws_source = WeightSynchronizer.test_only_create_cpu_instance(

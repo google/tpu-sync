@@ -16,6 +16,7 @@
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_SYNCHRONIZER_BASE_H_
 
 #include <atomic>
+#include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -133,6 +134,32 @@ struct WeightSyncMetrics {
   double last_delta_validate_ms = 0.0;
   double last_delta_apply_ms = 0.0;
   double last_delta_h2d_ms = 0.0;
+
+  // Receiver-side H2H network receive wall span (ms) of the most recent
+  // completed legacy transfer: first incoming slice/chunk read start to last
+  // incoming slice/chunk read end, prior to OnDataReceived draining
+  // (single-host monotonic clock; symmetric for FULL and DELTA rounds; 0.0
+  // when no transport span is recorded; not populated by session-based
+  // versioned receives).
+  double last_h2h_recv_span_ms = 0.0;
+  // Receiver-side H2D latency metrics (ms) of the most recent completed round,
+  // symmetric for FULL and DELTA rounds across all device-copied layers
+  // (dense + patched) under auto_h2d=true, explicit/hooked H2d(), and
+  // versioned H2d(version). Each layer's interval runs from its first shard's
+  // H2dShard() entry to its final shard's async copy completion, including
+  // host tiling and per-shard scratchpad wait when tiled at H2D time (so for
+  // sequentially scheduled layers sharing a scratchpad, `last_h2d_work_ms`
+  // includes waiting for the prior layer's copy to release the scratchpad):
+  // - last_h2d_active_ms: merged union of active live H2D windows (count
+  //   0->1 starts window, 1->0 accumulates duration; excludes inter-stage
+  //   network wait gaps and does not double-count concurrent layers).
+  // - last_h2d_span_ms: earliest H2D start to latest H2D completion wall
+  //   envelope.
+  // - last_h2d_work_ms: cumulative per-layer H2D duration sum across all
+  //   device-copied layers.
+  double last_h2d_active_ms = 0.0;
+  double last_h2d_span_ms = 0.0;
+  double last_h2d_work_ms = 0.0;
 };
 
 // Delta sync settings of one delta-encoded weight layer; see DeltaSyncOptions.
@@ -538,6 +565,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
 
   absl::Status OnLayerDataReceived(size_t layer_idx,
                                    uint64_t uuid = 0) override;
+  void OnTransferReceiveSpanRecorded(uint64_t uuid,
+                                     double recv_span_ms) override;
   absl::Status OnDataReceived(uint64_t uuid = 0) override;
 
   // Blocks until the transfer `uuid` (or, for 0, any transfer) has completed.
@@ -794,7 +823,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // validation fails, nothing has been modified. After an apply failure the
   // affected layers hold no known generation.
   absl::Status ApplyDeltaRound(uint64_t uuid,
-                               const std::vector<size_t>& received_layers)
+                               const std::vector<size_t>& received_layers,
+                               double h2h_recv_span_ms)
       ABSL_LOCKS_EXCLUDED(staging_state_mu_, buffer_holds_mu_);
   // Runs fn(0) ... fn(count - 1) on this thread and helper tasks queued on the
   // H2D pool, blocking until all queued helpers have run. Returns the first
@@ -892,6 +922,63 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     absl::Status conflict_status;
   };
 
+  // Immutable snapshot of per-round receiver-side H2D timings.
+  struct H2dRoundSnapshot {
+    double active_ms = 0.0;
+    double span_ms = 0.0;
+    double work_ms = 0.0;
+  };
+
+  // Per-round tracker of live per-layer H2D intervals (from H2dShard() entry
+  // to async copy completion; held via shared_ptr by async PjRtCopyFuture
+  // OnReady callbacks so it never dangles on abort or drain). Uses a
+  // single-host monotonic clock and exact absl::Duration under a leaf mutex so
+  // work >= active and span >= active always hold. Every EndLayer() call must
+  // match an earlier BeginLayer() call.
+  class H2dRoundTracker {
+   public:
+    std::chrono::steady_clock::time_point BeginLayer() ABSL_LOCKS_EXCLUDED(mu_);
+    void EndLayer(std::chrono::steady_clock::time_point start_time)
+        ABSL_LOCKS_EXCLUDED(mu_);
+    H2dRoundSnapshot Snapshot() const ABSL_LOCKS_EXCLUDED(mu_);
+
+   private:
+    mutable absl::Mutex mu_;
+    size_t active_layers_ ABSL_GUARDED_BY(mu_) = 0;
+    std::optional<std::chrono::steady_clock::time_point> min_start_
+        ABSL_GUARDED_BY(mu_);
+    std::optional<std::chrono::steady_clock::time_point> max_end_
+        ABSL_GUARDED_BY(mu_);
+    std::chrono::steady_clock::time_point active_window_start_
+        ABSL_GUARDED_BY(mu_){};
+    absl::Duration active_ ABSL_GUARDED_BY(mu_) = absl::ZeroDuration();
+    absl::Duration work_ ABSL_GUARDED_BY(mu_) = absl::ZeroDuration();
+  };
+
+  // Tracks a single layer's multi-shard H2D interval: begins on the first
+  // shard's H2dShard() entry and ends when the final shard's async copy future
+  // completes (before fulfilling the joined promise, ensuring happens-before
+  // with Await()). `tracker` must be non-null. Lock order: LayerH2dSpan::mu_
+  // before H2dRoundTracker::mu_.
+  class LayerH2dSpan {
+   public:
+    LayerH2dSpan(std::shared_ptr<H2dRoundTracker> tracker, size_t num_shards);
+    ~LayerH2dSpan();
+
+    void OnShardStart() ABSL_LOCKS_EXCLUDED(mu_);
+    void OnShardDone() ABSL_LOCKS_EXCLUDED(mu_);
+
+   private:
+    void FinishLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+    std::shared_ptr<H2dRoundTracker> tracker_;
+    absl::Mutex mu_;
+    size_t remaining_ ABSL_GUARDED_BY(mu_);
+    bool started_ ABSL_GUARDED_BY(mu_) = false;
+    bool finished_ ABSL_GUARDED_BY(mu_) = false;
+    std::chrono::steady_clock::time_point start_time_ ABSL_GUARDED_BY(mu_){};
+  };
+
   struct PendingH2dState {
     // Number of layers with a non-zero expected chunk count, set by
     // RegisterExpectedLayerChunksLocal. OnDataReceived waits until
@@ -918,6 +1005,11 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     absl::flat_hash_set<size_t> armed_layers;
     // Non-null for delta rounds; shared with per-layer overlapped apply tasks.
     std::shared_ptr<DeltaRoundRuntime> delta_runtime;
+    // Transport-recorded H2H receive wall span (ms), set before OnDataReceived.
+    std::optional<double> transport_recv_span_ms;
+    // Shared across all device-copied layers (dense + patched) of an
+    // auto_h2d=true round; created lazily in OnLayerDataReceived().
+    std::shared_ptr<H2dRoundTracker> h2d_tracker;
   };
 
   struct TakenPendingH2d {
@@ -927,6 +1019,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     absl::flat_hash_map<size_t, std::shared_ptr<LayerTileReady>> patch_applied;
     bool delta_round = false;
     std::shared_ptr<DeltaRoundRuntime> delta_runtime;
+    double h2h_recv_span_ms = 0.0;
+    std::shared_ptr<H2dRoundTracker> h2d_tracker;
   };
 
   // Checks whether `state.armed_layers` carries both a weight layer and its
@@ -947,7 +1041,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   absl::StatusOr<raiden::PjRtCopyFuture> ApplyDeltaPatchLayerOnArrival(
       size_t patch_layer_idx, uint64_t uuid,
       std::shared_ptr<DeltaRoundRuntime> runtime,
-      std::shared_ptr<LayerTileReady> patch_ready);
+      std::shared_ptr<LayerTileReady> patch_ready,
+      std::shared_ptr<H2dRoundTracker> h2d_tracker);
 
   // Clamps push tasks for delta patch layers to their active RDLT segment
   // bytes (trainer 1-segment or PRE_TILED relay N-segment strided v2) after
@@ -1035,8 +1130,15 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   absl::StatusOr<xla::Future<raiden::BufferHolder>> H2dShard(size_t layer_idx,
                                                              size_t shard_idx,
                                                              bool tile);
-  // Copies all shards of `layer_idx` to device via H2dShard().
-  absl::StatusOr<raiden::PjRtCopyFuture> H2dLayer(size_t layer_idx, bool tile);
+  // Starts H2dShard() and records its lifetime in `layer_span` (non-null).
+  absl::StatusOr<xla::Future<raiden::BufferHolder>> StartTimedH2dShard(
+      size_t layer_idx, size_t shard_idx, bool tile,
+      const std::shared_ptr<LayerH2dSpan>& layer_span);
+  // Copies all shards of `layer_idx` to device via H2dShard(), recording the
+  // layer interval in `h2d_tracker` (non-null).
+  absl::StatusOr<raiden::PjRtCopyFuture> H2dLayer(
+      size_t layer_idx, bool tile,
+      std::shared_ptr<H2dRoundTracker> h2d_tracker);
   // Starts the device-to-host copy of shard `shard_idx` of layer `layer_idx`
   // into its host staging buffer. If the shard has a tiled layout and
   // `skip_tiling` is false, copies into the shard's scratchpad and detiles into
@@ -1337,7 +1439,9 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Shards are tiled and copied concurrently on `shard_pool_`. If a layer of a
   // shard fails to start, the returned future fails only once the copies
   // already started for that shard have finished.
-  raiden::PjRtCopyFuture ScheduleH2dCopies(std::vector<bool> tile_layer);
+  raiden::PjRtCopyFuture ScheduleH2dCopies(
+      std::vector<bool> tile_layer,
+      std::shared_ptr<H2dRoundTracker> h2d_tracker);
 
   // Resolves the per-weight-layer tiling mask for H2d(), resetting tiling
   // metrics when no in-place tiling is active and waiting for any in-flight
@@ -1347,7 +1451,7 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
 
   // Updates H2D metrics and flushes telemetry after copies complete.
   void RecordH2dMetrics(uint64_t effective_uuid, absl::Time start_time,
-                        size_t h2d_bytes);
+                        size_t h2d_bytes, const H2dRoundSnapshot& h2d_snap);
 
   // Runs H2d() after argument validation and (when `staged` is non-null)
   // read-pin acquisition. When `staged` is non-null, awaits copy completion

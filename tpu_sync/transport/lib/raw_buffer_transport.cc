@@ -590,6 +590,27 @@ absl::Status RecvVForSession(
   }
   return absl::OkStatus();
 }
+
+void RecordChunkReceiveWindow(
+    RawProgress& prog, std::chrono::steady_clock::time_point recv_start,
+    std::chrono::steady_clock::time_point recv_end) {
+  if (!prog.first_recv_start.has_value() ||
+      recv_start < *prog.first_recv_start) {
+    prog.first_recv_start = recv_start;
+  }
+  if (!prog.last_recv_end.has_value() || recv_end > *prog.last_recv_end) {
+    prog.last_recv_end = recv_end;
+  }
+}
+
+std::optional<double> ComputeReceiveSpanMs(const RawProgress& prog) {
+  if (!prog.first_recv_start.has_value() || !prog.last_recv_end.has_value() ||
+      *prog.last_recv_end < *prog.first_recv_start) {
+    return std::nullopt;
+  }
+  return absl::ToDoubleMilliseconds(
+      absl::FromChrono(*prog.last_recv_end - *prog.first_recv_start));
+}
 }  // namespace
 
 RawBufferTransport::RawBufferTransport(
@@ -707,6 +728,8 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
     return absl::OkStatus();
 
   } else if (header.op == kOpBufferPush) {  // peer push request
+    const std::chrono::steady_clock::time_point recv_start =
+        std::chrono::steady_clock::now();
     const uint32_t dst_offset = header.remote_id;
     const uint32_t dst_shard_idx = header.local_id;
     const uint32_t size_bytes = header.count_or_size;
@@ -743,16 +766,20 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
     if (ABSL_PREDICT_FALSE(limiter != nullptr)) {
       limiter->Consume(size_bytes);
     }
+    const std::chrono::steady_clock::time_point recv_end =
+        std::chrono::steady_clock::now();
 
     const uint8_t ack = 1;
     ABSL_RETURN_IF_ERROR(WriteExact(client_fd, &ack, 1));
 
     bool trigger_h2d = false;
+    std::optional<double> recv_span_ms;
     std::vector<size_t> layers_to_trigger;
     if (header.uuid > 0) {
       absl::MutexLock lock(raw_progress_mu_);
       auto& prog = raw_progress_[header.uuid];
       prog.completed_chunks++;
+      RecordChunkReceiveWindow(prog, recv_start, recv_end);
       if (ABSL_PREDICT_FALSE(VLOG_IS_ON(1))) {
         prog.total_bytes += size_bytes;
         if (prog.first_chunk_time == absl::InfinitePast()) {
@@ -805,6 +832,7 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
                   << elapsed_since_first_chunk_ms
                   << " bytes=" << prog.total_bytes;
         }
+        recv_span_ms = ComputeReceiveSpanMs(prog);
         raw_progress_.erase(header.uuid);
         trigger_h2d = true;
         VLOG(1) << "Triggering H2D for uuid=" << header.uuid;
@@ -815,12 +843,18 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
       ABSL_RETURN_IF_ERROR(raw_delegate_->OnLayerDataReceived(l, header.uuid));
     }
     if (trigger_h2d) {
+      if (recv_span_ms.has_value()) {
+        raw_delegate_->OnTransferReceiveSpanRecorded(header.uuid,
+                                                     *recv_span_ms);
+      }
       ABSL_RETURN_IF_ERROR(raw_delegate_->OnDataReceived(header.uuid));
     }
 
     return absl::OkStatus();
 
   } else if (header.op == kOpBufferPushBatched) {  // peer batched push request
+    const std::chrono::steady_clock::time_point recv_start =
+        std::chrono::steady_clock::now();
     const uint32_t batch_size = header.count_or_size;
     static_assert(IOV_MAX == 1024);
     if (batch_size > IOV_MAX) {
@@ -1028,11 +1062,14 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
       return WriteExact(client_fd, &ack, 1);
     }
     ABSL_RETURN_IF_ERROR(op_status);
+    const std::chrono::steady_clock::time_point recv_end =
+        std::chrono::steady_clock::now();
 
     const uint8_t ack = 1;
     ABSL_RETURN_IF_ERROR(WriteExact(client_fd, &ack, 1));
 
     bool trigger_h2d = false;
+    std::optional<double> recv_span_ms;
     std::vector<size_t> layers_to_trigger;
     if (header.uuid > 0) {
       // Collapse the batch into a per-layer histogram *before* taking the
@@ -1049,6 +1086,9 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
       absl::MutexLock lock(raw_progress_mu_);
       auto& prog = raw_progress_[header.uuid];
       prog.completed_chunks += batch_size;
+      if (batch_size > 0) {
+        RecordChunkReceiveWindow(prog, recv_start, recv_end);
+      }
       if (ABSL_PREDICT_FALSE(VLOG_IS_ON(1))) {
         prog.total_bytes += total_bytes;
         if (prog.first_chunk_time == absl::InfinitePast()) {
@@ -1103,6 +1143,7 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
                   << elapsed_since_first_chunk_ms
                   << " bytes=" << prog.total_bytes;
         }
+        recv_span_ms = ComputeReceiveSpanMs(prog);
         raw_progress_.erase(header.uuid);
         trigger_h2d = true;
         VLOG(1) << "Triggering H2D for uuid=" << header.uuid;
@@ -1113,6 +1154,10 @@ absl::Status RawBufferTransport::ProcessPeerRequest(
       ABSL_RETURN_IF_ERROR(raw_delegate_->OnLayerDataReceived(l, header.uuid));
     }
     if (trigger_h2d) {
+      if (recv_span_ms.has_value()) {
+        raw_delegate_->OnTransferReceiveSpanRecorded(header.uuid,
+                                                     *recv_span_ms);
+      }
       ABSL_RETURN_IF_ERROR(raw_delegate_->OnDataReceived(header.uuid));
     }
 
@@ -1453,6 +1498,7 @@ absl::Status RawBufferTransport::RegisterExpectedChunks(
   }
 
   bool trigger_h2d = false;
+  std::optional<double> recv_span_ms;
   {
     absl::MutexLock lock(raw_progress_mu_);
     auto& prog = raw_progress_[uuid];
@@ -1484,6 +1530,7 @@ absl::Status RawBufferTransport::RegisterExpectedChunks(
                 << elapsed_since_first_chunk_ms
                 << " bytes=" << prog.total_bytes;
       }
+      recv_span_ms = ComputeReceiveSpanMs(prog);
       raw_progress_.erase(uuid);
       trigger_h2d = true;
       VLOG(1) << "RegisterExpectedChunks triggering H2D for uuid=" << uuid;
@@ -1491,6 +1538,9 @@ absl::Status RawBufferTransport::RegisterExpectedChunks(
   }
 
   if (trigger_h2d) {
+    if (recv_span_ms.has_value()) {
+      raw_delegate_->OnTransferReceiveSpanRecorded(uuid, *recv_span_ms);
+    }
     ABSL_RETURN_IF_ERROR(raw_delegate_->OnDataReceived(uuid));
   }
 

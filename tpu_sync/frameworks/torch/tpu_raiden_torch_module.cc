@@ -969,7 +969,16 @@ NB_MODULE(_tpu_raiden_torch, m) {
       .def_ro("last_delta_apply_ms",
               &tpu_raiden::weight_sync::WeightSyncMetrics::last_delta_apply_ms)
       .def_ro("last_delta_h2d_ms",
-              &tpu_raiden::weight_sync::WeightSyncMetrics::last_delta_h2d_ms);
+              &tpu_raiden::weight_sync::WeightSyncMetrics::last_delta_h2d_ms)
+      .def_ro(
+          "last_h2h_recv_span_ms",
+          &tpu_raiden::weight_sync::WeightSyncMetrics::last_h2h_recv_span_ms)
+      .def_ro("last_h2d_active_ms",
+              &tpu_raiden::weight_sync::WeightSyncMetrics::last_h2d_active_ms)
+      .def_ro("last_h2d_span_ms",
+              &tpu_raiden::weight_sync::WeightSyncMetrics::last_h2d_span_ms)
+      .def_ro("last_h2d_work_ms",
+              &tpu_raiden::weight_sync::WeightSyncMetrics::last_h2d_work_ms);
 
   // =========================================================================
   // 4. Bind KVCacheStore

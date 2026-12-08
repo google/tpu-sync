@@ -70,6 +70,7 @@
 #include "grpcpp/support/channel_arguments.h"
 #include "peregrine/src/api/v1/conn_util.h"
 #include "peregrine/src/api/v1/psp/psp.h"
+#include "peregrine/src/api/v1/rate_limiter.h"
 #include "peregrine/src/api/v1/socket_util.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/fault_injection/fault_injector.h"
@@ -197,11 +198,28 @@ class RawMockDelegate : public RawBufferTransportDelegate {
     return absl::Span<const uint8_t>(buffer_);
   }
 
+  struct ReceiveEvent {
+    enum class Kind { kSpan, kData };
+    Kind kind;
+    uint64_t uuid = 0;
+    std::optional<double> span_ms;
+  };
+
+  void OnTransferReceiveSpanRecorded(uint64_t uuid,
+                                     double recv_span_ms) override {
+    absl::MutexLock lock(mu_);
+    receive_events_.push_back(
+        {ReceiveEvent::Kind::kSpan, uuid, recv_span_ms});
+  }
+
   absl::Status OnDataReceived(uint64_t uuid = 0) override {
     std::function<void(uint64_t)> cb;
     {
       absl::MutexLock lock(mu_);
       on_data_received_called_ = true;
+      ++data_event_count_;
+      receive_events_.push_back(
+          {ReceiveEvent::Kind::kData, uuid, std::nullopt});
       cb = on_data_received_callback_;
     }
     if (cb) {
@@ -274,10 +292,31 @@ class RawMockDelegate : public RawBufferTransportDelegate {
     return mu_.AwaitWithTimeout(absl::Condition(&received), timeout);
   }
 
+  bool WaitForDataEventCount(size_t count, absl::Duration timeout) const {
+    const auto reached = [this, count]() ABSL_SHARED_LOCKS_REQUIRED(mu_) {
+      return data_event_count_ >= count;
+    };
+    absl::MutexLock lock(mu_);
+    return mu_.AwaitWithTimeout(absl::Condition(&reached), timeout);
+  }
+
+  std::vector<ReceiveEvent> receive_events() const {
+    absl::MutexLock lock(mu_);
+    return receive_events_;
+  }
+
+  void ClearReceiveEvents() {
+    absl::MutexLock lock(mu_);
+    receive_events_.clear();
+    data_event_count_ = 0;
+  }
+
  private:
   std::vector<uint8_t> buffer_;
   mutable absl::Mutex mu_;
   bool on_data_received_called_ ABSL_GUARDED_BY(mu_) = false;
+  size_t data_event_count_ ABSL_GUARDED_BY(mu_) = 0;
+  std::vector<ReceiveEvent> receive_events_ ABSL_GUARDED_BY(mu_);
   std::function<void(uint64_t)> on_data_received_callback_ ABSL_GUARDED_BY(mu_);
   std::vector<size_t> layer_triggers_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<grpc::Channel> default_channel_ ABSL_GUARDED_BY(mu_);
@@ -1858,6 +1897,89 @@ TEST_P(RawBufferTransportTest, ReadStallTimeoutFailsPushHeldPastIt) {
 
   EXPECT_FALSE(dst.WaitForDataReceived(kQuiesceDelay));
   EXPECT_THAT(dst.DataSpan(), Each(Eq(0)));
+}
+
+TEST_P(RawBufferTransportTest, RecordsTransferReceiveSpanBeforeOnDataReceived) {
+  constexpr size_t kChunkBytes = 256;
+  // 10240 B/s enforces a deterministic ~25 ms ingress sleep per 256-byte push.
+  constexpr uint64_t kIngressBytesPerSec = kChunkBytes * 40;
+  constexpr double kMinExpectedSpanMs = 15.0;
+
+  RawMockDelegate src(kChunkBytes);
+  std::fill(src.DataSpan().begin(), src.DataSpan().end(), 0x5A);
+  RawMockDelegate dst(kChunkBytes);
+  RawBufferTransport src_transport(&src, kLocalPort);
+  auto dst_transport = std::make_unique<RawBufferTransport>(&dst, kLocalPort);
+  BindControlChannels(&src_transport, &src, dst_transport.get(), &dst);
+  auto ingress_limiter =
+      std::make_shared<peregrine::v1::TestOnlyRateLimiter>(kIngressBytesPerSec);
+  dst_transport->SetTestOnlyRateLimiters(/*egress=*/nullptr, ingress_limiter);
+  const std::string dst_addr = GetIpPort(*dst_transport);
+
+  auto expect_span_then_data = [&](uint64_t expected_uuid) {
+    const std::vector<RawMockDelegate::ReceiveEvent> events =
+        dst.receive_events();
+    ASSERT_THAT(events, SizeIs(2));
+    EXPECT_EQ(events[0].kind, RawMockDelegate::ReceiveEvent::Kind::kSpan);
+    EXPECT_EQ(events[0].uuid, expected_uuid);
+    ASSERT_TRUE(events[0].span_ms.has_value());
+    EXPECT_GE(*events[0].span_ms, kMinExpectedSpanMs);
+    EXPECT_EQ(events[1].kind, RawMockDelegate::ReceiveEvent::Kind::kData);
+    EXPECT_EQ(events[1].uuid, expected_uuid);
+  };
+
+  // 1. op-5 single push (single layer).
+  constexpr uint64_t kOp5Uuid = 5001;
+  ABSL_ASSERT_OK(dst_transport->RegisterExpectedChunks(kOp5Uuid, 1));
+  TF_ASSERT_OK_AND_ASSIGN(
+      BufferRequest op5_req,
+      BuildBufferRequest(kBufferId, kDstShardIdx, /*offset_bytes=*/0,
+                         src.data(), kChunkBytes, kOp5Uuid, kOpBufferPush));
+  ABSL_ASSERT_OK(src_transport.ProcessSocketBufferPush(dst_addr, op5_req));
+  ASSERT_TRUE(dst.WaitForDataEventCount(1, kNotificationTimeout));
+  expect_span_then_data(kOp5Uuid);
+
+  // 2. op-7 single-layer batched push.
+  dst.ClearReceiveEvents();
+  constexpr uint64_t kOp7Uuid = 5002;
+  ABSL_ASSERT_OK(dst_transport->RegisterExpectedChunks(kOp7Uuid, 1));
+  const std::vector<BufferPushTask> op7_tasks = {{
+      .peer = dst_addr,
+      .buffer_id = kBufferId,
+      .dst_shard_idx = kDstShardIdx,
+      .data_ptr = src.data(),
+      .size_bytes = kChunkBytes,
+  }};
+  ABSL_ASSERT_OK(
+      src_transport.PushBuffers(op7_tasks, /*parallelism=*/1, kOp7Uuid));
+  ASSERT_TRUE(dst.WaitForDataEventCount(1, kNotificationTimeout));
+  expect_span_then_data(kOp7Uuid);
+
+  // 3. Late-armed RegisterExpectedChunks (push completes before arming).
+  // Wait for the per-layer callback so `raw_progress_` is committed before
+  // RegisterExpectedChunks() runs synchronously on this thread.
+  dst.ClearReceiveEvents();
+  constexpr uint64_t kLateUuid = 5003;
+  ABSL_ASSERT_OK(
+      dst_transport->RegisterExpectedLayerChunks(kLateUuid, {{kBufferId, 1}}));
+  ABSL_ASSERT_OK(
+      src_transport.PushBuffers(op7_tasks, /*parallelism=*/1, kLateUuid));
+  ASSERT_TRUE(dst.WaitForLayerTriggers(1, kNotificationTimeout));
+  EXPECT_THAT(dst.receive_events(), IsEmpty());
+  ABSL_ASSERT_OK(dst_transport->RegisterExpectedChunks(kLateUuid, 1));
+  expect_span_then_data(kLateUuid);
+
+  // 4. uuid == 0 emits neither span nor data completion events.
+  dst.ClearReceiveEvents();
+  TF_ASSERT_OK_AND_ASSIGN(
+      BufferRequest zero_op5_req,
+      BuildBufferRequest(kBufferId, kDstShardIdx, /*offset_bytes=*/0,
+                         src.data(), kChunkBytes, /*uuid=*/0, kOpBufferPush));
+  ABSL_ASSERT_OK(src_transport.ProcessSocketBufferPush(dst_addr, zero_op5_req));
+  ABSL_ASSERT_OK(
+      src_transport.PushBuffers(op7_tasks, /*parallelism=*/1, /*uuid=*/0));
+  dst_transport.reset();
+  EXPECT_THAT(dst.receive_events(), IsEmpty());
 }
 
 INSTANTIATE_TEST_SUITE_P(

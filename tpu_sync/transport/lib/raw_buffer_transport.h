@@ -18,6 +18,7 @@
 #include <sys/uio.h>
 
 #include <atomic>
+#include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -59,6 +60,8 @@ struct RawProgress {
   absl::flat_hash_set<size_t> triggered_layers;
   absl::Time arm_time = absl::InfinitePast();
   absl::Time first_chunk_time = absl::InfinitePast();
+  std::optional<std::chrono::steady_clock::time_point> first_recv_start;
+  std::optional<std::chrono::steady_clock::time_point> last_recv_end;
   uint64_t total_bytes = 0;
 };
 

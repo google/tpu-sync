@@ -42,7 +42,14 @@ def metrics_to_dict(m: Any) -> dict[str, float | int]:
     (summed across patched layers, not wall-clock span, since layers overlap
     with each other and network receive); with `auto_h2d=False`, validate and
     apply report the round's wall-clock phase spans and `last_delta_h2d_ms` is
-    0.0 (H2D runs via explicit `h2d()`).
+    0.0 (H2D runs via explicit `h2d()`). `last_h2h_recv_span_ms` reports the
+    receiver's single-host monotonic network receive wall span (first chunk
+    read start to last chunk read end for legacy transfers; 0.0 when no
+    transport span is recorded), and `last_h2d_{active,span,work}_ms` report
+    merged active union, wall envelope, and cumulative per-layer H2D times
+    (from `H2dShard()` entry to async copy completion, including host tiling
+    and per-shard scratchpad wait when tiled at H2D time) symmetrically across
+    FULL and DELTA rounds.
   """
   return {
       "last_d2h_time_ms": m.last_d2h_time_ms,
@@ -75,6 +82,10 @@ def metrics_to_dict(m: Any) -> dict[str, float | int]:
       "last_delta_validate_ms": m.last_delta_validate_ms,
       "last_delta_apply_ms": m.last_delta_apply_ms,
       "last_delta_h2d_ms": m.last_delta_h2d_ms,
+      "last_h2h_recv_span_ms": m.last_h2h_recv_span_ms,
+      "last_h2d_active_ms": m.last_h2d_active_ms,
+      "last_h2d_span_ms": m.last_h2d_span_ms,
+      "last_h2d_work_ms": m.last_h2d_work_ms,
       "d2h_bandwidth_gbps": _bandwidth_gbps(
           m.last_d2h_bytes, m.last_d2h_time_ms
       ),

@@ -361,6 +361,7 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@peregrine//peregrine/src/api/v1:conn_util",
         "@peregrine//peregrine/src/api/v1:psp",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
         "@peregrine//peregrine/src/api/v1:socket_util",
         "@xla//xla/tsl/concurrency:future",
     ],

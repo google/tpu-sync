@@ -69,6 +69,15 @@ class RawBufferTransportDelegate {
     return absl::OkStatus();
   }
 
+  // Called immediately before OnDataReceived(uuid) on the thread that triggers
+  // completion (the connection worker or the RegisterExpectedChunks caller when
+  // armed late), with no transport lock held. Invoked only for non-session
+  // pushes with `uuid != 0` that completed at least one chunk, reporting the
+  // single-host monotonic wall span in milliseconds from the first incoming
+  // chunk read start to the last incoming chunk read end.
+  virtual void OnTransferReceiveSpanRecorded(uint64_t uuid,
+                                             double recv_span_ms) {}
+
   // Returns the session for a known `uuid` (non-zero); the session may not
   // accept pushes yet or any more, and the transport checks TryBeginOp() before
   // writing any payload byte. A delegate may also return another error besides

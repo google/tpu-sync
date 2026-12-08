@@ -727,3 +727,37 @@ cc_test(
         "@xla//xla/tsl/concurrency:future",
     ],
 )
+
+cc_library(
+    name = "weight_bundle_registry",
+    srcs = ["weight_bundle_registry.cc"],
+    hdrs = ["weight_bundle_registry.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/random",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:optional",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "weight_bundle_registry_test",
+    srcs = ["weight_bundle_registry_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_bundle_registry",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

@@ -206,3 +206,14 @@ cc_grpc_library(
     visibility = ["//visibility:public"],
     deps = [":grpc_transport_service_cc_proto"],
 )
+
+proto_library(
+    name = "weight_transfer_service_proto",
+    srcs = ["weight_transfer_service.proto"],
+)
+
+cc_proto_library(
+    name = "weight_transfer_service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_service_proto"],
+)

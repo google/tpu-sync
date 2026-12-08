@@ -1,0 +1,63 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package tpu_sync.proto;
+
+// Control-plane messages for distributed weight transfers, dispatched over the
+// control pipe by full protobuf message name.
+
+// Transfer execution mode requested on a participant host.
+enum WeightTransferMode {
+  WEIGHT_TRANSFER_MODE_UNSPECIFIED = 0;
+  WEIGHT_TRANSFER_MODE_PUSH_SEND = 1;
+  WEIGHT_TRANSFER_MODE_PULL_SEND = 2;
+  WEIGHT_TRANSFER_MODE_PUSH_RECEIVE = 3;
+  WEIGHT_TRANSFER_MODE_PULL_RECEIVE = 4;
+}
+
+// Coordinator -> Trainer/Sampler: starts a weight transfer on the host engine.
+message StartWeightTransferRequest {
+  uint64 uuid = 1;
+  uint64 plan_id = 2;
+  WeightTransferMode mode = 3;
+  // Registry host control endpoint (used in pull mode).
+  string controller_address = 4;
+  // Optional bundle subset for send/relay; empty selects all bundles in plan.
+  repeated uint64 bundle_ids = 5;
+  // Transfer deadline in milliseconds; 0 means no deadline.
+  int64 timeout_ms = 6;
+}
+
+message StartWeightTransferResponse {}
+
+// Trainer / Relay Sampler -> Registry Host: publishes ready bundles.
+message PublishBundlesRequest {
+  uint64 uuid = 1;
+  repeated uint64 bundle_ids = 2;
+  string peer_endpoint = 3;
+}
+
+message PublishBundlesResponse {}
+
+// Sampler -> Registry Host: queries peers ready to serve a bundle.
+message GetAvailablePeersRequest {
+  uint64 uuid = 1;
+  uint64 bundle_id = 2;
+}
+
+message GetAvailablePeersResponse {
+  repeated string peer_endpoints = 1;
+}

@@ -794,3 +794,48 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "weight_transfer_engine",
+    srcs = ["weight_transfer_engine.cc"],
+    hdrs = ["weight_transfer_engine.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":transfer_plan_cache",
+        ":weight_bundle_registry",
+        ":weight_grpc_transport_delegate",
+        ":weight_transfer_controller_client",
+        ":weight_transfer_session_manager",
+        "//tpu_sync/common/control_pipe",
+        "//tpu_sync/common/control_pipe:grpc_control_pipe",
+        "//tpu_sync/platform:grpc_credential_factory",
+        "//tpu_sync/proto:weight_transfer_service_cc_proto",
+        "//tpu_sync/weight_sync/lib:grpc_transport_client",
+        "//tpu_sync/weight_sync/lib:grpc_transport_service",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "weight_transfer_engine_test",
+    srcs = ["weight_transfer_engine_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_controller_client",
+        ":weight_transfer_engine",
+        "//tpu_sync/common/control_pipe",
+        "//tpu_sync/proto:weight_transfer_service_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

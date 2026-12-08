@@ -761,3 +761,36 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "transfer_plan_cache",
+    srcs = ["transfer_plan_cache.cc"],
+    hdrs = ["transfer_plan_cache.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_transfer_spec",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
+cc_test(
+    name = "transfer_plan_cache_test",
+    srcs = ["transfer_plan_cache_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":transfer_plan_cache",
+        ":weight_transfer_spec",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

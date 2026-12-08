@@ -317,6 +317,13 @@ struct RaidenBufferHandle {
     if (err) return PjrtErrorToStatusLocal(c_hold->c_api, err);
     return args.event;
   }
+
+  // Throwaway probe: reference `PJRT_ExternalDmaAccess` directly in the
+  // exported header to verify OSS XLA version compatibility.
+  absl::StatusOr<PJRT_ExternalDmaAccess> AcquireExternalDmaAccess() const {
+    return absl::UnimplementedError(
+        "PJRT external DMA access is not supported in this build.");
+  }
 };
 
 using BufferHoldAndAlias = RaidenBufferHandle;

@@ -43,21 +43,11 @@
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
+#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
-
-std::vector<std::string> ExtractEntryPeers(
-    const ::tpu_sync::rpc::ShardPushEntryProto& entry) {
-  if (!entry.dst_peers().empty()) {
-    return std::vector<std::string>(entry.dst_peers().begin(),
-                                    entry.dst_peers().end());
-  }
-  if (!entry.dst_peer().empty()) {
-    return {entry.dst_peer()};
-  }
-  return {};
-}
 
 absl::Status RecordLayerBatchLocked(
     uint64_t layer_idx,
@@ -81,27 +71,31 @@ absl::Status RecordLayerBatchLocked(
   return absl::OkStatus();
 }
 
-// Active weight receive session that pulls all model weight chunk batches
-// described by StartTransferRequest::shard_push_schedules via
+// Active weight receive session that pulls model weight chunk batches for a
+// bundle, resolving the bundle's source peer dynamically via
+// WeightTransferControllerClient::GetAvailablePeers() and pulling via
 // GrpcTransportClient::PullChunks().
 class PullReceiveSession final : public WeightReceiveSession {
  public:
   struct PullTask {
-    std::string peer;
+    uint64_t bundle_id = 0;
     uint64_t buffer_id = 0;
     uint32_t shard_id = 0;
     uint64_t chunk_batch_id = 0;
     absl::Span<uint8_t> dst_buffer;
   };
 
-  PullReceiveSession(GrpcTransportClient* client, uint64_t uuid,
-                     int max_concurrency, std::vector<PullTask> tasks,
+  PullReceiveSession(GrpcTransportClient* client,
+                     WeightTransferControllerClient* controller_client,
+                     uint64_t uuid, int max_concurrency,
+                     std::vector<PullTask> tasks,
                      absl::flat_hash_map<uint64_t, size_t> expected_per_layer,
                      WeightReceiveSessionOptions options)
       : WeightReceiveSession(uuid, std::move(expected_per_layer), tasks.size(),
                              options.deadline,
                              std::move(options.on_layer_received)),
         client_(client),
+        controller_client_(controller_client),
         tasks_(std::move(tasks)),
         max_concurrency_(max_concurrency) {}
 
@@ -155,6 +149,20 @@ class PullReceiveSession final : public WeightReceiveSession {
       }
 
       const PullTask& task = tasks_[task_idx];
+      if (deadline_ != std::chrono::steady_clock::time_point::max() &&
+          std::chrono::steady_clock::now() >= deadline_) {
+        Finish(absl::DeadlineExceededError(
+            "PullReceiveSession deadline exceeded before GetAvailablePeers"));
+        return;
+      }
+
+      absl::StatusOr<std::vector<std::string>> peers =
+          controller_client_->GetAvailablePeers(uuid_, task.bundle_id);
+      if (!peers.ok()) {
+        Finish(peers.status());
+        return;
+      }
+
       absl::Duration timeout = absl::ZeroDuration();
       if (deadline_ != std::chrono::steady_clock::time_point::max()) {
         auto now = std::chrono::steady_clock::now();
@@ -173,7 +181,7 @@ class PullReceiveSession final : public WeightReceiveSession {
       request.chunk_batch_id = task.chunk_batch_id;
 
       absl::Status pull_status =
-          client_->PullChunks(task.peer, request, task.dst_buffer, timeout);
+          client_->PullChunks((*peers)[0], request, task.dst_buffer, timeout);
       if (!pull_status.ok()) {
         Finish(pull_status);
         return;
@@ -194,6 +202,7 @@ class PullReceiveSession final : public WeightReceiveSession {
   }
 
   GrpcTransportClient* const client_;
+  WeightTransferControllerClient* const controller_client_;
   std::vector<PullTask> tasks_;
   const int max_concurrency_;
 
@@ -400,17 +409,35 @@ bool WeightReceiveSession::HasNoRemainingBatches() const {
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightReceiveSession::CreatePullReceiveSession(
     GrpcTransportClient* client,
-    const ::tpu_sync::rpc::StartTransferRequest& spec,
+    WeightTransferControllerClient* controller_client,
+    const std::vector<WeightTransferSpec>& specs,
     HostBufferProvider host_buffer_provider,
     WeightReceiveSessionOptions options) {
   if (client == nullptr) {
     return absl::InvalidArgumentError(
         "PullReceiveSession requires a non-null GrpcTransportClient");
   }
+  if (controller_client == nullptr) {
+    return absl::InvalidArgumentError(
+        "PullReceiveSession requires a non-null "
+        "WeightTransferControllerClient");
+  }
   if (!host_buffer_provider) {
     return absl::InvalidArgumentError(
         "PullReceiveSession requires a non-empty HostBufferProvider");
   }
+  if (specs.empty()) {
+    return absl::InvalidArgumentError(
+        "PullReceiveSession requires at least one WeightTransferSpec");
+  }
+  // TODO(justinlu): Support multiple bundles in WeightReceiveSession.
+  if (specs.size() > 1) {
+    return absl::UnimplementedError(
+        "Multiple bundles are not yet supported in PullReceiveSession");
+  }
+
+  const uint64_t bundle_id = specs[0].bundle_id;
+  const ::tpu_sync::rpc::StartTransferRequest& spec = specs[0].request;
   if (spec.uuid() < 0) {
     return absl::InvalidArgumentError(absl::StrCat(
         "StartTransferRequest uuid must be non-negative, got ", spec.uuid()));
@@ -427,7 +454,7 @@ WeightReceiveSession::CreatePullReceiveSession(
   }
   std::sort(src_shards.begin(), src_shards.end());
 
-  using TaskKey = std::tuple<std::string, uint64_t, uint32_t, uint64_t>;
+  using TaskKey = std::tuple<uint64_t, uint32_t, uint64_t>;
   absl::flat_hash_set<TaskKey> seen_tasks;
   std::vector<PullReceiveSession::PullTask> tasks;
   absl::flat_hash_map<uint64_t, size_t> expected_per_layer;
@@ -446,50 +473,49 @@ WeightReceiveSession::CreatePullReceiveSession(
         return absl::InvalidArgumentError(
             absl::StrCat("Negative dst_shard_idx ", entry.dst_shard_idx()));
       }
-      std::vector<std::string> peers = ExtractEntryPeers(entry);
-      if (peers.empty()) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("ShardPushEntryProto for src_shard=", src_shard_idx,
-                         " entry[", i, "] has no peers"));
-      }
       const uint64_t buffer_id = static_cast<uint64_t>(layer_idx);
       const uint32_t shard_id = static_cast<uint32_t>(entry.dst_shard_idx());
       const uint64_t chunk_batch_id = static_cast<uint64_t>(src_shard_idx);
 
-      for (const std::string& peer : peers) {
-        if (peer.empty()) {
-          return absl::InvalidArgumentError(
-              absl::StrCat("ShardPushEntryProto for src_shard=", src_shard_idx,
-                           " entry[", i, "] has empty peer"));
-        }
-        TaskKey key{peer, buffer_id, shard_id, chunk_batch_id};
-        if (!seen_tasks.insert(key).second) {
-          continue;
-        }
-        ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> dst_buffer,
-                              host_buffer_provider(buffer_id, shard_id));
-        tasks.push_back(PullReceiveSession::PullTask{
-            .peer = peer,
-            .buffer_id = buffer_id,
-            .shard_id = shard_id,
-            .chunk_batch_id = chunk_batch_id,
-            .dst_buffer = dst_buffer,
-        });
-        ++expected_per_layer[buffer_id];
+      TaskKey key{buffer_id, shard_id, chunk_batch_id};
+      if (!seen_tasks.insert(key).second) {
+        continue;
       }
+      ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> dst_buffer,
+                            host_buffer_provider(buffer_id, shard_id));
+      tasks.push_back(PullReceiveSession::PullTask{
+          .bundle_id = bundle_id,
+          .buffer_id = buffer_id,
+          .shard_id = shard_id,
+          .chunk_batch_id = chunk_batch_id,
+          .dst_buffer = dst_buffer,
+      });
+      ++expected_per_layer[buffer_id];
     }
   }
 
   const int max_concurrency = spec.parallelism() > 0 ? spec.parallelism() : 1;
   return std::make_shared<PullReceiveSession>(
-      client, static_cast<uint64_t>(spec.uuid()), max_concurrency,
-      std::move(tasks), std::move(expected_per_layer), std::move(options));
+      client, controller_client, static_cast<uint64_t>(spec.uuid()),
+      max_concurrency, std::move(tasks), std::move(expected_per_layer),
+      std::move(options));
 }
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightReceiveSession::CreatePushReceiveSession(
-    const ::tpu_sync::rpc::StartTransferRequest& spec,
+    const std::vector<WeightTransferSpec>& specs,
     WeightReceiveSessionOptions options) {
+  if (specs.empty()) {
+    return absl::InvalidArgumentError(
+        "PushReceiveSession requires at least one WeightTransferSpec");
+  }
+  // TODO(justinlu): Support multiple bundles in WeightReceiveSession.
+  if (specs.size() > 1) {
+    return absl::UnimplementedError(
+        "Multiple bundles are not yet supported in PushReceiveSession");
+  }
+
+  const ::tpu_sync::rpc::StartTransferRequest& spec = specs[0].request;
   if (spec.uuid() < 0) {
     return absl::InvalidArgumentError(absl::StrCat(
         "StartTransferRequest uuid must be non-negative, got ", spec.uuid()));

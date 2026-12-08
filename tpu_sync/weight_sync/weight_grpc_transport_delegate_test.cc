@@ -35,6 +35,8 @@
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
 #include "tpu_sync/weight_sync/weight_receive_session.h"
 #include "tpu_sync/weight_sync/weight_send_session.h"
+#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -47,6 +49,14 @@ using ::testing::Gt;
 using ::testing::UnorderedElementsAre;
 
 using BufferShardKey = std::pair<uint64_t, uint32_t>;
+
+std::vector<WeightTransferSpec> MakeSingleBundleSpecs(
+    ::tpu_sync::rpc::StartTransferRequest request) {
+  std::vector<WeightTransferSpec> specs;
+  specs.push_back(
+      WeightTransferSpec{.bundle_id = 0, .request = std::move(request)});
+  return specs;
+}
 
 TEST(WeightGrpcTransportDelegateTest, PushEndToEndWithServerAndSessions) {
   absl::Mutex buf_mu;
@@ -85,8 +95,8 @@ TEST(WeightGrpcTransportDelegateTest, PushEndToEndWithServerAndSessions) {
     return absl::OkStatus();
   };
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
-      WeightReceiveSession::CreatePushReceiveSession(recv_spec,
-                                                     std::move(recv_options));
+      WeightReceiveSession::CreatePushReceiveSession(
+          MakeSingleBundleSpecs(std::move(recv_spec)), std::move(recv_options));
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
       *std::move(recv_or);
@@ -209,9 +219,14 @@ TEST(WeightGrpcTransportDelegateTest, PullEndToEndWithServerAndSessions) {
       .mutable_entries(0)
       ->add_dst_peers(server.address());
 
+  std::vector<WeightTransferSpec> recv_specs =
+      MakeSingleBundleSpecs(std::move(recv_spec));
+  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
+      CreateStaticPeerControllerClient(/*uuid=*/202, recv_specs);
+  ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, recv_spec,
+          &client, controller->get(), recv_specs,
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); });
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
@@ -259,7 +274,8 @@ TEST(WeightGrpcTransportDelegateTest, RegistrationAndErrorHandling) {
   fail_spec.set_uuid(303);
   (*fail_spec.mutable_expected_layer_chunk_counts())[0] = 1;
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> fail_or =
-      WeightReceiveSession::CreatePushReceiveSession(fail_spec);
+      WeightReceiveSession::CreatePushReceiveSession(
+          MakeSingleBundleSpecs(std::move(fail_spec)));
   ASSERT_THAT(fail_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> fail_session =
       *std::move(fail_or);
@@ -324,7 +340,8 @@ TEST(WeightGrpcTransportDelegateTest,
     return absl::OkStatus();
   };
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session_or =
-      WeightReceiveSession::CreatePushReceiveSession(spec, std::move(options));
+      WeightReceiveSession::CreatePushReceiveSession(
+          MakeSingleBundleSpecs(std::move(spec)), std::move(options));
   ASSERT_THAT(session_or, IsOk());
   session = *std::move(session_or);
 

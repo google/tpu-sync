@@ -270,12 +270,44 @@ WeightTransferSessionManager::CreateSession(
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightTransferSessionManager::GetSession(uint64_t session_id) const {
-  return absl::UnimplementedError("GetSession is not yet implemented");
+  absl::MutexLock lock(mu_);
+  auto it = sessions_.find(session_id);
+  if (it == sessions_.end() || it->second->GetDoneFuture().IsReady()) {
+    return absl::NotFoundError(absl::StrCat(
+        "No active weight transfer session for session_id=", session_id));
+  }
+  return it->second;
 }
 
 absl::Status WeightTransferSessionManager::DeleteSession(
     uint64_t session_id, const absl::Status& status) {
-  return absl::UnimplementedError("DeleteSession is not yet implemented");
+  std::shared_ptr<::tpu_raiden::TransferSession> session;
+  {
+    absl::MutexLock lock(mu_);
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end()) {
+      return absl::NotFoundError(absl::StrCat(
+          "No active weight transfer session for session_id=", session_id));
+    }
+    session = it->second;
+  }
+
+  session->Finish(status);
+  session->GetDoneFuture().Await().IgnoreError();
+
+  absl::MutexLock lock(mu_);
+  auto it = sessions_.find(session_id);
+  if (it != sessions_.end() && it->second == session) {
+    UnregisterFromDelegateIfMatching(delegate_, active_transfer_uuid_, session);
+    if (active_receive_session_id_ == session_id) {
+      active_receive_session_id_.reset();
+    }
+    sessions_.erase(it);
+    if (sessions_.empty()) {
+      active_transfer_uuid_.reset();
+    }
+  }
+  return absl::OkStatus();
 }
 
 void WeightTransferSessionManager::ExpireTimedOutSessions() {

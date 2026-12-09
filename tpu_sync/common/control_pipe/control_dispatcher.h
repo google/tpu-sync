@@ -23,6 +23,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/meta/type_traits.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -93,12 +94,16 @@ class ControlDispatcher {
 
   // Registers a strongly-typed Protobuf request-response handler.
   // `message_type` defaults to `ReqProto::descriptor()->full_name()`.
-  template <typename ReqProto, typename RespProto>
-  void RegisterHandler(absl::AnyInvocable<absl::StatusOr<RespProto>(
-                           const ControlContext&, const ReqProto&) const>
-                           handler,
-                       HandlerOptions<ReqProto> options = {},
-                       absl::string_view custom_type_tag = "") {
+  // |RespProto| defaults to ControlRpcTraits<ReqProto>::Response when
+  // specialized, allowing callers to invoke RegisterHandler<ReqProto>(...).
+  template <typename ReqProto,
+            typename RespProto = typename ControlRpcTraits<ReqProto>::Response>
+  void RegisterHandler(
+      absl::AnyInvocable<absl::StatusOr<absl::type_identity_t<RespProto>>(
+          const ControlContext&, const ReqProto&) const>
+          handler,
+      HandlerOptions<ReqProto> options = {},
+      absl::string_view custom_type_tag = "") {
     std::string type_name =
         custom_type_tag.empty()
             ? std::string(ReqProto::descriptor()->full_name())

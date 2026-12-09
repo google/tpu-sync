@@ -36,6 +36,20 @@ enum class ControlPipeBackendType {
 
 using TaskExecutor = std::function<void(std::function<void()>)>;
 
+// Primary trait binding a request protobuf type to its default response
+// protobuf type. Specialize in domain headers to omit explicit RespProto
+// template arguments on ControlPipeClient::Call() and
+// ControlDispatcher::RegisterHandler():
+//
+//   namespace tpu_raiden {
+//   template <>
+//   struct ControlRpcTraits<MyRequest> {
+//     using Response = MyResponse;
+//   };
+//   }  // namespace tpu_raiden
+template <typename ReqProto>
+struct ControlRpcTraits;
+
 // Metadata passed to every registered request handler.
 struct ControlContext {
   // Remote client IP address or transport peer identifier.

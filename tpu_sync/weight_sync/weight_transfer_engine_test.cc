@@ -29,6 +29,7 @@
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -107,9 +108,7 @@ TEST(WeightTransferEngineTest, LifecycleStartAndShutdown) {
       CreateControlPipeClient(MakeControlConfig(ControlPipeBackendType::kGrpc));
   ::tpu_sync::proto::StartWeightTransferRequest req;
   req.set_uuid(1);
-  EXPECT_THAT((client->Call<::tpu_sync::proto::StartWeightTransferRequest,
-                            ::tpu_sync::proto::StartWeightTransferResponse>(
-                  LocalAddress(ports->control_port), req)),
+  EXPECT_THAT(client->Call(LocalAddress(ports->control_port), req),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   // Double Start() fails.
@@ -171,20 +170,14 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.add_bundle_ids(0);
     req.add_bundle_ids(1);
     req.set_peer_endpoint("trainer-0:8000");
-    EXPECT_THAT((client->Call<::tpu_sync::proto::PublishBundlesRequest,
-                              ::tpu_sync::proto::PublishBundlesResponse>(
-                    control_addr, req)),
-                IsOk());
+    EXPECT_THAT(client->Call(control_addr, req), IsOk());
   }
   {
     ::tpu_sync::proto::PublishBundlesRequest req;
     req.set_uuid(10);
     req.add_bundle_ids(0);
     req.set_peer_endpoint("sampler-1:8000");
-    EXPECT_THAT((client->Call<::tpu_sync::proto::PublishBundlesRequest,
-                              ::tpu_sync::proto::PublishBundlesResponse>(
-                    control_addr, req)),
-                IsOk());
+    EXPECT_THAT(client->Call(control_addr, req), IsOk());
   }
 
   {
@@ -192,9 +185,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(10);
     req.set_bundle_id(0);
     absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> resp =
-        client->Call<::tpu_sync::proto::GetAvailablePeersRequest,
-                     ::tpu_sync::proto::GetAvailablePeersResponse>(control_addr,
-                                                                   req);
+        client->Call(control_addr, req);
     ASSERT_THAT(resp, IsOk());
     EXPECT_THAT(resp->peer_endpoints(),
                 UnorderedElementsAre("trainer-0:8000", "sampler-1:8000"));
@@ -205,9 +196,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::GetAvailablePeersRequest req;
     req.set_uuid(10);
     req.set_bundle_id(99);
-    EXPECT_THAT((client->Call<::tpu_sync::proto::GetAvailablePeersRequest,
-                              ::tpu_sync::proto::GetAvailablePeersResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kNotFound));
   }
 
@@ -216,9 +205,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::PublishBundlesRequest req;
     req.set_uuid(10);
     req.add_bundle_ids(0);
-    EXPECT_THAT((client->Call<::tpu_sync::proto::PublishBundlesRequest,
-                              ::tpu_sync::proto::PublishBundlesResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -229,9 +216,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(10);
     req.add_bundle_ids(0);
     req.set_peer_endpoint(std::string(1025, 'a'));
-    EXPECT_THAT((client->Call<::tpu_sync::proto::PublishBundlesRequest,
-                              ::tpu_sync::proto::PublishBundlesResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
@@ -241,9 +226,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     for (uint64_t i = 0; i < 65537; ++i) {
       req.add_bundle_ids(i);
     }
-    EXPECT_THAT((client->Call<::tpu_sync::proto::PublishBundlesRequest,
-                              ::tpu_sync::proto::PublishBundlesResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -253,9 +236,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(11);
     req.add_bundle_ids(0);
     req.set_peer_endpoint("trainer-1:8000");
-    EXPECT_THAT((client->Call<::tpu_sync::proto::PublishBundlesRequest,
-                              ::tpu_sync::proto::PublishBundlesResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
   }
 
@@ -283,18 +264,14 @@ TEST_P(WeightTransferEngineControlPipeTest,
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
-    EXPECT_THAT((client->Call<::tpu_sync::proto::StartWeightTransferRequest,
-                              ::tpu_sync::proto::StartWeightTransferResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_mode(static_cast<::tpu_sync::proto::WeightTransferMode>(99));
-    EXPECT_THAT((client->Call<::tpu_sync::proto::StartWeightTransferRequest,
-                              ::tpu_sync::proto::StartWeightTransferResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
@@ -302,9 +279,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(1);
     req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE);
     req.set_controller_address(std::string(1025, 'a'));
-    EXPECT_THAT((client->Call<::tpu_sync::proto::StartWeightTransferRequest,
-                              ::tpu_sync::proto::StartWeightTransferResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
@@ -312,9 +287,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(1);
     req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE);
     req.set_timeout_ms(-5);
-    EXPECT_THAT((client->Call<::tpu_sync::proto::StartWeightTransferRequest,
-                              ::tpu_sync::proto::StartWeightTransferResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
@@ -322,9 +295,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(1);
     req.set_plan_id(42);
     req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE);
-    EXPECT_THAT((client->Call<::tpu_sync::proto::StartWeightTransferRequest,
-                              ::tpu_sync::proto::StartWeightTransferResponse>(
-                    control_addr, req)),
+    EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kUnimplemented));
   }
 

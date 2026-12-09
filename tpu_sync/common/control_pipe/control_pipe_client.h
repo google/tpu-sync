@@ -42,7 +42,10 @@ class ControlPipeClient {
       absl::Duration timeout) = 0;
 
   // Strongly-typed synchronous Request-Response RPC call.
-  template <typename ReqProto, typename RespProto>
+  // |RespProto| defaults to ControlRpcTraits<ReqProto>::Response when
+  // specialized, allowing callers to invoke Call(endpoint, request).
+  template <typename ReqProto,
+            typename RespProto = typename ControlRpcTraits<ReqProto>::Response>
   absl::StatusOr<RespProto> Call(absl::string_view endpoint,
                                  const ReqProto& request,
                                  absl::Duration timeout = absl::ZeroDuration(),

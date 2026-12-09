@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
+#include <type_traits>
 #include <utility>
 
 #include <gmock/gmock.h>
@@ -63,6 +64,12 @@
 #include "tpu_sync/rpc/raiden_service.pb.h"
 
 namespace tpu_raiden {
+
+template <>
+struct ControlRpcTraits<::tpu_raiden::control_plane::proto::PullStreamRequest> {
+  using Response = ::tpu_raiden::control_plane::proto::PullStreamResponse;
+};
+
 namespace {
 
 using ::peregrine::internal::control::PeregrineService;
@@ -1234,6 +1241,34 @@ TEST(ControlPipeTest, CreateGrpcControlPipeRoundTripAndTwoPhaseTeardown) {
   EXPECT_EQ(resp_after_stop->data_port(), 9102);
 
   (*pipe_b)->server()->Stop();
+}
+
+TEST(ControlPipeTest, RpcTraitsDeduceResponseTypeForCallAndRegisterHandler) {
+  absl::StatusOr<std::unique_ptr<ControlPipe>> pipe = CreateGrpcControlPipe();
+  ABSL_ASSERT_OK(pipe);
+
+  (*pipe)->server()->dispatcher().RegisterHandler<PullStreamRequest>(
+      [](const ControlContext& /*ctx*/,
+         const PullStreamRequest& req) -> absl::StatusOr<PullStreamResponse> {
+        PullStreamResponse resp;
+        resp.set_status(0);
+        resp.set_data_port(req.consumer_data_port() + 7);
+        return resp;
+      });
+
+  absl::StatusOr<int> port = (*pipe)->server()->Start(/*requested_port=*/0);
+  ABSL_ASSERT_OK(port);
+
+  PullStreamRequest req;
+  req.set_uuid(123);
+  req.set_consumer_data_port(8000);
+  auto resp = (*pipe)->client()->Call(absl::StrCat("127.0.0.1:", *port), req);
+  static_assert(
+      std::is_same_v<decltype(resp), absl::StatusOr<PullStreamResponse>>);
+  ABSL_ASSERT_OK(resp);
+  EXPECT_EQ(resp->data_port(), 8007);
+
+  (*pipe)->server()->Stop();
 }
 
 }  // namespace

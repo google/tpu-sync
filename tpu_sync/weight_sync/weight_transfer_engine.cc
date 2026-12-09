@@ -41,6 +41,7 @@
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_bundle_registry.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
 
 namespace tpu_raiden::weight_sync {
@@ -121,8 +122,7 @@ absl::StatusOr<absl_nonnull std::unique_ptr<ControlPipe>> MakeControlPipe(
   ControlDispatcher& dispatcher = pipe->server()->dispatcher();
   const size_t max_payload_bytes =
       std::min(kMaxControlPayloadBytes, config.max_frame_bytes);
-  dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest,
-                             ::tpu_sync::proto::StartWeightTransferResponse>(
+  dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
       [](const ControlContext& /*ctx*/,
          const ::tpu_sync::proto::StartWeightTransferRequest& req) {
         return HandleStartTransfer(req);
@@ -140,8 +140,7 @@ absl::StatusOr<absl_nonnull std::unique_ptr<ControlPipe>> MakeControlPipe(
                 }
                 return absl::OkStatus();
               }));
-  dispatcher.RegisterHandler<::tpu_sync::proto::PublishBundlesRequest,
-                             ::tpu_sync::proto::PublishBundlesResponse>(
+  dispatcher.RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
       [bundle_registry](const ControlContext& /*ctx*/,
                         const ::tpu_sync::proto::PublishBundlesRequest& req) {
         return HandlePublishBundles(bundle_registry, req);
@@ -163,8 +162,7 @@ absl::StatusOr<absl_nonnull std::unique_ptr<ControlPipe>> MakeControlPipe(
             }
             return absl::OkStatus();
           }));
-  dispatcher.RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest,
-                             ::tpu_sync::proto::GetAvailablePeersResponse>(
+  dispatcher.RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
       [bundle_registry](
           const ControlContext& /*ctx*/,
           const ::tpu_sync::proto::GetAvailablePeersRequest& req) {

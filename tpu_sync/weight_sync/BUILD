@@ -796,6 +796,16 @@ cc_test(
 )
 
 cc_library(
+    name = "weight_transfer_rpc_traits",
+    hdrs = ["weight_transfer_rpc_traits.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "//tpu_sync/common/control_pipe:control_pipe_types",
+        "//tpu_sync/proto:weight_transfer_service_cc_proto",
+    ],
+)
+
+cc_library(
     name = "weight_transfer_engine",
     srcs = ["weight_transfer_engine.cc"],
     hdrs = ["weight_transfer_engine.h"],
@@ -804,6 +814,7 @@ cc_library(
         ":transfer_plan_cache",
         ":weight_bundle_registry",
         ":weight_grpc_transport_delegate",
+        ":weight_transfer_rpc_traits",
         ":weight_transfer_session_manager",
         "//tpu_sync/common/control_pipe",
         "//tpu_sync/platform:grpc_credential_factory",
@@ -827,6 +838,7 @@ cc_test(
     features = ["-use_header_modules"],
     deps = [
         ":weight_transfer_engine",
+        ":weight_transfer_rpc_traits",
         "//tpu_sync/common/control_pipe",
         "//tpu_sync/proto:weight_transfer_service_cc_proto",
         "@com_google_absl//absl/status",

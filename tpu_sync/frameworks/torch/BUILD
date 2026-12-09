@@ -273,6 +273,7 @@ nanobind_extension(
         "//tpu_sync/kv_cache:kv_cache_manager_base",
         "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
         "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/telemetry/python:telemetry_binding",
         "//tpu_sync/transport:block_transport",
         "//tpu_sync/transport:peer_endpoint",
         "@com_google_absl//absl/status",

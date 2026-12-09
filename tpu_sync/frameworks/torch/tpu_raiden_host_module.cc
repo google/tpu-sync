@@ -35,6 +35,7 @@
 #include "tpu_sync/frameworks/torch/pool_layout_nanobind.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
+#include "tpu_sync/telemetry/python/telemetry_binding.h"
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/peer_endpoint.h"
 
@@ -338,6 +339,7 @@ NB_MODULE(_tpu_raiden_host, m) {
           },
           nb::arg("layer_idx"), nb::arg("block_id"), nb::arg("payload"));
   tpu_raiden::torch_bindings::BindPoolApi<HostRaidenFuture>(manager_cls);
+  tpu_raiden::telemetry::BindTelemetryApi(m);
 }
 
 }  // namespace tpu_raiden

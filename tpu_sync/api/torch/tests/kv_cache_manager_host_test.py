@@ -16,6 +16,7 @@
 
 import enum
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -386,6 +387,33 @@ class HostMemoryReadTest(unittest.TestCase):
     self.assertEqual(impl.calls[1], ("r", 8, [3], device))
     self.assertEqual(impl.calls[2], ("r", 7, "h", [1, 2], [5, 6], 1, host))
     self.assertEqual(impl.calls[3], ("r", 8, "h", [3], [9], 1, device))
+
+
+class HostTelemetryBindingTest(unittest.TestCase):
+
+  def tearDown(self):
+    super().tearDown()
+    kv_cache_manager._host_impl().configure_telemetry([])  # pylint: disable=protected-access
+
+  def test_host_module_exposes_telemetry_api_without_torch_tpu(self):
+    host = kv_cache_manager._host_impl()  # pylint: disable=protected-access
+    self.assertNotIn("torch_tpu", sys.modules)
+    self.assertTrue(hasattr(host, "MetricType"))
+    self.assertTrue(hasattr(host, "MetricMetadata"))
+    self.assertGreater(len(host.ALL_METRICS), 0)
+
+    host.configure_telemetry(["buffered"])
+    self.assertEqual(host.get_metric_metadata(), host.ALL_METRICS)
+
+    host.increment_counter("weight_sync_sent_bytes_total", 1024)
+    samples = host.get_and_reset_metric_samples()
+    self.assertEqual(
+        samples.get("tpu_raiden_weight_sync_sent_bytes_total"), [1024]
+    )
+    self.assertEqual(host.get_and_reset_metric_samples(), {})
+
+    host.configure_telemetry([])
+    self.assertEqual(host.get_metric_metadata(), [])
 
 
 if __name__ == "__main__":

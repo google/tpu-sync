@@ -234,6 +234,15 @@ PeregrineTransportAdapter::PeregrineTransportAdapter(
     std::unique_ptr<::peregrine::Transport> transport, int local_port)
     : transport_(std::move(transport)), local_port_(local_port) {}
 
+absl::Status PeregrineTransportAdapter::RegisterMemory(void* addr,
+                                                       size_t length) {
+  return transport_->RegisterMemory(addr, length);
+}
+
+absl::Status PeregrineTransportAdapter::UnregisterMemory(const void* addr) {
+  return transport_->UnregisterMemory(addr);
+}
+
 absl::StatusOr<Handle> PeregrineTransportAdapter::Post(
     absl::Span<const std::string> peers, absl::Span<const Request> requests,
     absl::Span<const int> /*src_block_ids*/,

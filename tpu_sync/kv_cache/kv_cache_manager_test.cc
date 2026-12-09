@@ -28,6 +28,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>  // NOLINT(build/c++11)
 #include <tuple>
@@ -40,6 +41,7 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/log/log.h"
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
@@ -52,6 +54,11 @@
 #include "absl/synchronization/notification.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "peregrine/src/api/transport.h"
+#include "peregrine/src/api/transport_metrics.h"
+#include "peregrine/src/api/transport_registry.h"
+#include "peregrine/src/api/transport_trace.h"
+#include "peregrine/src/api/transport_types.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/tsl/concurrency/future.h"
@@ -4900,6 +4907,249 @@ TEST(KVCacheManagerTest, RegistersStoragePluginOnHostMemoryThatIsNotShared) {
   cfg.parallelism.tp_size = 1;
   manager.RegisterKVBackends({cfg});
   EXPECT_NE(manager.GetKVBackend("mock_plugin"), nullptr);
+}
+
+struct RecordedRdmaCalls {
+  std::vector<std::pair<void*, size_t>> registered;
+  std::vector<const void*> unregistered;
+  // 1-based counter of `RegisterMemory()` calls on this transport; when
+  // `fail_on_register_attempt > 0`, that specific call returns
+  // `ResourceExhaustedError` (0 disables failure injection).
+  int register_attempts = 0;
+  int fail_on_register_attempt = 0;
+  absl::AnyInvocable<void(const void*)> on_unregister;
+};
+
+// Recording Peregrine RDMA transport injected via
+// `PEREGRINE_REGISTER_RDMA_TRANSPORT` to verify exact `RegisterMemory()` /
+// `UnregisterMemory()` call sequences, failure rollback, shared-pointer
+// deduplication, mirror reallocation recovery, and lock-free teardown.
+class RecordingRdmaTransport final : public ::peregrine::Transport {
+ public:
+  RecordingRdmaTransport(std::string endpoint, RecordedRdmaCalls* calls)
+      : endpoint_(std::move(endpoint)), calls_(calls) {}
+
+  std::string GetControlEndpoint() const override { return endpoint_; }
+
+  absl::StatusOr<::peregrine::Handle> Post(
+      std::string_view /*peer*/,
+      absl::Span<const ::peregrine::Request> /*reqs*/,
+      absl::AnyInvocable<void(::peregrine::Status)> /*on_complete*/,
+      const ::peregrine::Metadata& /*metadata*/) override {
+    return ::peregrine::Handle(1);
+  }
+
+  absl::StatusOr<::peregrine::Status> Poll(
+      ::peregrine::Handle /*handle*/) override {
+    return ::peregrine::Status::kSuccess;
+  }
+
+  absl::Status RegisterMemory(void* addr, size_t length) override {
+    ++calls_->register_attempts;
+    if (calls_->fail_on_register_attempt > 0 &&
+        calls_->register_attempts == calls_->fail_on_register_attempt) {
+      return absl::ResourceExhaustedError("injected MR limit");
+    }
+    calls_->registered.emplace_back(addr, length);
+    return absl::OkStatus();
+  }
+
+  absl::Status UnregisterMemory(const void* addr) override {
+    if (calls_->on_unregister != nullptr) {
+      calls_->on_unregister(addr);
+    }
+    calls_->unregistered.push_back(addr);
+    return absl::OkStatus();
+  }
+
+  ::peregrine::TransportMetrics GetTransportMetrics() const override {
+    return {};
+  }
+  void ConfigureTrace(const ::peregrine::TraceConfig& /*config*/) override {}
+  void ClearTrace() override {}
+  std::string ExportChromeTraceJson() const override { return "{}"; }
+
+ private:
+  std::string endpoint_;
+  RecordedRdmaCalls* calls_;
+};
+
+struct InjectedRdmaTransportState {
+  std::unique_ptr<::peregrine::Transport> next_transport;
+};
+
+InjectedRdmaTransportState& GetInjectedRdmaTransportState() {
+  static auto* state = new InjectedRdmaTransportState();
+  return *state;
+}
+
+std::unique_ptr<::peregrine::Transport> CreateInjectedRdmaTransport(
+    std::string_view /*endpoint*/, ::peregrine::Options /*options*/) {
+  return std::move(GetInjectedRdmaTransportState().next_transport);
+}
+
+PEREGRINE_REGISTER_RDMA_TRANSPORT(CreateInjectedRdmaTransport);
+
+// Verifies KVCacheManagerBase + RaidenManagerBase staging-buffer registration
+// lifecycle against an injected Peregrine RDMA transport: startup registration,
+// shared-pointer deduplication on SetExternalHostPointers, re-registration on
+// failed EnsureHostMirrorCovers reallocation, startup failure rollback, and
+// deadlock-free StopTransportServer teardown (callback re-acquiring
+// `server_init_mu_` via `ForgetPushProgress`).
+TEST(KVCacheManagerTest,
+     RdmaTransportRegistersDeduplicatesRollsBackAndRecoversMirrorRealloc) {
+  setenv("TPU_RAIDEN_ENABLE_PEREGRINE", "6", /*overwrite=*/1);
+  setenv("TPU_RAIDEN_PEREGRINE_TRANSPORT", "rdma", /*overwrite=*/1);
+  absl::Cleanup reset_env = [] {
+    unsetenv("TPU_RAIDEN_ENABLE_PEREGRINE");
+    unsetenv("TPU_RAIDEN_PEREGRINE_TRANSPORT");
+    GetInjectedRdmaTransportState().next_transport.reset();
+  };
+
+  // Phase 1: Startup registers every layer's host staging buffer with exact
+  // `(ptr, size)`.
+  bool fail_alloc = false;
+  auto custom_alloc =
+      [&fail_alloc](size_t size, const xla::PjRtDevice* /*device*/)
+      -> absl::StatusOr<HostBufferAllocation> {
+    if (fail_alloc) {
+      return absl::ResourceExhaustedError("injected mirror alloc failure");
+    }
+    auto storage = std::make_shared<std::vector<uint8_t>>(size, 0);
+    return HostBufferAllocation{
+        .ptr = storage->data(),
+        .size = size,
+        .owner = std::move(storage),
+    };
+  };
+
+  RecordedRdmaCalls calls;
+  GetInjectedRdmaTransportState().next_transport =
+      std::make_unique<RecordingRdmaTransport>("127.0.0.1:23456", &calls);
+
+  KVCacheManagerBase manager(
+      /*num_layers=*/2, /*num_shards=*/1, /*slice_byte_size=*/64,
+      /*local_port=*/std::nullopt, /*host_blocks_to_allocate=*/2,
+      /*parallelism=*/1, /*host_allocator=*/custom_alloc,
+      /*bind_ip=*/std::string("127.0.0.1"));
+  ASSERT_EQ(manager.peregrine_local_port(), 23456);
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer0_buf,
+                       manager.GetHostBuffer(0, 0));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> layer1_buf,
+                       manager.GetHostBuffer(1, 0));
+  EXPECT_THAT(
+      calls.registered,
+      ::testing::ElementsAre(::testing::Pair(layer0_buf.data(), 128),
+                             ::testing::Pair(layer1_buf.data(), 128)));
+
+  // Phase 2: Failed `EnsureHostMirrorCovers()` reallocation unregisters all
+  // layers and re-registers every surviving layer on early error exit instead
+  // of leaving untouched layers unregistered. Here, "device storage 1" is layer
+  // 1's simulated TPU HBM buffer (512 B) and its "host mirror" is layer 1's
+  // host-DRAM staging buffer initially allocated by the constructor (2 * 64 B =
+  // 128 B); registering a 512 B pool on storage 1 triggers mirror resizing
+  // (reallocating layer 1's host staging buffer from 128 B up to 512 B so it
+  // can hold the full 512 B pool).
+  {
+    struct MirrorGrowTestManager : public KVCacheManagerBase {
+      using KVCacheManagerBase::KVCacheManagerBase;
+      void SetDeviceSize(size_t layer_idx, size_t bytes) {
+        if (buffer_holds_.size() <= layer_idx) {
+          buffer_holds_.resize(layer_idx + 1);
+        }
+        buffer_holds_[layer_idx].physical_size = bytes;
+        major_dim_size_ = 1;
+        layers_[layer_idx].shards[0].device_size = bytes;
+      }
+    };
+    RecordedRdmaCalls mirror_calls;
+    GetInjectedRdmaTransportState().next_transport =
+        std::make_unique<RecordingRdmaTransport>("127.0.0.1:23458",
+                                                 &mirror_calls);
+    MirrorGrowTestManager mirror_manager(
+        /*num_layers=*/2, /*num_shards=*/1, /*slice_byte_size=*/64,
+        /*local_port=*/std::nullopt, /*host_blocks_to_allocate=*/2,
+        /*parallelism=*/1, /*host_allocator=*/custom_alloc,
+        /*bind_ip=*/std::string("127.0.0.1"));
+    mirror_manager.SetDeviceSize(/*layer_idx=*/1, /*bytes=*/512);
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> m_layer0,
+                         mirror_manager.GetHostBuffer(0, 0));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> m_layer1,
+                         mirror_manager.GetHostBuffer(1, 0));
+    ASSERT_THAT(mirror_calls.registered,
+                ::testing::ElementsAre(::testing::Pair(m_layer0.data(), 128),
+                                       ::testing::Pair(m_layer1.data(), 128)));
+    mirror_calls.registered.clear();
+    mirror_calls.unregistered.clear();
+
+    // Flip `fail_alloc` (captured by `custom_alloc`) so
+    // `EnsureHostMirrorCovers` hits its allocation-failure early-return path
+    // and triggers `reregister_on_early_exit`.
+    fail_alloc = true;
+    EXPECT_THAT(mirror_manager.RegisterPools(
+                    {DensePool("kind_a", /*storage_index=*/1,
+                               /*base_offset=*/0, /*stride=*/256,
+                               /*num_blocks=*/2)}),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+    // Re-enable allocations for Phase 5's constructor.
+    fail_alloc = false;
+    EXPECT_THAT(mirror_calls.unregistered,
+                ::testing::ElementsAre(m_layer1.data(), m_layer0.data()));
+    EXPECT_THAT(mirror_calls.registered,
+                ::testing::ElementsAre(::testing::Pair(m_layer0.data(), 128),
+                                       ::testing::Pair(m_layer1.data(), 128)));
+    mirror_manager.StopTransportServer();
+  }
+
+  // Phase 3: `SetExternalHostPointers()` unregisters previous slabs and
+  // deduplicates a shared pointer passed for both layers, registering the
+  // largest `host_size` (128 B, not 64 B) when sizes differ.
+  calls.registered.clear();
+  calls.unregistered.clear();
+  std::vector<uint8_t> shared_slab(128, 0x5A);
+  manager.SetExternalHostPointers({shared_slab.data(), shared_slab.data()},
+                                  {64, shared_slab.size()});
+  EXPECT_THAT(calls.unregistered,
+              ::testing::ElementsAre(layer1_buf.data(), layer0_buf.data()));
+  EXPECT_THAT(calls.registered,
+              ::testing::ElementsAre(
+                  ::testing::Pair(shared_slab.data(), shared_slab.size())));
+
+  // Phase 4: `StopTransportServer()` unregisters `shared_slab` without holding
+  // `server_init_mu_` (verified by re-entering `ForgetPushProgress`, which
+  // acquires `server_init_mu_`, directly inside `UnregisterMemory`).
+  calls.unregistered.clear();
+  bool reentered_server_init_mu = false;
+  calls.on_unregister = [&](const void*) {
+    manager.ForgetPushProgress(/*uuid=*/42);
+    reentered_server_init_mu = true;
+  };
+  manager.StopTransportServer();
+  EXPECT_TRUE(reentered_server_init_mu);
+  EXPECT_THAT(calls.unregistered,
+              ::testing::ElementsAre(shared_slab.data()));
+
+  // Phase 5: Startup registration rollback. Inject `ResourceExhaustedError` on
+  // the 2nd `RegisterMemory()` attempt (layer 1) while allowing attempt #1
+  // (layer 0) to succeed; `RegisterStagingHostBuffers()` must roll back layer 0
+  // before the constructor throws `std::runtime_error`. `failing_calls` lives
+  // on the test stack because the failed constructor destroys the transport.
+  RecordedRdmaCalls failing_calls;
+  failing_calls.fail_on_register_attempt = 2;
+  GetInjectedRdmaTransportState().next_transport =
+      std::make_unique<RecordingRdmaTransport>("127.0.0.1:23457",
+                                               &failing_calls);
+  EXPECT_THROW(
+      (KVCacheManagerBase(/*num_layers=*/2, /*num_shards=*/1,
+                          /*slice_byte_size=*/64, /*local_port=*/std::nullopt,
+                          /*host_blocks_to_allocate=*/2, /*parallelism=*/1,
+                          /*host_allocator=*/custom_alloc,
+                          /*bind_ip=*/std::string("127.0.0.1"))),
+      std::runtime_error);
+  // Only layer 0 succeeded (attempt #1), and rollback unregistered it.
+  ASSERT_THAT(failing_calls.registered, ::testing::SizeIs(1));
+  EXPECT_THAT(failing_calls.unregistered,
+              ::testing::ElementsAre(failing_calls.registered[0].first));
 }
 
 }  // namespace

@@ -82,6 +82,11 @@ class HostStagingStore final {
   // Resolves readiness for `buffer_id`, or all pending buffers when omitted.
   absl::Status MarkReady(std::optional<uint64_t> buffer_id = std::nullopt);
 
+  // Resolves all still-pending readiness futures with non-OK `status` without
+  // allocating fresh pending futures, so both current waiters and subsequent
+  // `GetDataReadyFuture` calls observe the failure until the next `Reset`.
+  absl::Status FailPending(const absl::Status& status);
+
  private:
   explicit HostStagingStore(std::vector<std::vector<BufferSlot>> buffers);
 

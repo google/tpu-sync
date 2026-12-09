@@ -25,6 +25,7 @@
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
+#include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
@@ -34,14 +35,12 @@
 
 namespace tpu_raiden::weight_sync {
 
-// Single-host weight transfer engine owning data transport, control pipe, plan
-// cache, bundle registry, and session manager with explicit reverse-order
-// teardown. Callers must not invoke methods concurrently with Shutdown() or
-// destruction.
+// Single-host weight transfer engine owning host staging, data transport,
+// control pipe, plan cache, bundle registry, and session manager with explicit
+// reverse-order teardown. Callers must not invoke methods concurrently with
+// Shutdown() or destruction.
 class WeightTransferEngine {
  public:
-  using HostBufferProvider = WeightTransferSessionManager::HostBufferProvider;
-
   struct BoundPorts {
     int data_port = 0;
     int control_port = 0;
@@ -63,26 +62,29 @@ class WeightTransferEngine {
     std::optional<ControlPipeConfig> control_pipe_config;
   };
 
-  // Creates an engine backed by |host_buffer_provider|.
-  // TODO(justinlu): Replace HostBufferProvider with engine-owned
-  // HostStagingStore once available.
+  // Creates an engine backed by non-null |host_staging|.
   static absl::StatusOr<std::unique_ptr<WeightTransferEngine>> Create(
-      HostBufferProvider host_buffer_provider);
+      std::shared_ptr<HostStagingStore> host_staging);
   static absl::StatusOr<std::unique_ptr<WeightTransferEngine>> Create(
-      HostBufferProvider host_buffer_provider, Options options);
+      std::shared_ptr<HostStagingStore> host_staging, Options options);
 
   ~WeightTransferEngine();
 
   WeightTransferEngine(const WeightTransferEngine&) = delete;
   WeightTransferEngine& operator=(const WeightTransferEngine&) = delete;
 
+  // Returns the host staging store backing this engine.
+  std::shared_ptr<HostStagingStore> host_staging() const {
+    return host_staging_;
+  }
+
   // Starts the data transport server and the control-plane server, returning
   // their bound ports.
   absl::StatusOr<BoundPorts> Start();
 
-  // Idempotently stops control-plane ingress, cancels active sessions, stops
-  // data transport ingress, clears the registry, and destroys owned components
-  // in reverse dependency order.
+  // Idempotently stops control-plane ingress, fails pending staging readiness
+  // futures, cancels active sessions, stops data transport ingress, clears the
+  // registry, and destroys owned components in reverse dependency order.
   void Shutdown();
 
  private:
@@ -93,14 +95,15 @@ class WeightTransferEngine {
   };
 
   WeightTransferEngine(
-      HostBufferProvider host_buffer_provider, Options options,
+      std::shared_ptr<HostStagingStore> host_staging, Options options,
       absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
       absl_nonnull std::unique_ptr<ControlPipe> control_pipe);
 
   const Options options_;
+  // Outlives all transport, session, and control-plane components.
+  const std::shared_ptr<HostStagingStore> host_staging_;
 
   // Explicit reverse-order teardown runs in Shutdown().
-  HostBufferProvider host_buffer_provider_;
   mutable absl::Mutex mu_;
   State state_ ABSL_GUARDED_BY(mu_) = State::kCreated;
 

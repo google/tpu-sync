@@ -17,24 +17,24 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <vector>
+#include <thread>  // NOLINT(build/c++11)
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
-#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/types/span.h"
+#include "xla/tsl/concurrency/future.h"
+#include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
+#include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
 
-using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::Gt;
 using ::testing::HasSubstr;
@@ -53,33 +53,30 @@ TEST(WeightTransferEngineTest, CreateValidatesArguments) {
   EXPECT_THAT(WeightTransferEngine::Create(nullptr),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
-  std::vector<uint8_t> buf(4, 0);
-  auto provider = [&](uint64_t,
-                      uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
-    return absl::MakeSpan(buf);
-  };
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({4}, 1));
   EXPECT_THAT(
       WeightTransferEngine::Create(
-          provider, WeightTransferEngine::Options{.data_port = -1}),
+          store, WeightTransferEngine::Options{.data_port = -1}),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("data_port")));
   EXPECT_THAT(
       WeightTransferEngine::Create(
-          provider, WeightTransferEngine::Options{.data_port = 65536}),
+          store, WeightTransferEngine::Options{.data_port = 65536}),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("data_port")));
   EXPECT_THAT(
       WeightTransferEngine::Create(
-          provider, WeightTransferEngine::Options{.control_port = -1}),
+          store, WeightTransferEngine::Options{.control_port = -1}),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("control_port")));
   EXPECT_THAT(
       WeightTransferEngine::Create(
-          provider, WeightTransferEngine::Options{.control_port = 65536}),
+          store, WeightTransferEngine::Options{.control_port = 65536}),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("control_port")));
 
   ControlPipeConfig invalid_grpc_config =
       MakeControlConfig(ControlPipeBackendType::kGrpc);
   invalid_grpc_config.max_frame_bytes = 0;
   EXPECT_THAT(WeightTransferEngine::Create(
-                  provider,
+                  store,
                   WeightTransferEngine::Options{
                       .control_pipe_config = invalid_grpc_config,
                   }),
@@ -88,58 +85,70 @@ TEST(WeightTransferEngineTest, CreateValidatesArguments) {
 }
 
 TEST(WeightTransferEngineTest, LifecycleStartAndShutdown) {
-  std::vector<uint8_t> buf(8, 0);
-  auto provider = [&](uint64_t,
-                      uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
-    return absl::MakeSpan(buf);
-  };
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({8}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> engine,
+                       WeightTransferEngine::Create(store));
+  EXPECT_EQ(engine->host_staging(), store);
 
-  absl::StatusOr<std::unique_ptr<WeightTransferEngine>> engine =
-      WeightTransferEngine::Create(provider);
-  ASSERT_THAT(engine, IsOk());
-
-  absl::StatusOr<WeightTransferEngine::BoundPorts> ports = (*engine)->Start();
-  ASSERT_THAT(ports, IsOk());
-  EXPECT_THAT(ports->data_port, Gt(0));
-  EXPECT_THAT(ports->control_port, Gt(0));
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+  EXPECT_THAT(ports.data_port, Gt(0));
+  EXPECT_THAT(ports.control_port, Gt(0));
 
   // Default control server uses gRPC.
   std::unique_ptr<ControlPipeClient> client =
       CreateControlPipeClient(MakeControlConfig(ControlPipeBackendType::kGrpc));
   ::tpu_sync::proto::StartWeightTransferRequest req;
   req.set_uuid(1);
-  EXPECT_THAT(client->Call(LocalAddress(ports->control_port), req),
+  EXPECT_THAT(client->Call(LocalAddress(ports.control_port), req),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   // Double Start() fails.
-  EXPECT_THAT((*engine)->Start(),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(engine->Start(), StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Shutdown is idempotent and prevents restart.
-  (*engine)->Shutdown();
-  (*engine)->Shutdown();
-  EXPECT_THAT((*engine)->Start(),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
+  engine->Shutdown();
+  engine->Shutdown();
+  EXPECT_THAT(engine->Start(), StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 TEST(WeightTransferEngineTest, DestructorShutsDownStartedAndUnstartedEngines) {
-  std::vector<uint8_t> buf(8, 0);
-  auto provider = [&](uint64_t,
-                      uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
-    return absl::MakeSpan(buf);
-  };
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({8}, 1));
 
   {
-    absl::StatusOr<std::unique_ptr<WeightTransferEngine>> unstarted =
-        WeightTransferEngine::Create(provider);
-    ASSERT_THAT(unstarted, IsOk());
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> unstarted,
+                         WeightTransferEngine::Create(store));
   }
   {
-    absl::StatusOr<std::unique_ptr<WeightTransferEngine>> started =
-        WeightTransferEngine::Create(provider);
-    ASSERT_THAT(started, IsOk());
-    ASSERT_THAT((*started)->Start(), IsOk());
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> started,
+                         WeightTransferEngine::Create(store));
+    ABSL_ASSERT_OK(started->Start());
   }
+}
+
+TEST(WeightTransferEngineTest, ShutdownFailsPendingStagingReadiness) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({8, 8}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> engine,
+                       WeightTransferEngine::Create(store));
+  ABSL_ASSERT_OK(engine->Start());
+
+  ABSL_ASSERT_OK(engine->host_staging()->MarkReady(0));
+  tsl::Future<> pending_layer = engine->host_staging()->GetDataReadyFuture(1);
+  EXPECT_FALSE(pending_layer.IsReady());
+
+  absl::Status waiter_status;
+  std::thread waiter([&]() { waiter_status = pending_layer.Await(); });
+
+  engine->Shutdown();
+  waiter.join();
+
+  EXPECT_THAT(waiter_status, StatusIs(absl::StatusCode::kCancelled));
+  ABSL_EXPECT_OK(engine->host_staging()->GetDataReadyFuture(0).Await());
+  tsl::Future<> after_shutdown = engine->host_staging()->GetDataReadyFuture(1);
+  EXPECT_TRUE(after_shutdown.IsReady());
+  EXPECT_THAT(after_shutdown.Await(), StatusIs(absl::StatusCode::kCancelled));
 }
 
 class WeightTransferEngineControlPipeTest
@@ -147,21 +156,16 @@ class WeightTransferEngineControlPipeTest
 
 TEST_P(WeightTransferEngineControlPipeTest,
        PublishBundlesAndGetAvailablePeers) {
-  std::vector<uint8_t> buf(8, 0);
-  auto provider = [&](uint64_t,
-                      uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
-    return absl::MakeSpan(buf);
-  };
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({8}, 1));
   ControlPipeConfig config = MakeControlConfig(GetParam());
-  absl::StatusOr<std::unique_ptr<WeightTransferEngine>> engine =
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          provider,
-          WeightTransferEngine::Options{.control_pipe_config = config});
-  ASSERT_THAT(engine, IsOk());
-  absl::StatusOr<WeightTransferEngine::BoundPorts> ports = (*engine)->Start();
-  ASSERT_THAT(ports, IsOk());
-  ASSERT_THAT(ports->control_port, Gt(0));
-  const std::string control_addr = LocalAddress(ports->control_port);
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+  ASSERT_THAT(ports.control_port, Gt(0));
+  const std::string control_addr = LocalAddress(ports.control_port);
   std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(config);
 
   {
@@ -170,24 +174,23 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.add_bundle_ids(0);
     req.add_bundle_ids(1);
     req.set_peer_endpoint("trainer-0:8000");
-    EXPECT_THAT(client->Call(control_addr, req), IsOk());
+    ABSL_EXPECT_OK(client->Call(control_addr, req));
   }
   {
     ::tpu_sync::proto::PublishBundlesRequest req;
     req.set_uuid(10);
     req.add_bundle_ids(0);
     req.set_peer_endpoint("sampler-1:8000");
-    EXPECT_THAT(client->Call(control_addr, req), IsOk());
+    ABSL_EXPECT_OK(client->Call(control_addr, req));
   }
 
   {
     ::tpu_sync::proto::GetAvailablePeersRequest req;
     req.set_uuid(10);
     req.set_bundle_id(0);
-    absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> resp =
-        client->Call(control_addr, req);
-    ASSERT_THAT(resp, IsOk());
-    EXPECT_THAT(resp->peer_endpoints(),
+    TF_ASSERT_OK_AND_ASSIGN(::tpu_sync::proto::GetAvailablePeersResponse resp,
+                         client->Call(control_addr, req));
+    EXPECT_THAT(resp.peer_endpoints(),
                 UnorderedElementsAre("trainer-0:8000", "sampler-1:8000"));
   }
 
@@ -240,25 +243,20 @@ TEST_P(WeightTransferEngineControlPipeTest,
                 StatusIs(absl::StatusCode::kFailedPrecondition));
   }
 
-  (*engine)->Shutdown();
+  engine->Shutdown();
 }
 
 TEST_P(WeightTransferEngineControlPipeTest,
        StartTransferValidatesAndReturnsUnimplemented) {
-  std::vector<uint8_t> buf(8, 0);
-  auto provider = [&](uint64_t,
-                      uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
-    return absl::MakeSpan(buf);
-  };
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({8}, 1));
   ControlPipeConfig config = MakeControlConfig(GetParam());
-  absl::StatusOr<std::unique_ptr<WeightTransferEngine>> engine =
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          provider,
-          WeightTransferEngine::Options{.control_pipe_config = config});
-  ASSERT_THAT(engine, IsOk());
-  absl::StatusOr<WeightTransferEngine::BoundPorts> ports = (*engine)->Start();
-  ASSERT_THAT(ports, IsOk());
-  const std::string control_addr = LocalAddress(ports->control_port);
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+  const std::string control_addr = LocalAddress(ports.control_port);
   std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(config);
 
   {
@@ -299,7 +297,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
                 StatusIs(absl::StatusCode::kUnimplemented));
   }
 
-  (*engine)->Shutdown();
+  engine->Shutdown();
 }
 
 INSTANTIATE_TEST_SUITE_P(

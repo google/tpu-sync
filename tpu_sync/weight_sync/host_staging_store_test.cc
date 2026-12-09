@@ -175,5 +175,41 @@ TEST(HostStagingStoreTest, ConcurrentReadinessSignaling) {
   EXPECT_EQ(seen_b1, 0x22);
 }
 
+TEST(HostStagingStoreTest, FailPendingResolvesUnsettledFuturesAndRejectsOk) {
+  auto store = MustOk(HostStagingStore::CreateAllocated({16, 16}, 1));
+  EXPECT_THAT(store->FailPending(absl::OkStatus()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  tsl::Future<> f0 = store->GetDataReadyFuture(0);
+  tsl::Future<> f1 = store->GetDataReadyFuture(1);
+  EXPECT_FALSE(f0.IsReady());
+  EXPECT_FALSE(f1.IsReady());
+
+  ABSL_ASSERT_OK(store->MarkReady(0));
+  EXPECT_TRUE(f0.IsReady());
+  EXPECT_FALSE(f1.IsReady());
+
+  absl::Status waiter_status;
+  std::thread waiter([&]() { waiter_status = f1.Await(); });
+
+  ABSL_ASSERT_OK(store->FailPending(absl::CancelledError("engine shut down")));
+  waiter.join();
+
+  EXPECT_THAT(waiter_status, StatusIs(absl::StatusCode::kCancelled));
+  // Already-ready buffers stay OK; subsequent lookups of failed buffers stay
+  // settled with the failure instead of creating new pending futures.
+  ABSL_EXPECT_OK(store->GetDataReadyFuture(0).Await());
+  tsl::Future<> after_fail = store->GetDataReadyFuture(1);
+  EXPECT_TRUE(after_fail.IsReady());
+  EXPECT_THAT(after_fail.Await(), StatusIs(absl::StatusCode::kCancelled));
+
+  // A subsequent Reset restores fresh pending readiness for a new epoch.
+  store->Reset(/*uuid=*/99);
+  tsl::Future<> next_f1 = store->GetDataReadyFuture(1);
+  EXPECT_FALSE(next_f1.IsReady());
+  ABSL_ASSERT_OK(store->MarkReady(1));
+  ABSL_EXPECT_OK(next_f1.Await());
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync

@@ -26,7 +26,6 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
@@ -66,11 +65,12 @@ MakePendingReadiness(size_t num_buffers) {
   return {std::move(promises), std::move(futures)};
 }
 
-void CancelPendingPromises(std::vector<tsl::Promise<>> promises,
-                           absl::string_view reason) {
-  const absl::Status status = absl::CancelledError(reason);
+void ResolvePendingPromises(std::vector<tsl::Promise<>> promises,
+                            const absl::Status& status) {
   for (tsl::Promise<>& promise : promises) {
-    if (promise) promise.Set(status);
+    if (promise) {
+      promise.Set(status);
+    }
   }
 }
 
@@ -89,7 +89,8 @@ HostStagingStore::~HostStagingStore() {
     absl::MutexLock lock(mu_);
     pending = std::move(ready_promises_);
   }
-  CancelPendingPromises(std::move(pending), "HostStagingStore destroyed");
+  ResolvePendingPromises(std::move(pending),
+                         absl::CancelledError("HostStagingStore destroyed"));
 }
 
 absl::StatusOr<std::shared_ptr<HostStagingStore>>
@@ -176,7 +177,8 @@ void HostStagingStore::Reset(std::optional<uint64_t> uuid) {
     ready_promises_ = std::move(new_promises);
     ready_futures_ = std::move(new_futures);
   }
-  CancelPendingPromises(std::move(old_promises), "HostStagingStore reset");
+  ResolvePendingPromises(std::move(old_promises),
+                         absl::CancelledError("HostStagingStore reset"));
 }
 
 tsl::Future<> HostStagingStore::GetDataReadyFuture(uint64_t buffer_id) const {
@@ -211,7 +213,26 @@ absl::Status HostStagingStore::MarkReady(std::optional<uint64_t> buffer_id) {
       if (promise) pending.push_back(std::move(promise));
     }
   }
-  for (tsl::Promise<>& promise : pending) promise.Set(absl::OkStatus());
+  ResolvePendingPromises(std::move(pending), absl::OkStatus());
+  return absl::OkStatus();
+}
+
+absl::Status HostStagingStore::FailPending(const absl::Status& status) {
+  if (status.ok()) {
+    return absl::InvalidArgumentError(
+        "HostStagingStore::FailPending requires a non-OK status");
+  }
+  std::vector<tsl::Promise<>> pending;
+  {
+    absl::MutexLock lock(mu_);
+    pending.reserve(ready_promises_.size());
+    for (tsl::Promise<>& promise : ready_promises_) {
+      if (promise) {
+        pending.push_back(std::move(promise));
+      }
+    }
+  }
+  ResolvePendingPromises(std::move(pending), status);
   return absl::OkStatus();
 }
 

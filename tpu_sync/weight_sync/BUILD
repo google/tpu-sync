@@ -790,6 +790,7 @@ cc_library(
     hdrs = ["weight_transfer_engine.h"],
     features = ["-use_header_modules"],
     deps = [
+        ":host_staging_store",
         ":transfer_plan_cache",
         ":weight_bundle_registry",
         ":weight_grpc_transport_delegate",
@@ -816,15 +817,16 @@ cc_test(
     srcs = ["weight_transfer_engine_test.cc"],
     features = ["-use_header_modules"],
     deps = [
+        ":host_staging_store",
         ":weight_transfer_engine",
         ":weight_transfer_rpc_traits",
         "//tpu_sync/common/control_pipe",
         "//tpu_sync/proto:weight_transfer_service_cc_proto",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
+        "@xla//xla/tsl/platform:statusor",
     ],
 )

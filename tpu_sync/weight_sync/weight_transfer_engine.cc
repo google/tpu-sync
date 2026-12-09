@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -36,6 +37,7 @@
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
+#include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
@@ -77,8 +79,7 @@ HandleStartTransfer(const ::tpu_sync::proto::StartWeightTransferRequest& req) {
                      "non-negative, got ",
                      req.timeout_ms()));
   }
-  // TODO(justinlu): Wire StartTransfer into WeightTransferEngine once
-  // HostStagingStore lands.
+  // TODO(raiden-eng): Wire StartTransfer into WeightTransferEngine.
   return absl::UnimplementedError(
       "WeightTransferService::StartTransfer is not implemented yet");
 }
@@ -173,19 +174,28 @@ absl::StatusOr<absl_nonnull std::unique_ptr<ControlPipe>> MakeControlPipe(
   return pipe;
 }
 
+WeightTransferSessionManager::HostBufferProvider MakeHostBufferProvider(
+    std::shared_ptr<HostStagingStore> host_staging) {
+  return [store = std::move(host_staging)](
+             uint64_t buffer_id,
+             uint32_t shard_id) -> absl::StatusOr<absl::Span<uint8_t>> {
+    return store->GetMutableBuffer(buffer_id, shard_id);
+  };
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<WeightTransferEngine>>
-WeightTransferEngine::Create(HostBufferProvider host_buffer_provider) {
-  return Create(std::move(host_buffer_provider), Options{});
+WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging) {
+  return Create(std::move(host_staging), Options{});
 }
 
 absl::StatusOr<std::unique_ptr<WeightTransferEngine>>
-WeightTransferEngine::Create(HostBufferProvider host_buffer_provider,
+WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
                              Options options) {
-  if (!host_buffer_provider) {
+  if (host_staging == nullptr) {
     return absl::InvalidArgumentError(
-        "WeightTransferEngine host_buffer_provider must not be null");
+        "WeightTransferEngine host_staging must not be null");
   }
   if (options.data_port < 0 || options.data_port > kMaxPort) {
     return absl::InvalidArgumentError(
@@ -203,20 +213,20 @@ WeightTransferEngine::Create(HostBufferProvider host_buffer_provider,
       MakeControlPipe(ResolveControlPipeConfig(options.control_pipe_config),
                       options.credential_factory, bundle_registry.get()));
   return std::unique_ptr<WeightTransferEngine>(new WeightTransferEngine(
-      std::move(host_buffer_provider), std::move(options),
-      std::move(bundle_registry), std::move(control_pipe)));
+      std::move(host_staging), std::move(options), std::move(bundle_registry),
+      std::move(control_pipe)));
 }
 
 WeightTransferEngine::WeightTransferEngine(
-    HostBufferProvider host_buffer_provider, Options options,
+    std::shared_ptr<HostStagingStore> host_staging, Options options,
     absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
     absl_nonnull std::unique_ptr<ControlPipe> control_pipe)
     : options_(std::move(options)),
-      host_buffer_provider_(std::move(host_buffer_provider)),
+      host_staging_(std::move(host_staging)),
       transport_client_(std::make_unique<GrpcTransportClient>(
           options_.client_config, options_.credential_factory)),
-      transport_delegate_(
-          std::make_unique<WeightGrpcTransportDelegate>(host_buffer_provider_)),
+      transport_delegate_(std::make_unique<WeightGrpcTransportDelegate>(
+          MakeHostBufferProvider(host_staging_))),
       transport_server_(std::make_unique<GrpcTransportServer>(
           transport_delegate_.get(), options_.server_config,
           options_.credential_factory)),
@@ -225,7 +235,7 @@ WeightTransferEngine::WeightTransferEngine(
       plan_cache_(std::make_unique<TransferPlanCache>()),
       session_manager_(std::make_unique<WeightTransferSessionManager>(
           transport_client_.get(), transport_delegate_.get(),
-          host_buffer_provider_, control_pipe_.get())) {}
+          MakeHostBufferProvider(host_staging_), control_pipe_.get())) {}
 
 WeightTransferEngine::~WeightTransferEngine() { Shutdown(); }
 
@@ -278,15 +288,20 @@ void WeightTransferEngine::Shutdown() {
   // 1. Stop control-plane ingress and drain in-flight RPC handlers while
   //    keeping the outbound ControlPipe client and all engine components alive.
   control_pipe->server()->Stop();
-  // 2. Cancel and drain active sessions while data transport and outbound
+  // 2. Fail pending staging readiness futures so any active send worker or
+  //    suspended pull RPC wakes immediately before session/server teardown.
+  host_staging_
+      ->FailPending(absl::CancelledError("WeightTransferEngine shut down"))
+      .IgnoreError();
+  // 3. Cancel and drain active sessions while data transport and outbound
   //    ControlPipe client remain alive.
   session_manager.reset();
-  // 3. Stop inbound data transport ingress and await active RPCs before
+  // 4. Stop inbound data transport ingress and await active RPCs before
   //    destroying the delegate.
   if (transport_server != nullptr) {
     transport_server->Stop();
   }
-  // 4. Clear registry and destroy remaining components in reverse order.
+  // 5. Clear registry and destroy remaining components in reverse order.
   bundle_registry->Clear();
   plan_cache.reset();
   control_pipe.reset();

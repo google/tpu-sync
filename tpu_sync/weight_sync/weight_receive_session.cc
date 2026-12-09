@@ -34,16 +34,20 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -71,10 +75,30 @@ absl::Status RecordLayerBatchLocked(
   return absl::OkStatus();
 }
 
+// Queries |control_pipe| at |controller_address| for available source peers
+// serving (|uuid|, |bundle_id|).
+absl::StatusOr<std::vector<std::string>> GetAvailablePeers(
+    ControlPipe* control_pipe, absl::string_view controller_address,
+    uint64_t uuid, uint64_t bundle_id, absl::Duration timeout) {
+  ::tpu_sync::proto::GetAvailablePeersRequest peer_req;
+  peer_req.set_uuid(uuid);
+  peer_req.set_bundle_id(bundle_id);
+  ABSL_ASSIGN_OR_RETURN(
+      ::tpu_sync::proto::GetAvailablePeersResponse peer_resp,
+      control_pipe->client()->Call(controller_address, peer_req, timeout));
+  if (peer_resp.peer_endpoints().empty() ||
+      peer_resp.peer_endpoints(0).empty()) {
+    return absl::NotFoundError(
+        absl::StrCat("Controller returned no available peers for uuid=", uuid,
+                     ", bundle_id=", bundle_id));
+  }
+  return std::vector<std::string>(peer_resp.peer_endpoints().begin(),
+                                  peer_resp.peer_endpoints().end());
+}
+
 // Active weight receive session that pulls model weight chunk batches for a
-// bundle, resolving the bundle's source peer dynamically via
-// WeightTransferControllerClient::GetAvailablePeers() and pulling via
-// GrpcTransportClient::PullChunks().
+// bundle, resolving the bundle's source peer via ControlPipe::client()
+// (GetAvailablePeersRequest) and pulling via GrpcTransportClient::PullChunks().
 class PullReceiveSession final : public WeightReceiveSession {
  public:
   struct PullTask {
@@ -85,17 +109,16 @@ class PullReceiveSession final : public WeightReceiveSession {
     absl::Span<uint8_t> dst_buffer;
   };
 
-  PullReceiveSession(GrpcTransportClient* client,
-                     WeightTransferControllerClient* controller_client,
-                     uint64_t uuid, int max_concurrency,
-                     std::vector<PullTask> tasks,
+  PullReceiveSession(GrpcTransportClient* client, uint64_t uuid,
+                     int max_concurrency, std::vector<PullTask> tasks,
                      absl::flat_hash_map<uint64_t, size_t> expected_per_layer,
                      WeightReceiveSessionOptions options)
       : WeightReceiveSession(uuid, std::move(expected_per_layer), tasks.size(),
                              options.deadline,
                              std::move(options.on_layer_received)),
         client_(client),
-        controller_client_(controller_client),
+        control_pipe_(options.control_pipe),
+        controller_address_(std::move(options.controller_address)),
         tasks_(std::move(tasks)),
         max_concurrency_(max_concurrency) {}
 
@@ -149,17 +172,25 @@ class PullReceiveSession final : public WeightReceiveSession {
       }
 
       const PullTask& task = tasks_[task_idx];
-      if (deadline_ != std::chrono::steady_clock::time_point::max() &&
-          std::chrono::steady_clock::now() >= deadline_) {
-        Finish(absl::DeadlineExceededError(
-            "PullReceiveSession deadline exceeded before GetAvailablePeers"));
-        return;
+      absl::Duration peer_timeout = absl::ZeroDuration();
+      if (deadline_ != std::chrono::steady_clock::time_point::max()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline_) {
+          Finish(absl::DeadlineExceededError(
+              "PullReceiveSession deadline exceeded before GetAvailablePeers"));
+          return;
+        }
+        peer_timeout = absl::FromChrono(deadline_ - now);
       }
 
       absl::StatusOr<std::vector<std::string>> peers =
-          controller_client_->GetAvailablePeers(uuid_, task.bundle_id);
+          GetAvailablePeers(control_pipe_, controller_address_, uuid_,
+                            task.bundle_id, peer_timeout);
       if (!peers.ok()) {
         Finish(peers.status());
+        return;
+      }
+      if (IsDraining()) {
         return;
       }
 
@@ -202,7 +233,8 @@ class PullReceiveSession final : public WeightReceiveSession {
   }
 
   GrpcTransportClient* const client_;
-  WeightTransferControllerClient* const controller_client_;
+  ControlPipe* const control_pipe_;
+  const std::string controller_address_;
   std::vector<PullTask> tasks_;
   const int max_concurrency_;
 
@@ -408,19 +440,20 @@ bool WeightReceiveSession::HasNoRemainingBatches() const {
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightReceiveSession::CreatePullReceiveSession(
-    GrpcTransportClient* client,
-    WeightTransferControllerClient* controller_client,
-    const std::vector<WeightTransferSpec>& specs,
+    GrpcTransportClient* client, const std::vector<WeightTransferSpec>& specs,
     HostBufferProvider host_buffer_provider,
     WeightReceiveSessionOptions options) {
   if (client == nullptr) {
     return absl::InvalidArgumentError(
         "PullReceiveSession requires a non-null GrpcTransportClient");
   }
-  if (controller_client == nullptr) {
+  if (options.control_pipe == nullptr) {
     return absl::InvalidArgumentError(
-        "PullReceiveSession requires a non-null "
-        "WeightTransferControllerClient");
+        "PullReceiveSession requires a non-null ControlPipe");
+  }
+  if (options.controller_address.empty()) {
+    return absl::InvalidArgumentError(
+        "PullReceiveSession requires a non-empty controller_address");
   }
   if (!host_buffer_provider) {
     return absl::InvalidArgumentError(
@@ -496,9 +529,8 @@ WeightReceiveSession::CreatePullReceiveSession(
 
   const int max_concurrency = spec.parallelism() > 0 ? spec.parallelism() : 1;
   return std::make_shared<PullReceiveSession>(
-      client, controller_client, static_cast<uint64_t>(spec.uuid()),
-      max_concurrency, std::move(tasks), std::move(expected_per_layer),
-      std::move(options));
+      client, static_cast<uint64_t>(spec.uuid()), max_concurrency,
+      std::move(tasks), std::move(expected_per_layer), std::move(options));
 }
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>

@@ -37,13 +37,17 @@
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
 #include "tpu_sync/weight_sync/weight_receive_session.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -57,6 +61,33 @@ using ::testing::Gt;
 using ::testing::UnorderedElementsAre;
 
 using BufferShardKey = std::pair<uint64_t, uint32_t>;
+
+struct TestPeerController {
+  std::unique_ptr<ControlPipe> pipe;
+  std::string address;
+};
+
+absl::StatusOr<TestPeerController> StartPeerController(
+    const std::string& peer_addr) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ControlPipe> pipe,
+                        CreateGrpcControlPipe());
+  pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [peer_addr](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            resp.add_peer_endpoints(peer_addr);
+            return resp;
+          });
+  ABSL_ASSIGN_OR_RETURN(const int port, pipe->server()->Start(0));
+  return TestPeerController{
+      .pipe = std::move(pipe),
+      .address = absl::StrCat("127.0.0.1:", port),
+  };
+}
 
 std::vector<WeightTransferSpec> MakeSingleBundleSpecs(
     ::tpu_sync::rpc::StartTransferRequest request) {
@@ -361,12 +392,16 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveWholeModelEndToEnd) {
 
   std::vector<WeightTransferSpec> recv_specs =
       MakeSingleBundleSpecs(std::move(recv_spec));
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/2002, recv_specs);
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController(server.address());
   ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
       recv_session_or = WeightReceiveSession::CreatePullReceiveSession(
-          &client, controller->get(), recv_specs, dst_provider);
+          &client, recv_specs, dst_provider,
+          WeightReceiveSessionOptions{
+              .control_pipe = controller->pipe.get(),
+              .controller_address = controller->address,
+          });
   ASSERT_THAT(recv_session_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
       *std::move(recv_session_or);
@@ -418,7 +453,9 @@ TEST(WeightSendSessionTest, PullSendFanoutServesMultipleReceivers) {
   std::vector<uint8_t> dst_a(4, 0);
   std::vector<uint8_t> dst_b(4, 0);
 
-  std::vector<std::unique_ptr<WeightTransferControllerClient>> controllers;
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController(server.address());
+  ASSERT_THAT(controller, IsOk());
   auto make_recv = [&](absl::Span<uint8_t> dst)
       -> absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> {
     ::tpu_sync::rpc::StartTransferRequest recv_spec;
@@ -429,14 +466,12 @@ TEST(WeightSendSessionTest, PullSendFanoutServesMultipleReceivers) {
     entry->set_dst_shard_idx(0);
     std::vector<WeightTransferSpec> recv_specs =
         MakeSingleBundleSpecs(std::move(recv_spec));
-    ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<WeightTransferControllerClient> controller,
-        CreateStaticPeerControllerClient(/*uuid=*/3003, recv_specs));
-    WeightTransferControllerClient* controller_ptr = controller.get();
-    controllers.push_back(std::move(controller));
     return WeightReceiveSession::CreatePullReceiveSession(
-        &client, controller_ptr, recv_specs,
-        [dst](uint64_t, uint32_t) { return dst; });
+        &client, recv_specs, [dst](uint64_t, uint32_t) { return dst; },
+        WeightReceiveSessionOptions{
+            .control_pipe = controller->pipe.get(),
+            .controller_address = controller->address,
+        });
   };
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_a_or =
@@ -756,13 +791,17 @@ TEST(WeightSendSessionTest, PullSendWaitsForDataReadyFutureBeforeServing) {
 
   std::vector<WeightTransferSpec> recv_specs =
       MakeSingleBundleSpecs(std::move(recv_spec));
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/8003, recv_specs);
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController(server.address());
   ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, controller->get(), recv_specs,
-          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); });
+          &client, recv_specs,
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+          WeightReceiveSessionOptions{
+              .control_pipe = controller->pipe.get(),
+              .controller_address = controller->address,
+          });
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
       *std::move(recv_or);
@@ -820,13 +859,17 @@ TEST(WeightSendSessionTest, PullSendFailsOnDataReadyError) {
       ->add_dst_peers(server.address());
   std::vector<WeightTransferSpec> recv_specs =
       MakeSingleBundleSpecs(std::move(recv_spec));
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/8004, recv_specs);
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController(server.address());
   ASSERT_THAT(controller, IsOk());
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, controller->get(), recv_specs,
-          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); });
+          &client, recv_specs,
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+          WeightReceiveSessionOptions{
+              .control_pipe = controller->pipe.get(),
+              .controller_address = controller->address,
+          });
   ASSERT_THAT(recv_or, IsOk());
   ASSERT_THAT((*recv_or)->Start(), IsOk());
 

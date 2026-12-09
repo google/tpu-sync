@@ -29,6 +29,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
@@ -117,9 +118,10 @@ WeightSendSession::ConstHostBufferProvider MakeConstHostBufferProvider(
 
 WeightTransferSessionManager::WeightTransferSessionManager(
     GrpcTransportClient* client, WeightGrpcTransportDelegate* delegate,
-    HostBufferProvider host_buffer_provider)
+    HostBufferProvider host_buffer_provider, ControlPipe* control_pipe)
     : client_(client),
       delegate_(delegate),
+      control_pipe_(control_pipe),
       host_buffer_provider_(std::move(host_buffer_provider)) {}
 
 WeightTransferSessionManager::~WeightTransferSessionManager() {
@@ -237,11 +239,12 @@ WeightTransferSessionManager::CreateSession(
         ABSL_ASSIGN_OR_RETURN(
             session,
             WeightReceiveSession::CreatePullReceiveSession(
-                client_, options.controller_client, specs,
-                host_buffer_provider_,
+                client_, specs, host_buffer_provider_,
                 WeightReceiveSessionOptions{
                     .deadline = options.deadline,
                     .on_layer_received = std::move(options.on_layer_received),
+                    .control_pipe = control_pipe_,
+                    .controller_address = std::move(options.controller_address),
                 }));
         break;
       }

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -30,10 +31,10 @@
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -59,8 +60,9 @@ struct WeightTransferSessionOptions {
 
   // Receive-only (kPushReceive, kPullReceive).
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
-  // Required for kPullReceive; non-owning and must outlive the session.
-  WeightTransferControllerClient* controller_client = nullptr;
+  // Required for kPullReceive: controller address queried via the manager's
+  // ControlPipe.
+  std::string controller_address;
 };
 
 // Manages weight transfer sessions keyed by caller-provided session_id, while
@@ -74,12 +76,14 @@ class WeightTransferSessionManager {
   using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
       uint64_t buffer_id, uint32_t shard_id)>;
 
-  // |client| (required for push-send/pull-receive) and optional |delegate|
-  // (registers passive kPushReceive and kPullSend sessions by transfer uuid)
-  // are non-owning and must outlive this manager.
+  // |client| (required for push-send/pull-receive), optional |delegate|
+  // (registers passive kPushReceive and kPullSend sessions by transfer uuid),
+  // and optional |control_pipe| (required for kPullReceive) are non-owning and
+  // must outlive this manager.
   WeightTransferSessionManager(GrpcTransportClient* client,
                                WeightGrpcTransportDelegate* delegate,
-                               HostBufferProvider host_buffer_provider);
+                               HostBufferProvider host_buffer_provider,
+                               ControlPipe* control_pipe);
 
   // Cancels, drains, and unregisters all active sessions.
   ~WeightTransferSessionManager();
@@ -111,6 +115,7 @@ class WeightTransferSessionManager {
 
   GrpcTransportClient* const client_;
   WeightGrpcTransportDelegate* const delegate_;
+  ControlPipe* const control_pipe_;
   HostBufferProvider host_buffer_provider_;
 
   mutable absl::Mutex mu_;

@@ -37,12 +37,16 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -56,6 +60,35 @@ using ::testing::ElementsAre;
 using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::UnorderedElementsAre;
+
+struct TestPeerController {
+  std::unique_ptr<ControlPipe> pipe;
+  std::string address;
+};
+
+absl::StatusOr<TestPeerController> StartPeerController(
+    std::vector<std::string> peers) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ControlPipe> pipe,
+                        CreateGrpcControlPipe());
+  pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [peers = std::move(peers)](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            for (const std::string& peer : peers) {
+              resp.add_peer_endpoints(peer);
+            }
+            return resp;
+          });
+  ABSL_ASSIGN_OR_RETURN(const int port, pipe->server()->Start(0));
+  return TestPeerController{
+      .pipe = std::move(pipe),
+      .address = absl::StrCat("127.0.0.1:", port),
+  };
+}
 
 using BufferShardKey = std::pair<uint64_t, uint32_t>;
 using PullKey = std::tuple<uint64_t, uint64_t, uint32_t, uint64_t>;
@@ -217,8 +250,8 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPullsWholeModelFromSpec) {
 
   std::vector<WeightTransferSpec> specs =
       MakeSingleBundleSpecs(std::move(spec), /*bundle_id=*/0);
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/2002, specs);
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController({server.address()});
   ASSERT_THAT(controller, IsOk());
 
   absl::Mutex cb_mu;
@@ -229,6 +262,8 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPullsWholeModelFromSpec) {
     completed_layers.push_back(layer_idx);
     return absl::OkStatus();
   };
+  options.control_pipe = controller->pipe.get();
+  options.controller_address = controller->address;
 
   auto buffer_provider =
       [&](uint64_t buffer_id,
@@ -243,9 +278,8 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPullsWholeModelFromSpec) {
   };
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session_or =
-      WeightReceiveSession::CreatePullReceiveSession(&client, controller->get(),
-                                                     specs, buffer_provider,
-                                                     std::move(options));
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, specs, buffer_provider, std::move(options));
   ASSERT_THAT(session_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> session =
       *std::move(session_or);
@@ -283,14 +317,18 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPropagatesServerError) {
 
   std::vector<WeightTransferSpec> specs =
       MakeSingleBundleSpecs(std::move(spec));
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/2003, specs);
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController({server.address()});
   ASSERT_THAT(controller, IsOk());
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, controller->get(), specs,
-          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); });
+          &client, specs,
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+          WeightReceiveSessionOptions{
+              .control_pipe = controller->pipe.get(),
+              .controller_address = controller->address,
+          });
   ASSERT_THAT(session_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> session =
       *std::move(session_or);
@@ -427,15 +465,19 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionUsesFirstPeerForBundle) {
 
   std::vector<WeightTransferSpec> specs =
       MakeSingleBundleSpecs(std::move(bundle_10), /*bundle_id=*/10);
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/3001, specs);
+  absl::StatusOr<TestPeerController> controller =
+      StartPeerController({server.address(), "127.0.0.1:1"});
   ASSERT_THAT(controller, IsOk());
 
   std::vector<uint8_t> dst_l0(8, 0);
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, controller->get(), specs,
-          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst_l0); });
+          &client, specs,
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst_l0); },
+          WeightReceiveSessionOptions{
+              .control_pipe = controller->pipe.get(),
+              .controller_address = controller->address,
+          });
   ASSERT_THAT(session, IsOk());
 
   ASSERT_THAT((*session)->Start(), IsOk());
@@ -446,20 +488,114 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionUsesFirstPeerForBundle) {
 }
 
 TEST(WeightReceiveSessionTest,
+     PullReceiveSessionControlPipeDynamicPeerDiscovery) {
+  FakeReceiveTransportDelegate delegate;
+  auto src =
+      std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{7, 8, 9, 10});
+  delegate.SetPullResponse(
+      3100, /*buffer_id=*/0, /*shard_id=*/0, /*chunk_batch_id=*/0,
+      PullChunksResponse{
+          .chunks = {ScatterChunkSpec{.payload = absl::MakeConstSpan(*src),
+                                      .byte_offset = 0}},
+          .owner = src});
+
+  GrpcTransportServer data_server(&delegate);
+  ASSERT_THAT(data_server.Start(0), IsOkAndHolds(Gt(0)));
+  GrpcTransportClient data_client;
+
+  absl::StatusOr<std::unique_ptr<ControlPipe>> control_pipe =
+      CreateGrpcControlPipe();
+  ASSERT_THAT(control_pipe, IsOk());
+  (*control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [peer_addr = data_server.address()](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            if (req.uuid() != 3100 || req.bundle_id() != 7) {
+              return absl::NotFoundError("bundle not ready");
+            }
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            resp.add_peer_endpoints(peer_addr);
+            return resp;
+          });
+  absl::StatusOr<int> control_port = (*control_pipe)->server()->Start(0);
+  ASSERT_THAT(control_port, IsOkAndHolds(Gt(0)));
+  const std::string controller_addr = absl::StrCat("127.0.0.1:", *control_port);
+
+  // Spec has no static peers; peer is resolved dynamically via ControlPipe.
+  ::tpu_sync::rpc::StartTransferRequest spec;
+  spec.set_uuid(3100);
+  auto* entry = (*spec.mutable_shard_push_schedules())[0].add_entries();
+  entry->set_layer_idx(0);
+  entry->set_dst_shard_idx(0);
+
+  std::vector<uint8_t> dst(4, 0);
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
+      WeightReceiveSession::CreatePullReceiveSession(
+          &data_client, MakeSingleBundleSpecs(spec, /*bundle_id=*/7),
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+          WeightReceiveSessionOptions{
+              .control_pipe = control_pipe->get(),
+              .controller_address = controller_addr,
+          });
+  ASSERT_THAT(session, IsOk());
+  ASSERT_THAT((*session)->Start(), IsOk());
+  EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(dst, ElementsAre(7, 8, 9, 10));
+
+  // Controller error (unknown bundle_id) propagates to session completion.
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> missing =
+      WeightReceiveSession::CreatePullReceiveSession(
+          &data_client, MakeSingleBundleSpecs(spec, /*bundle_id=*/99),
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+          WeightReceiveSessionOptions{
+              .control_pipe = control_pipe->get(),
+              .controller_address = controller_addr,
+          });
+  ASSERT_THAT(missing, IsOk());
+  ASSERT_THAT((*missing)->Start(), IsOk());
+  EXPECT_THAT((*missing)->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  (*control_pipe)->server()->Stop();
+  data_server.Stop();
+}
+
+TEST(WeightReceiveSessionTest,
      PullReceiveSessionControllerErrorsAndValidation) {
   GrpcTransportClient client;
   std::vector<uint8_t> dst(4, 0);
   auto provider = [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); };
+  absl::StatusOr<std::unique_ptr<ControlPipe>> control_pipe =
+      CreateGrpcControlPipe();
+  ASSERT_THAT(control_pipe, IsOk());
+  const WeightReceiveSessionOptions valid_control_options{
+      .control_pipe = control_pipe->get(),
+      .controller_address = "127.0.0.1:9999",
+  };
 
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>>
-      empty_controller = CreateStaticPeerControllerClient(/*uuid=*/4000, {});
-  ASSERT_THAT(empty_controller, IsOk());
-
-  // Null controller_client is rejected.
+  // Missing control_pipe is rejected.
   {
     std::vector<WeightTransferSpec> specs;
     EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
-                    &client, /*controller_client=*/nullptr, specs, provider),
+                    &client, specs, provider,
+                    WeightReceiveSessionOptions{
+                        .controller_address = "127.0.0.1:9999",
+                    }),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Empty controller_address is rejected.
+  {
+    std::vector<WeightTransferSpec> specs;
+    EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
+                    &client, specs, provider,
+                    WeightReceiveSessionOptions{
+                        .control_pipe = control_pipe->get(),
+                    }),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -467,7 +603,7 @@ TEST(WeightReceiveSessionTest,
   {
     std::vector<WeightTransferSpec> specs;
     EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
-                    &client, empty_controller->get(), specs, provider),
+                    &client, specs, provider, valid_control_options),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -478,7 +614,7 @@ TEST(WeightReceiveSessionTest,
         WeightTransferSpec{.bundle_id = 1},
     };
     EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
-                    &client, empty_controller->get(), specs, provider),
+                    &client, specs, provider, valid_control_options),
                 StatusIs(absl::StatusCode::kUnimplemented));
   }
 
@@ -487,28 +623,9 @@ TEST(WeightReceiveSessionTest,
     ::tpu_sync::rpc::StartTransferRequest bundle_spec;
     bundle_spec.set_uuid(-1);
     EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
-                    &client, empty_controller->get(),
-                    MakeSingleBundleSpecs(std::move(bundle_spec)), provider),
+                    &client, MakeSingleBundleSpecs(std::move(bundle_spec)),
+                    provider, valid_control_options),
                 StatusIs(absl::StatusCode::kInvalidArgument));
-  }
-
-  // Controller error (unknown bundle/uuid) propagates to session completion.
-  {
-    ::tpu_sync::rpc::StartTransferRequest bundle_spec;
-    bundle_spec.set_uuid(4003);
-    auto* entry =
-        (*bundle_spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
-        WeightReceiveSession::CreatePullReceiveSession(
-            &client, empty_controller->get(),
-            MakeSingleBundleSpecs(std::move(bundle_spec), /*bundle_id=*/5),
-            provider);
-    ASSERT_THAT(session, IsOk());
-    ASSERT_THAT((*session)->Start(), IsOk());
-    EXPECT_THAT((*session)->GetDoneFuture().Await(),
-                StatusIs(absl::StatusCode::kNotFound));
   }
 }
 
@@ -642,15 +759,19 @@ TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
   ::tpu_sync::rpc::StartTransferRequest spec;
   spec.set_uuid(1);
   std::vector<WeightTransferSpec> pull_specs = MakeSingleBundleSpecs(spec);
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/1, pull_specs);
-  ASSERT_THAT(controller, IsOk());
+  absl::StatusOr<std::unique_ptr<ControlPipe>> control_pipe =
+      CreateGrpcControlPipe();
+  ASSERT_THAT(control_pipe, IsOk());
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> pull_recv_or =
       WeightReceiveSession::CreatePullReceiveSession(
-          &client, controller->get(), pull_specs,
+          &client, pull_specs,
           [](uint64_t, uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
             return absl::NotFoundError("unused");
+          },
+          WeightReceiveSessionOptions{
+              .control_pipe = control_pipe->get(),
+              .controller_address = "127.0.0.1:9999",
           });
   ASSERT_THAT(pull_recv_or, IsOk());
   ASSERT_THAT((*pull_recv_or)->Start(), IsOk());

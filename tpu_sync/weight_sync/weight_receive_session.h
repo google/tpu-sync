@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -30,9 +31,9 @@
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -41,6 +42,11 @@ struct WeightReceiveSessionOptions {
   std::chrono::steady_clock::time_point deadline =
       std::chrono::steady_clock::time_point::max();
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
+  // Required for pull receive: non-owning |control_pipe| (must outlive the
+  // session) whose client queries |controller_address| via
+  // GetAvailablePeersRequest.
+  ControlPipe* control_pipe = nullptr;
+  std::string controller_address;
 };
 
 // Base class for whole-model weight receive sessions implementing
@@ -55,14 +61,13 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
       std::function<absl::Status(uint64_t layer_idx)>;
 
   // Creates an active pull-based receive session from |specs| using non-owning
-  // |client| and |controller_client| (both must be non-null and outlive the
-  // session) and |host_buffer_provider| to resolve destination host buffers for
-  // each (layer_idx, dst_shard_idx). |specs| must be non-empty.
+  // |client| (must be non-null and outlive the session) and
+  // |host_buffer_provider| to resolve destination host buffers for each
+  // (layer_idx, dst_shard_idx). |specs| must be non-empty.
   // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
   // passing more than one bundle returns UnimplementedError.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePullReceiveSession(GrpcTransportClient* client,
-                           WeightTransferControllerClient* controller_client,
                            const std::vector<WeightTransferSpec>& specs,
                            HostBufferProvider host_buffer_provider,
                            WeightReceiveSessionOptions options = {});

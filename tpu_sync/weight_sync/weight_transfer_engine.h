@@ -112,18 +112,18 @@ class WeightTransferEngine {
       ABSL_GUARDED_BY(mu_);
   std::unique_ptr<GrpcTransportServer> transport_server_ ABSL_GUARDED_BY(mu_);
 
+  // Control plane.
+  // Non-null until Shutdown(). Shutdown() runs two-phase teardown: stop
+  // control_pipe_->server() before draining sessions, then destroy
+  // control_pipe_ after sessions drain.
+  std::unique_ptr<ControlPipe> control_pipe_ ABSL_GUARDED_BY(mu_);
+
   // Host state & sessions.
   // Non-null until Shutdown() moves owned components out for teardown.
   std::unique_ptr<WeightBundleRegistry> bundle_registry_ ABSL_GUARDED_BY(mu_);
   std::unique_ptr<TransferPlanCache> plan_cache_ ABSL_GUARDED_BY(mu_);
   std::unique_ptr<WeightTransferSessionManager> session_manager_
       ABSL_GUARDED_BY(mu_);
-
-  // Control plane.
-  // Non-null until Shutdown(). Shutdown() runs two-phase teardown: stop
-  // control_pipe_->server() before draining sessions, then destroy
-  // control_pipe_ after sessions drain.
-  std::unique_ptr<ControlPipe> control_pipe_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace tpu_raiden::weight_sync

@@ -220,12 +220,12 @@ WeightTransferEngine::WeightTransferEngine(
       transport_server_(std::make_unique<GrpcTransportServer>(
           transport_delegate_.get(), options_.server_config,
           options_.credential_factory)),
+      control_pipe_(std::move(control_pipe)),
       bundle_registry_(std::move(bundle_registry)),
       plan_cache_(std::make_unique<TransferPlanCache>()),
       session_manager_(std::make_unique<WeightTransferSessionManager>(
           transport_client_.get(), transport_delegate_.get(),
-          host_buffer_provider_)),
-      control_pipe_(std::move(control_pipe)) {}
+          host_buffer_provider_, control_pipe_.get())) {}
 
 WeightTransferEngine::~WeightTransferEngine() { Shutdown(); }
 

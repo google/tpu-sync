@@ -28,15 +28,20 @@
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
-#include "tpu_sync/weight_sync/weight_transfer_controller_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -66,7 +71,8 @@ TEST(WeightTransferSessionManagerTest,
 
   GrpcTransportClient client;
   WeightGrpcTransportDelegate delegate(provider);
-  WeightTransferSessionManager manager(&client, &delegate, provider);
+  WeightTransferSessionManager manager(&client, &delegate, provider,
+                                       /*control_pipe=*/nullptr);
 
   EXPECT_THAT(manager.GetSession(1), StatusIs(absl::StatusCode::kNotFound));
 
@@ -106,15 +112,10 @@ TEST(WeightTransferSessionManagerTest,
                                     MakeSingleBundleSpecs(other_req)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/101, other_specs);
-  ABSL_ASSERT_OK(controller);
-  EXPECT_THAT(
-      manager.CreateSession(
-          /*session_id=*/5, WeightTransferSessionType::kPullReceive,
-          other_specs,
-          WeightTransferSessionOptions{.controller_client = controller->get()}),
-      StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(manager.CreateSession(/*session_id=*/5,
+                                    WeightTransferSessionType::kPullReceive,
+                                    other_specs),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Multiple concurrent send sessions for the SAME transfer uuid=100 succeed
   // alongside the active receive session (for weight relay).
@@ -170,7 +171,8 @@ TEST(WeightTransferSessionManagerTest,
 
   GrpcTransportClient client;
   WeightGrpcTransportDelegate delegate(provider);
-  WeightTransferSessionManager manager(&client, &delegate, provider);
+  WeightTransferSessionManager manager(&client, &delegate, provider,
+                                       /*control_pipe=*/nullptr);
 
   ::tpu_sync::rpc::StartTransferRequest pull_send_req1;
   pull_send_req1.set_uuid(102);
@@ -229,7 +231,8 @@ TEST(WeightTransferSessionManagerTest,
 
   GrpcTransportClient client;
   WeightGrpcTransportDelegate delegate(provider);
-  WeightTransferSessionManager manager(&client, &delegate, provider);
+  WeightTransferSessionManager manager(&client, &delegate, provider,
+                                       /*control_pipe=*/nullptr);
 
   EXPECT_THAT(manager.DeleteSession(999, absl::CancelledError("not found")),
               StatusIs(absl::StatusCode::kNotFound));
@@ -342,14 +345,59 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
   ASSERT_THAT(dst2_server.Start(0), IsOkAndHolds(Gt(0)));
 
   GrpcTransportClient client;
+  absl::StatusOr<std::unique_ptr<ControlPipe>> relay_control_pipe =
+      CreateGrpcControlPipe();
+  ABSL_ASSERT_OK(relay_control_pipe);
+  (*relay_control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [peer_addr = src_server.address()](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            resp.add_peer_endpoints(peer_addr);
+            return resp;
+          });
+  absl::StatusOr<int> relay_ctrl_port =
+      (*relay_control_pipe)->server()->Start(0);
+  ASSERT_THAT(relay_ctrl_port, IsOkAndHolds(Gt(0)));
+  const std::string src_controller_addr =
+      absl::StrCat("127.0.0.1:", *relay_ctrl_port);
+
+  absl::StatusOr<std::unique_ptr<ControlPipe>> dst1_control_pipe =
+      CreateGrpcControlPipe();
+  ABSL_ASSERT_OK(dst1_control_pipe);
+  (*dst1_control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [peer_addr = relay_server.address()](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            resp.add_peer_endpoints(peer_addr);
+            return resp;
+          });
+  absl::StatusOr<int> dst1_ctrl_port = (*dst1_control_pipe)->server()->Start(0);
+  ASSERT_THAT(dst1_ctrl_port, IsOkAndHolds(Gt(0)));
+  const std::string relay_controller_addr =
+      absl::StrCat("127.0.0.1:", *dst1_ctrl_port);
+
   WeightTransferSessionManager src_mgr(&client, &src_delegate,
-                                       make_provider(src_buf.get()));
+                                       make_provider(src_buf.get()),
+                                       /*control_pipe=*/nullptr);
   WeightTransferSessionManager relay_mgr(&client, &relay_delegate,
-                                         make_provider(&relay_buf));
+                                         make_provider(&relay_buf),
+                                         relay_control_pipe->get());
   WeightTransferSessionManager dst1_mgr(&client, &dst1_delegate,
-                                        make_provider(&dst1_buf));
+                                        make_provider(&dst1_buf),
+                                        dst1_control_pipe->get());
   WeightTransferSessionManager dst2_mgr(&client, &dst2_delegate,
-                                        make_provider(&dst2_buf));
+                                        make_provider(&dst2_buf),
+                                        /*control_pipe=*/nullptr);
 
   // 1. Push relay (single transfer uuid=301 across all hops: 1 receive + 2
   // concurrent sends on relay_mgr gated on layer-0 arrival).
@@ -487,10 +535,6 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
       ->add_dst_peers(src_server.address());
   std::vector<WeightTransferSpec> relay_pull_specs =
       MakeSingleBundleSpecs(relay_pull_recv_req);
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>>
-      relay_controller =
-          CreateStaticPeerControllerClient(/*uuid=*/401, relay_pull_specs);
-  ABSL_ASSERT_OK(relay_controller);
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
       relay_pull_recv = relay_mgr.CreateSession(
           /*session_id=*/5, WeightTransferSessionType::kPullReceive,
@@ -500,7 +544,8 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
                 shared_pull_layer0_promise->Set(absl::OkStatus());
                 return absl::OkStatus();
               },
-              .controller_client = relay_controller->get()});
+              .controller_address = src_controller_addr,
+          });
   ABSL_ASSERT_OK(relay_pull_recv);
   ABSL_ASSERT_OK((*relay_pull_recv)->Start());
 
@@ -511,16 +556,13 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
       ->add_dst_peers(relay_server.address());
   std::vector<WeightTransferSpec> dst1_pull_specs =
       MakeSingleBundleSpecs(dst1_pull_recv_req);
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>>
-      dst1_controller =
-          CreateStaticPeerControllerClient(/*uuid=*/401, dst1_pull_specs);
-  ABSL_ASSERT_OK(dst1_controller);
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
       dst1_pull_recv = dst1_mgr.CreateSession(
           /*session_id=*/2, WeightTransferSessionType::kPullReceive,
           dst1_pull_specs,
-          WeightTransferSessionOptions{.controller_client =
-                                           dst1_controller->get()});
+          WeightTransferSessionOptions{
+              .controller_address = relay_controller_addr,
+          });
   ABSL_ASSERT_OK(dst1_pull_recv);
   ABSL_ASSERT_OK((*dst1_pull_recv)->Start());
 
@@ -545,7 +587,8 @@ TEST(WeightTransferSessionManagerTest,
   };
 
   GrpcTransportClient client;
-  WeightTransferSessionManager manager(&client, /*delegate=*/nullptr, provider);
+  WeightTransferSessionManager manager(&client, /*delegate=*/nullptr, provider,
+                                       /*control_pipe=*/nullptr);
 
   ::tpu_sync::rpc::StartTransferRequest req;
   req.set_uuid(401);
@@ -553,7 +596,10 @@ TEST(WeightTransferSessionManagerTest,
 
   EXPECT_THAT(
       manager.CreateSession(/*session_id=*/1,
-                            WeightTransferSessionType::kPullReceive, specs),
+                            WeightTransferSessionType::kPullReceive, specs,
+                            WeightTransferSessionOptions{
+                                .controller_address = "127.0.0.1:9999",
+                            }),
       StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(
       manager.CreateSession(/*session_id=*/1,
@@ -580,24 +626,17 @@ TEST(WeightTransferSessionManagerTest,
                                     MakeSingleBundleSpecs(neg_req)),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
-  absl::StatusOr<std::unique_ptr<WeightTransferControllerClient>> controller =
-      CreateStaticPeerControllerClient(/*uuid=*/401, specs);
-  ABSL_ASSERT_OK(controller);
   ::tpu_sync::rpc::StartTransferRequest bad_parallelism_req = req;
   bad_parallelism_req.set_parallelism(-1);
-  EXPECT_THAT(
-      manager.CreateSession(
-          /*session_id=*/1, WeightTransferSessionType::kPullReceive,
-          MakeSingleBundleSpecs(bad_parallelism_req),
-          WeightTransferSessionOptions{.controller_client = controller->get()}),
-      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(manager.CreateSession(/*session_id=*/1,
+                                    WeightTransferSessionType::kPullReceive,
+                                    MakeSingleBundleSpecs(bad_parallelism_req)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
   bad_parallelism_req.set_parallelism(65);
-  EXPECT_THAT(
-      manager.CreateSession(
-          /*session_id=*/1, WeightTransferSessionType::kPullReceive,
-          MakeSingleBundleSpecs(bad_parallelism_req),
-          WeightTransferSessionOptions{.controller_client = controller->get()}),
-      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(manager.CreateSession(/*session_id=*/1,
+                                    WeightTransferSessionType::kPullReceive,
+                                    MakeSingleBundleSpecs(bad_parallelism_req)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 
   // Subsequent valid creation succeeds without delegate.
   (*req.mutable_expected_layer_chunk_counts())[0] = 1;
@@ -627,7 +666,8 @@ TEST(WeightTransferSessionManagerTest,
   std::shared_ptr<::tpu_raiden::TransferSession> send_session2;
   {
     GrpcTransportClient client;
-    WeightTransferSessionManager manager(&client, &delegate, provider);
+    WeightTransferSessionManager manager(&client, &delegate, provider,
+                                         /*control_pipe=*/nullptr);
 
     ::tpu_sync::rpc::StartTransferRequest recv_req;
     recv_req.set_uuid(501);
@@ -675,7 +715,8 @@ TEST(WeightTransferSessionManagerTest, ExpiresTimedOutPassiveSessionsOnCreate) {
   };
   GrpcTransportClient client;
   WeightGrpcTransportDelegate delegate(provider);
-  WeightTransferSessionManager manager(&client, &delegate, provider);
+  WeightTransferSessionManager manager(&client, &delegate, provider,
+                                       /*control_pipe=*/nullptr);
 
   ::tpu_sync::rpc::StartTransferRequest expired_req;
   expired_req.set_uuid(601);
@@ -716,7 +757,8 @@ TEST(WeightTransferSessionManagerTest,
     return absl::MakeSpan(buf);
   };
   GrpcTransportClient client;
-  WeightTransferSessionManager manager(&client, /*delegate=*/nullptr, provider);
+  WeightTransferSessionManager manager(&client, /*delegate=*/nullptr, provider,
+                                       /*control_pipe=*/nullptr);
 
   ::tpu_sync::rpc::StartTransferRequest req1;
   req1.set_uuid(701);

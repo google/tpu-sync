@@ -24,13 +24,20 @@
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/common/control_pipe/control_pipe_server.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/core/controller/raiden_controller.h"
 #include "tpu_sync/core/transfer_program_reshard.h"
 #include "tpu_sync/kv_cache/reshard/declaration_types.h"
-#include "tpu_sync/kv_cache/reshard/framed_rpc.h"
 #include "tpu_sync/kv_cache/reshard/request_block_registry.h"
+#include "tpu_sync/kv_cache/reshard/reshard_control_pipe.h"
 #include "tpu_sync/kv_cache/reshard/reshard_coordinator.h"
 #include "tpu_sync/kv_cache/reshard/work_unit_directory.h"
 #include "tpu_sync/proto/transfer_program.pb.h"
@@ -57,40 +64,68 @@ std::string StatusMessage(const absl::Status& status) {
 }  // namespace
 
 ReshardService::ReshardService(const Options& options)
-    : delivery_(options.delivery), requested_port_(options.port) {
-  FramedTransport* transport = options.transport;
-  if (transport == nullptr) {
-    default_transport_ = std::make_unique<SocketFramedTransport>();
-    transport = default_transport_.get();
+    : backend_type_(options.backend_type),
+      delivery_(options.delivery),
+      requested_port_(options.port),
+      request_registry_ttl_s_(options.request_registry_ttl_s) {
+  ControlPipeClient* client = options.client;
+  if (client == nullptr) {
+    default_client_ = CreateReshardControlPipeClient(backend_type_);
+    client = default_client_.get();
   }
-  transport_ = transport;
+  client_ = client;
   directory_ = std::make_unique<WorkUnitDirectory>(&state_mu_);
   RequestBlockRegistry::Clock clock = options.clock;
   if (!clock) clock = SteadyClockSeconds;
   registry_ = std::make_unique<RequestBlockRegistry>(
       directory_.get(), options.request_registry_ttl_s, std::move(clock));
   coordinator_ = std::make_unique<ReshardCoordinator>(
-      directory_.get(), registry_.get(), transport, delivery_);
+      directory_.get(), registry_.get(), client_, delivery_,
+      options.chain_budget);
 }
 
 ReshardService::~ReshardService() { StopServer(); }
 
 absl::Status ReshardService::StartServer() {
-  server_ = std::make_unique<FramedServer>(
-      requested_port_,
-      [this](const std::string& request) { return HandleFrame(request); });
-  absl::Status bound = server_->Bind();
-  if (!bound.ok()) return bound;
-  server_->Start();
-  return absl::OkStatus();
+  ControlPipeConfig cfg;
+  cfg.backend_type = ResolveControlPipeBackendType(backend_type_);
+  cfg.requested_port = requested_port_;
+
+  server_ = CreateControlPipeServer(cfg);
+  server_->dispatcher()
+      .RegisterHandler<tpu_sync::rpc::ControllerRequest,
+                       tpu_sync::rpc::ControllerResponse>(
+          [this](const ControlContext& /*ctx*/,
+                 const tpu_sync::rpc::ControllerRequest& req)
+              -> absl::StatusOr<tpu_sync::rpc::ControllerResponse> {
+            return HandleControllerCommand(req);
+          },
+          HandlerOptions<tpu_sync::rpc::ControllerRequest>()
+              .WithMaxPayloadBytes(cfg.max_frame_bytes));
+  // ControlRequest is registered via HandleFrame so both typed ControlRequest
+  // envelopes and Mode 3 legacy 4B raw frames (which TcpControlPipeServer
+  // routes under ControlRequest's type tag) work seamlessly.
+  server_->dispatcher().RegisterRawHandler(
+      ::tpu_sync::rpc::ControlRequest::descriptor()->full_name(),
+      [this](const ControlContext& /*ctx*/,
+             absl::string_view req_bytes) -> absl::StatusOr<std::string> {
+        return HandleFrame(std::string(req_bytes));
+      },
+      cfg.max_frame_bytes);
+
+  return server_->Start(requested_port_).status();
 }
 
 void ReshardService::StopServer() {
+  // A coordination runs its whole sub-transfer chain on its handler thread,
+  // and the server waits for its handlers: tell the coordinator first, so
+  // that wait ends with the sub-transfer in flight, not with the chain.
+  coordinator_->Shutdown();
   if (server_ != nullptr) server_->Stop();
 }
 
 int ReshardService::port() const {
-  return server_ != nullptr ? server_->port() : requested_port_;
+  return server_ != nullptr ? server_->bound_port() : requested_port_;
 }
 
 std::string ReshardService::HandleFrame(const std::string& request_bytes) {
@@ -117,14 +152,24 @@ std::string ReshardService::HandleFrame(const std::string& request_bytes) {
        req.has_complete_request_blocks_request()) ||
       (req.command() == tpu_sync::rpc::ControllerRequest::
                             COMMAND_CANCEL_REQUEST_BLOCKS_IF_UNCLAIMED &&
-       req.has_cancel_request_blocks_if_unclaimed_request());
+       req.has_cancel_request_blocks_if_unclaimed_request()) ||
+      (req.command() ==
+           tpu_sync::rpc::ControllerRequest::COMMAND_GET_REQUEST_BLOCK_STATUS &&
+       req.has_get_request_block_status_request());
   if (is_controller_command) {
-    return HandleControllerCommand(req);
+    return HandleControllerCommand(req).SerializeAsString();
   }
-  return HandleRaidenCommand(request_bytes);
+  tpu_sync::rpc::ControlRequest raiden_req;
+  if (!raiden_req.ParseFromString(request_bytes)) {
+    tpu_sync::rpc::ControlResponse raiden_resp;
+    raiden_resp.set_success(false);
+    raiden_resp.set_message("Failed to parse ControlRequest");
+    return raiden_resp.SerializeAsString();
+  }
+  return HandleRaidenCommand(raiden_req).SerializeAsString();
 }
 
-std::string ReshardService::HandleControllerCommand(
+tpu_sync::rpc::ControllerResponse ReshardService::HandleControllerCommand(
     const tpu_sync::rpc::ControllerRequest& req) {
   tpu_sync::rpc::ControllerResponse resp;
   resp.set_success(false);
@@ -171,12 +216,16 @@ std::string ReshardService::HandleControllerCommand(
                                    coord_req.dst_block_counts().end());
       args.dst_skip_bytes.assign(coord_req.dst_skip_bytes().begin(),
                                  coord_req.dst_skip_bytes().end());
+      args.dst_window_blocks.assign(coord_req.dst_window_blocks().begin(),
+                                    coord_req.dst_window_blocks().end());
       // Wire carries no parallelism (planner derives it from admission);
       // dst_device_block_ids emptiness surfaces in the coordinator as the
       // Python path would report it.
-      absl::Status status = coordinator_->StartPoolReshard(args);
+      bool released = false;
+      absl::Status status = coordinator_->StartPoolReshard(args, &released);
       if (!status.ok()) {
         resp.set_message(StatusMessage(status));
+        resp.set_transfer_released(released);
         break;
       }
       resp.set_success(true);
@@ -274,22 +323,46 @@ std::string ReshardService::HandleControllerCommand(
       resp.set_success(true);
       break;
     }
+    case tpu_sync::rpc::ControllerRequest::COMMAND_GET_REQUEST_BLOCK_STATUS: {
+      const auto& status_req = req.get_request_block_status_request();
+      std::vector<RequestBlockRegistry::RequestBlockKey> keys;
+      keys.reserve(status_req.keys_size());
+      for (const auto& key : status_req.keys()) {
+        keys.emplace_back(key.req_id(), key.uuid());
+      }
+      auto* out = resp.mutable_get_request_block_status_response();
+      for (RequestBlockRegistry::RequestBlockStatus status :
+           registry_->Status(keys)) {
+        using ProtoStatus = tpu_sync::rpc::GetRequestBlockStatusResponse;
+        switch (status) {
+          case RequestBlockRegistry::RequestBlockStatus::kRegistered:
+            out->add_statuses(ProtoStatus::STATUS_REGISTERED);
+            break;
+          case RequestBlockRegistry::RequestBlockStatus::kClaimed:
+            out->add_statuses(ProtoStatus::STATUS_CLAIMED);
+            break;
+          case RequestBlockRegistry::RequestBlockStatus::kCancelled:
+            out->add_statuses(ProtoStatus::STATUS_CANCELLED);
+            break;
+          case RequestBlockRegistry::RequestBlockStatus::kUnknown:
+            out->add_statuses(ProtoStatus::STATUS_UNKNOWN);
+            break;
+        }
+      }
+      resp.set_success(true);
+      break;
+    }
     default:
       resp.set_message("COMMAND_UNSPECIFIED");
       break;
   }
-  return resp.SerializeAsString();
+  return resp;
 }
 
-std::string ReshardService::HandleRaidenCommand(
-    const std::string& request_bytes) {
-  tpu_sync::rpc::ControlRequest raiden_req;
+tpu_sync::rpc::ControlResponse ReshardService::HandleRaidenCommand(
+    const tpu_sync::rpc::ControlRequest& raiden_req) {
   tpu_sync::rpc::ControlResponse raiden_resp;
   raiden_resp.set_success(false);
-  if (!raiden_req.ParseFromString(request_bytes)) {
-    raiden_resp.set_message("Failed to parse ControlRequest");
-    return raiden_resp.SerializeAsString();
-  }
 
   switch (raiden_req.command()) {
     case tpu_sync::rpc::ControlRequest::COMMAND_REGISTER_WORK_UNIT: {
@@ -297,6 +370,8 @@ std::string ReshardService::HandleRaidenCommand(
       WorkUnitRegistration registration;
       registration.unit = RaidenIdFromProto(reg.unit());
       registration.shards.assign(reg.shards().begin(), reg.shards().end());
+      registration.peregrine_endpoints.assign(reg.peregrine_endpoints().begin(),
+                                              reg.peregrine_endpoints().end());
       if (!reg.control_plane_rpc_address().empty()) {
         registration.control_plane_rpc_address =
             reg.control_plane_rpc_address();
@@ -388,9 +463,10 @@ std::string ReshardService::HandleRaidenCommand(
       }
       tpu_sync::rpc::ControlRequest shutdown_req;
       shutdown_req.set_command(tpu_sync::rpc::ControlRequest::COMMAND_SHUTDOWN);
-      const std::string payload = shutdown_req.SerializeAsString();
       for (const std::string& address : addresses) {
-        transport_->Call(address, payload, absl::Seconds(5))
+        CallReshardControlPipe<tpu_sync::rpc::ControlRequest,
+                               tpu_sync::rpc::ControlResponse>(
+            client_, address, shutdown_req, absl::Seconds(5))
             .status()
             .IgnoreError();
       }
@@ -402,10 +478,10 @@ std::string ReshardService::HandleRaidenCommand(
       raiden_resp.set_message("COMMAND_UNSPECIFIED");
       break;
   }
-  return raiden_resp.SerializeAsString();
+  return raiden_resp;
 }
 
-std::string ReshardService::HandleRaidenStartTransfer(
+tpu_sync::rpc::ControlResponse ReshardService::HandleRaidenStartTransfer(
     const tpu_sync::rpc::ControlRequest& req) {
   tpu_sync::rpc::ControlResponse resp;
   resp.set_success(false);
@@ -414,17 +490,17 @@ std::string ReshardService::HandleRaidenStartTransfer(
     // controller is not the destination for it.
     resp.set_message(
         "START_TRANSFER is handled by worker listeners in framed mode");
-    return resp.SerializeAsString();
+    return resp;
   }
   if (delivery_.controller == nullptr) {
     resp.set_message("ReshardService has no RaidenController configured");
-    return resp.SerializeAsString();
+    return resp;
   }
   const auto& start_req = req.start_transfer_request();
   auto compiled = core::CompileStartTransfer(start_req);
   if (!compiled.ok()) {
     resp.set_message(StatusMessage(compiled.status()));
-    return resp.SerializeAsString();
+    return resp;
   }
   // The receiver arm's destination unit names the worker to target.
   // In single-host deployments this is worker_<transfer_rank> (defaulting
@@ -441,11 +517,11 @@ std::string ReshardService::HandleRaidenStartTransfer(
       delivery_.controller->SubmitTransferProgram(worker_id, *compiled).Await();
   if (!submit_resp.ok()) {
     resp.set_message(StatusMessage(submit_resp.status()));
-    return resp.SerializeAsString();
+    return resp;
   }
   resp.set_success(submit_resp->success());
   resp.set_message(submit_resp->message());
-  return resp.SerializeAsString();
+  return resp;
 }
 
 }  // namespace reshard

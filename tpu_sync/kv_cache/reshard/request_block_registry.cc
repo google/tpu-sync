@@ -404,6 +404,37 @@ absl::StatusOr<bool> RequestBlockRegistry::CancelIfUnclaimed(
   return true;
 }
 
+std::vector<RequestBlockRegistry::RequestBlockStatus>
+RequestBlockRegistry::Status(const std::vector<RequestBlockKey>& keys) {
+  const double now = clock_();
+  absl::MutexLock lock(*mu_);
+  PurgeExpiredRequestBlocksLocked(now);
+  PurgeExpiredLifecycleLocked(now);
+  std::vector<RequestBlockStatus> statuses;
+  statuses.reserve(keys.size());
+  for (const RequestBlockKey& key : keys) {
+    const LifecycleKey lifecycle_key{key.first, key.second};
+    if (cancelled_.find(lifecycle_key) != cancelled_.end()) {
+      statuses.push_back(RequestBlockStatus::kCancelled);
+      continue;
+    }
+    if (claimed_.find(lifecycle_key) != claimed_.end()) {
+      statuses.push_back(RequestBlockStatus::kClaimed);
+      continue;
+    }
+    bool registered = false;
+    for (const auto& [block_key, registration] : request_blocks_) {
+      if (block_key.first == key.first && registration.uuid == key.second) {
+        registered = true;
+        break;
+      }
+    }
+    statuses.push_back(registered ? RequestBlockStatus::kRegistered
+                                  : RequestBlockStatus::kUnknown);
+  }
+  return statuses;
+}
+
 absl::StatusOr<std::map<RaidenId, RequestBlockRegistration,
                         RequestBlockRegistry::RaidenIdLess>>
 RequestBlockRegistry::LookupAndClaim(const std::string& req_id, int64_t uuid,
@@ -421,22 +452,14 @@ RequestBlockRegistry::LookupAndClaim(const std::string& req_id, int64_t uuid,
   }
   std::set<RaidenId, RaidenIdLess> claimed_units(units.begin(), units.end());
   auto existing_units_it = claimed_units_.find(lifecycle_key);
-  if (existing_units_it != claimed_units_.end()) {
-    auto owner_it = claimed_owners_.find(lifecycle_key);
-    const void* existing_owner =
-        owner_it == claimed_owners_.end() ? nullptr : owner_it->second;
-    if (existing_owner != claim_owner) {
-      return absl::InvalidArgumentError(
-          "Request block snapshot is already claimed by another planning "
-          "attempt");
-    }
-    if (existing_units_it->second != claimed_units) {
-      return absl::InvalidArgumentError(
-          "Request block snapshot was already claimed for a different "
-          "source unit set");
-    }
+  if (existing_units_it != claimed_units_.end() &&
+      existing_units_it->second != claimed_units) {
+    return absl::InvalidArgumentError(
+        "Request block snapshot was already claimed for a different "
+        "source unit set");
   }
-  std::map<RaidenId, RequestBlockRegistration, RaidenIdLess> result;
+  std::vector<decltype(request_blocks_)::iterator> claimed_rows;
+  claimed_rows.reserve(units.size());
   for (const RaidenId& unit : units) {
     auto it = request_blocks_.find(BlockKey{req_id, unit});
     if (it == request_blocks_.end() || it->second.uuid != uuid) {
@@ -444,13 +467,22 @@ RequestBlockRegistry::LookupAndClaim(const std::string& req_id, int64_t uuid,
           "Missing producer block registration for req_id=", req_id,
           ", uuid=", uuid, ", unit=", PythonRepr(unit)));
     }
-    result.emplace(unit, it->second);
+    claimed_rows.push_back(it);
   }
   // This is the claim linearization point: every requested rank has been
-  // validated and copied while cancellation is excluded by the shared lock.
+  // validated while cancellation is excluded by the shared lock. The claimed
+  // rows take the claim's TTL so they stay registered for as long as the claim
+  // is held; a producer cannot refresh them itself because Register refuses
+  // claimed generations.
+  std::map<RaidenId, RequestBlockRegistration, RaidenIdLess> result;
+  for (const auto& row : claimed_rows) {
+    auto& [block_key, registration] = *row;
+    registration.expires_at = now + ttl_s_;
+    result.emplace(block_key.second, registration);
+  }
   claimed_[lifecycle_key] = now + ttl_s_;
   claimed_units_[lifecycle_key] = claimed_units;
-  claimed_owners_[lifecycle_key] = claim_owner;
+  claimed_owners_[lifecycle_key].insert(claim_owner);
   auto completion_it = completed_units_.find(lifecycle_key);
   if (completion_it != completed_units_.end()) {
     completion_it->second.expires_at = now + ttl_s_;
@@ -474,15 +506,41 @@ bool RequestBlockRegistry::AbandonClaim(const std::string& req_id, int64_t uuid,
   absl::MutexLock lock(*mu_);
   auto claimed_it = claimed_.find(lifecycle_key);
   auto owner_it = claimed_owners_.find(lifecycle_key);
-  const void* existing_owner =
-      owner_it == claimed_owners_.end() ? nullptr : owner_it->second;
-  if (claimed_it == claimed_.end() || existing_owner != claim_owner) {
+  if (claimed_it == claimed_.end() || owner_it == claimed_owners_.end() ||
+      owner_it->second.erase(claim_owner) == 0) {
     return false;
   }
-  claimed_.erase(lifecycle_key);
-  claimed_units_.erase(lifecycle_key);
-  claimed_owners_.erase(lifecycle_key);
+  if (owner_it->second.empty()) {
+    claimed_.erase(lifecycle_key);
+    claimed_units_.erase(lifecycle_key);
+    claimed_owners_.erase(lifecycle_key);
+  }
   return true;
+}
+
+bool RequestBlockRegistry::CancelClaim(const std::string& req_id, int64_t uuid,
+                                       const void* claim_owner) {
+  const double now = clock_();
+  const LifecycleKey lifecycle_key{req_id, uuid};
+  absl::MutexLock lock(*mu_);
+  auto claimed_it = claimed_.find(lifecycle_key);
+  auto owner_it = claimed_owners_.find(lifecycle_key);
+  if (claimed_it == claimed_.end() || owner_it == claimed_owners_.end() ||
+      owner_it->second.erase(claim_owner) == 0 || !owner_it->second.empty()) {
+    return false;
+  }
+  RetireLocked(lifecycle_key);
+  cancelled_[lifecycle_key] = now + ttl_s_;
+  return true;
+}
+
+bool RequestBlockRegistry::ClaimIsShared(const std::string& req_id,
+                                         int64_t uuid,
+                                         const void* claim_owner) {
+  absl::MutexLock lock(*mu_);
+  auto owner_it = claimed_owners_.find(LifecycleKey{req_id, uuid});
+  return owner_it != claimed_owners_.end() &&
+         owner_it->second.size() > owner_it->second.count(claim_owner);
 }
 
 void RequestBlockRegistry::InvalidateUnitLocked(const RaidenId& unit) {

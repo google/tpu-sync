@@ -34,8 +34,10 @@
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "tpu_sync/core/controller/worker_service_server.h"
-#include "tpu_sync/core/kv_cache_manager_with_transfer.h"
 #include "tpu_sync/core/tpu_utils.h"
+#include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache_offload/backends/backend.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 
 namespace xla {
 class PjRtBuffer;
@@ -62,40 +64,51 @@ class NumaAwareKVCacheManager {
   NumaAwareKVCacheManager& operator=(NumaAwareKVCacheManager&&) = default;
 
 #ifndef WITHOUT_PYTHON
-  // JAX sharded constructor E2E (cache-only by default)
-  NumaAwareKVCacheManager(
+  // JAX sharded factory E2E (cache-only by default).
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
       nanobind::list device_arrays,
       std::optional<int> local_port = std::nullopt,
       std::optional<int> host_blocks_to_allocate = std::nullopt,
       bool unsafe_skip_buffer_lock = false, int parallelism = 1,
       int64_t node_id = 0, bool enable_shm = false);
 
-  // New transfer-enabled constructor (flat list of arrays, single shard per
-  // layer). enable_shm opts this manager's host buffers into the shared-memory
+  // Transfer-enabled factory (flat list of arrays, single shard per layer).
+  // |enable_shm| opts this manager's host buffers into the shared-memory
   // segments named by RAIDEN_SHM_KEY; without it the env var is ignored.
-  NumaAwareKVCacheManager(nanobind::list kv_caches, int64_t node_id,
-                          int64_t local_control_port, int64_t max_blocks,
-                          int64_t num_slots, double timeout_s,
-                          bool unsafe_skip_buffer_lock, int parallelism,
-                          bool enable_shm = false);
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
+      nanobind::list kv_caches, int64_t node_id, int64_t local_control_port,
+      int64_t max_blocks, int64_t num_slots, double timeout_s,
+      bool unsafe_skip_buffer_lock, int parallelism, bool enable_shm = false);
 #endif
 
-  // Raw PjRtBuffer constructor
-  NumaAwareKVCacheManager(
+  // Raw PjRtBuffer factory.
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
       const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
       std::optional<int> local_port = std::nullopt,
       std::optional<int> host_blocks_to_allocate = std::nullopt,
       bool unsafe_skip_buffer_lock = false, int parallelism = 1,
       int64_t node_id = 0, bool enable_shm = false);
 
-  // FFI metadata constructor (cache-only by default)
-  NumaAwareKVCacheManager(size_t num_layers, size_t num_shards,
-                          size_t slice_byte_size, std::optional<int> local_port,
-                          std::optional<int> host_blocks_to_allocate,
-                          int parallelism = 1);
+  // Raw PjRtBuffer transfer-enabled factory: the counterpart of the
+  // nanobind |kv_caches| factory above for callers that hold
+  // `xla::PjRtBuffer*` directly. |device_buffers| is laid out
+  // [layer][shard]. Starts the control server on |local_control_port| (0 for
+  // ephemeral) and reserves |num_slots| host staging slots of |max_blocks|
+  // blocks each, which StartRead/NotifyForRead require.
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
+      const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
+      int64_t node_id, int64_t local_control_port, int64_t max_blocks,
+      int64_t num_slots, double timeout_s, bool unsafe_skip_buffer_lock,
+      int parallelism, bool enable_shm = false);
 
-  // Test-only constructor for sub-manager mock injection
-  explicit NumaAwareKVCacheManager(
+  // FFI metadata factory (cache-only by default).
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
+      size_t num_layers, size_t num_shards, size_t slice_byte_size,
+      std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
+      int parallelism = 1);
+
+  // Test-only factory for sub-manager mock injection.
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
       std::vector<std::unique_ptr<KVCacheManagerWithTransfer>> sub_managers);
 
   ~NumaAwareKVCacheManager();
@@ -117,9 +130,16 @@ class NumaAwareKVCacheManager {
   int local_control_port() const;
   int64_t node_id() const;
 
-  uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx);
-  const uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) const;
-  size_t GetHostSize(size_t layer_idx, size_t shard_idx);
+  // Host staging buffer of (|layer_idx|, global |shard_idx|), forwarded to the
+  // owning sub-manager's const `GetHostBuffer()` at its local shard. Returns
+  // OutOfRange when |shard_idx| is not a global shard of this manager; the
+  // sub-manager's status is returned unchanged otherwise (OutOfRange: bad
+  // index; FailedPrecondition: the shard has no host buffer).
+  absl::StatusOr<absl::Span<const uint8_t>> GetHostBuffer(
+      size_t layer_idx, size_t shard_idx) const;
+  // Mutable view of the const `GetHostBuffer()`, with the same error contract.
+  absl::StatusOr<absl::Span<uint8_t>> GetHostBuffer(size_t layer_idx,
+                                                    size_t shard_idx);
 
   int64_t NotifyForRead(const std::string& req_id, uint64_t uuid,
                         const std::vector<int64_t>& block_ids);
@@ -152,6 +172,14 @@ class NumaAwareKVCacheManager {
 
   absl::Status UnlockBlocks(const std::vector<int>& block_ids);
 
+  void RegisterKVBackends(absl::Span<const kv_cache::BackendConfig> configs) {
+    for (auto& sub_manager : sub_managers_) {
+      if (sub_manager != nullptr && sub_manager->base() != nullptr) {
+        sub_manager->base()->RegisterKVBackends(configs);
+      }
+    }
+  }
+
   std::string DumpMetricsToString() const;
 
   absl::StatusOr<raiden::PjRtCopyFuture> H2d(
@@ -175,7 +203,7 @@ class NumaAwareKVCacheManager {
                   const std::vector<int64_t>& copy_sizes_major_dim = {});
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hWrite(
-      std::string peer, const std::vector<int>& src_block_ids,
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
       const std::vector<int>& dst_block_ids = {}, uint64_t uuid = 0,
       int layer_idx = -1);
 
@@ -186,7 +214,7 @@ class NumaAwareKVCacheManager {
       int layer_idx = -1);
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hRead(
-      std::string peer, const std::vector<int>& src_block_ids);
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids);
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hRead(
       const std::vector<RaidenTransferEndpoint>& remote_descriptors,
@@ -212,23 +240,44 @@ class NumaAwareKVCacheManager {
       const std::vector<int64_t>& dst_device_offsets,
       const std::vector<int64_t>& copy_sizes);
 
- private:
-#ifndef WITHOUT_PYTHON
-  NumaAwareKVCacheManager(UnpackedCache&& cache, std::optional<int> local_port,
-                          std::optional<int> host_blocks_to_allocate,
-                          bool unsafe_skip_buffer_lock, int parallelism,
-                          int64_t node_id = 0, bool enable_shm = false);
+  absl::StatusOr<raiden::PjRtCopyFuture> D2hWriteToBackend(
+      absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids,
+      const std::vector<int64_t>& dst_host_block_ids);
 
-  NumaAwareKVCacheManager(UnpackedCache&& cache, int64_t node_id,
-                          int64_t local_control_port, int64_t max_blocks,
-                          int64_t num_slots, double timeout_s,
-                          bool unsafe_skip_buffer_lock, int parallelism,
-                          bool enable_shm = false);
+  absl::StatusOr<raiden::PjRtCopyFuture> H2dReadFromBackend(
+      absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_host_block_ids,
+      const std::vector<int64_t>& dst_device_block_ids);
+
+  std::shared_ptr<kv_cache::backends::KVBackend> GetKVBackend(
+      absl::string_view backend_name) const;
+
+ private:
+  NumaAwareKVCacheManager() = default;
+  explicit NumaAwareKVCacheManager(
+      std::vector<std::unique_ptr<KVCacheManagerWithTransfer>> sub_managers);
+
+#ifndef WITHOUT_PYTHON
+  explicit NumaAwareKVCacheManager(nanobind::list device_arrays)
+      : device_arrays_(std::move(device_arrays)) {}
+
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
+      UnpackedCache&& cache, std::optional<int> local_port,
+      std::optional<int> host_blocks_to_allocate, bool unsafe_skip_buffer_lock,
+      int parallelism, int64_t node_id = 0, bool enable_shm = false);
+
+  static absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>> Create(
+      UnpackedCache&& cache, int64_t node_id, int64_t local_control_port,
+      int64_t max_blocks, int64_t num_slots, double timeout_s,
+      bool unsafe_skip_buffer_lock, int parallelism, bool enable_shm = false);
 
   std::optional<nanobind::list> device_arrays_;
 #endif
 
-  void InitSubManagers(
+  absl::Status InitSubManagers(
       const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
       std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
       bool unsafe_skip_buffer_lock, int parallelism, int64_t node_id,
@@ -245,8 +294,8 @@ class NumaAwareKVCacheManager {
 
   std::map<std::string, int> done_sending_counts_;
   std::map<std::string, int> done_recving_counts_;
+  std::map<std::string, int> failed_recving_counts_;
   std::map<std::string, int> req_expected_counts_;
-  std::set<std::string> failed_recving_set_;
   std::shared_ptr<MetricsCollector> metrics_collector_;
 };
 
@@ -258,8 +307,12 @@ class KVCacheManager {
   KVCacheManager& operator=(KVCacheManager&&) = default;
 
 #ifndef WITHOUT_PYTHON
-  // JAX sharded constructor E2E (cache-only by default)
-  KVCacheManager(
+  // Creates a cache-only manager over the sharded jax.Arrays in
+  // |device_arrays| (one entry per layer) and, when
+  // |raiden_controller_address| is set, starts the worker gRPC server on
+  // |raiden_worker_port|. Returns Internal if unpacking the arrays, building
+  // the NUMA-aware manager, or starting the gRPC server fails.
+  static absl::StatusOr<std::unique_ptr<KVCacheManager>> Create(
       nanobind::list device_arrays,
       std::optional<int> local_port = std::nullopt,
       std::optional<int> host_blocks_to_allocate = std::nullopt,
@@ -269,10 +322,12 @@ class KVCacheManager {
       std::optional<std::string> worker_id = std::nullopt, int64_t node_id = 0,
       bool enable_shm = false);
 
-  // New transfer-enabled constructor (flat list of arrays, single shard per
-  // layer). enable_shm opts this manager's host buffers into the shared-memory
-  // segments named by RAIDEN_SHM_KEY; without it the env var is ignored.
-  KVCacheManager(
+  // Creates a transfer-enabled manager over the flat list of per-layer
+  // arrays in |kv_caches| (single shard per layer). |enable_shm| opts this
+  // manager's host buffers into the shared-memory segments named by
+  // RAIDEN_SHM_KEY; without it the env var is ignored. Failure modes as for
+  // the cache-only Create().
+  static absl::StatusOr<std::unique_ptr<KVCacheManager>> CreateWithNodeId(
       nanobind::list kv_caches, int64_t node_id, int64_t local_control_port,
       int64_t max_blocks, int64_t num_slots, double timeout_s,
       bool unsafe_skip_buffer_lock, int parallelism, int raiden_worker_port = 0,
@@ -281,8 +336,8 @@ class KVCacheManager {
       bool enable_shm = false);
 #endif
 
-  // Raw PjRtBuffer constructor
-  KVCacheManager(
+  // Raw PjRtBuffer factory (cache-only by default).
+  static absl::StatusOr<std::unique_ptr<KVCacheManager>> Create(
       const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
       std::optional<int> local_port = std::nullopt,
       std::optional<int> host_blocks_to_allocate = std::nullopt,
@@ -291,16 +346,28 @@ class KVCacheManager {
       std::optional<std::string> raiden_controller_address = std::nullopt,
       std::optional<std::string> worker_id = std::nullopt, int64_t node_id = 0);
 
-  // FFI metadata constructor (cache-only by default)
-  KVCacheManager(
+  // Creates a transfer-enabled manager over raw PjRtBuffer pointers in
+  // |device_buffers| ([layer][device], control server + host staging slots;
+  // see the NumaAwareKVCacheManager counterpart). Starts the worker gRPC
+  // server when |raiden_controller_address| is set.
+  static absl::StatusOr<std::unique_ptr<KVCacheManager>> CreateFromPjRtBuffers(
+      const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
+      int64_t node_id, int64_t local_control_port, int64_t max_blocks,
+      int64_t num_slots, double timeout_s, bool unsafe_skip_buffer_lock,
+      int parallelism, int raiden_worker_port = 0,
+      std::optional<std::string> raiden_controller_address = std::nullopt,
+      std::optional<std::string> worker_id = std::nullopt);
+
+  // FFI metadata factory (cache-only by default).
+  static absl::StatusOr<std::unique_ptr<KVCacheManager>> Create(
       size_t num_layers, size_t num_shards, size_t slice_byte_size,
       std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
       int parallelism = 1, int raiden_worker_port = 0,
       std::optional<std::string> raiden_controller_address = std::nullopt,
       std::optional<std::string> worker_id = std::nullopt);
 
-  // Test-only constructor for sub-manager mock injection
-  explicit KVCacheManager(
+  // Test-only factory for sub-manager mock injection.
+  static absl::StatusOr<std::unique_ptr<KVCacheManager>> Create(
       std::vector<std::unique_ptr<KVCacheManagerWithTransfer>> sub_managers,
       int raiden_worker_port = 0,
       std::optional<std::string> raiden_controller_address = std::nullopt,
@@ -328,14 +395,20 @@ class KVCacheManager {
   int local_control_port() const { return numa_manager_->local_control_port(); }
   int64_t node_id() const { return numa_manager_->node_id(); }
 
-  uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) {
-    return numa_manager_->GetHostPointer(layer_idx, shard_idx);
+  // Host staging buffer of (|layer_idx|, global |shard_idx|); same error
+  // contract as `NumaAwareKVCacheManager::GetHostBuffer()` (OutOfRange: bad
+  // index; FailedPrecondition: the shard has no host buffer).
+  absl::StatusOr<absl::Span<uint8_t>> GetHostBuffer(size_t layer_idx,
+                                                    size_t shard_idx) {
+    return numa_manager_->GetHostBuffer(layer_idx, shard_idx);
   }
-  const uint8_t* GetHostPointer(size_t layer_idx, size_t shard_idx) const {
-    return numa_manager_->GetHostPointer(layer_idx, shard_idx);
+  absl::StatusOr<absl::Span<const uint8_t>> GetHostBuffer(
+      size_t layer_idx, size_t shard_idx) const {
+    return std::as_const(*numa_manager_).GetHostBuffer(layer_idx, shard_idx);
   }
-  size_t GetHostSize(size_t layer_idx, size_t shard_idx) {
-    return numa_manager_->GetHostSize(layer_idx, shard_idx);
+
+  void RegisterKVBackends(absl::Span<const kv_cache::BackendConfig> configs) {
+    numa_manager_->RegisterKVBackends(configs);
   }
 
   int64_t NotifyForRead(const std::string& req_id, uint64_t uuid,
@@ -428,7 +501,7 @@ class KVCacheManager {
   }
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hWrite(
-      std::string peer, const std::vector<int>& src_block_ids,
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids,
       const std::vector<int>& dst_block_ids = {}, uint64_t uuid = 0,
       int layer_idx = -1) {
     return numa_manager_->H2hWrite(std::move(peer), src_block_ids,
@@ -445,7 +518,7 @@ class KVCacheManager {
   }
 
   absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>> H2hRead(
-      std::string peer, const std::vector<int>& src_block_ids) {
+      transport::PeerEndpoint peer, const std::vector<int>& src_block_ids) {
     return numa_manager_->H2hRead(std::move(peer), src_block_ids);
   }
 
@@ -474,8 +547,36 @@ class KVCacheManager {
                                           dst_block_ids);
   }
 
+  absl::StatusOr<raiden::PjRtCopyFuture> D2hWriteToBackend(
+      absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids,
+      const std::vector<int64_t>& dst_host_block_ids) {
+    return numa_manager_->D2hWriteToBackend(
+        backends, block_keys, src_device_block_ids, dst_host_block_ids);
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> H2dReadFromBackend(
+      absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_host_block_ids,
+      const std::vector<int64_t>& dst_device_block_ids) {
+    return numa_manager_->H2dReadFromBackend(
+        backends, block_keys, src_host_block_ids, dst_device_block_ids);
+  }
+
+  std::shared_ptr<kv_cache::backends::KVBackend> GetKVBackend(
+      absl::string_view backend_name) const {
+    return numa_manager_->GetKVBackend(backend_name);
+  }
+
  private:
-  void StartGrpcServer(
+  // Adopts an already constructed |numa_manager|. The gRPC server is started
+  // separately by the factory.
+  explicit KVCacheManager(
+      std::unique_ptr<NumaAwareKVCacheManager> numa_manager);
+
+  absl::Status StartGrpcServer(
       int raiden_worker_port,
       std::optional<std::string> raiden_controller_address = std::nullopt,
       std::optional<std::string> worker_id = std::nullopt);

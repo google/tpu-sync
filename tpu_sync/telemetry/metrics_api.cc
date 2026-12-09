@@ -14,8 +14,11 @@
 
 #include "tpu_sync/telemetry/metrics_api.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -29,6 +32,7 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
@@ -38,21 +42,36 @@
 #include "tpu_sync/telemetry/buffered_metrics_exporter.h"
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/telemetry/prometheus_exporter.h"
+#include "tpu_sync/telemetry/prometheus_shm_exporter.h"
 
 namespace tpu_raiden::telemetry {
+
+std::optional<std::string> ResolveEnvVar(const char* env_var) {
+  if (env_var == nullptr) {
+    return std::nullopt;
+  }
+  const char* value = std::getenv(env_var);
+  if (value != nullptr && *value != '\0') {
+    absl::string_view trimmed = absl::StripAsciiWhitespace(value);
+    if (!trimmed.empty()) {
+      return std::string(trimmed);
+    }
+  }
+  return std::nullopt;
+}
 
 namespace {
 
 int ResolveExporterPort() {
-  const char* env_port = std::getenv(kPrometheusPortEnvVar);
-  if (env_port != nullptr && *env_port != '\0') {
+  if (std::optional<std::string> port_str =
+          ResolveEnvVar(kPrometheusPortEnvVar)) {
     int parsed_port = 0;
-    if (absl::SimpleAtoi(env_port, &parsed_port) && parsed_port >= kMinPort &&
+    if (absl::SimpleAtoi(*port_str, &parsed_port) && parsed_port >= kMinPort &&
         parsed_port <= kMaxPort) {
       return parsed_port;
     }
     LOG(WARNING) << "Invalid port specified in " << kPrometheusPortEnvVar
-                 << ": '" << env_port << "'. Expected integer in range ["
+                 << ": '" << *port_str << "'. Expected integer in range ["
                  << kMinPort << ", " << kMaxPort
                  << "]. Falling back to default port (" << kDefaultExporterPort
                  << ").";
@@ -60,20 +79,16 @@ int ResolveExporterPort() {
   return kDefaultExporterPort;
 }
 
-std::string ResolveExporterHost() {
-  const char* env_host = std::getenv(kPrometheusHostEnvVar);
-  if (env_host != nullptr && *env_host != '\0') {
-    return std::string(env_host);
-  }
-  return std::string(kDefaultExporterHost);
+std::string ResolveEnvVar(const char* env_var,
+                          absl::string_view default_value) {
+  return telemetry::ResolveEnvVar(env_var).value_or(std::string(default_value));
 }
 
-std::optional<std::string> ResolveLocalRank() {
-  const char* env_rank = std::getenv(kLocalRankEnvVar);
-  if (env_rank != nullptr && *env_rank != '\0') {
-    absl::string_view trimmed = absl::StripAsciiWhitespace(env_rank);
-    if (!trimmed.empty()) {
-      return std::string(trimmed);
+std::optional<std::string> ResolveWorkloadName() {
+  for (const char* env_var :
+       {kWorkloadNameEnvVar, "JOBSET_NAME", "WORKLOAD_NAME", "M_RUN_NAME"}) {
+    if (std::optional<std::string> val = telemetry::ResolveEnvVar(env_var)) {
+      return val;
     }
   }
   return std::nullopt;
@@ -104,16 +119,44 @@ void RaidenMetricStore::SetBackends(
   absl::MutexLock lock(mutex_);
   backends_ = std::move(backends);
   has_backends_.store(!backends_.empty(), std::memory_order_release);
+  cloud_logging_enabled_.store(false, std::memory_order_release);
 }
 
 bool RaidenMetricStore::HasBackends() const {
   return has_backends_.load(std::memory_order_acquire);
 }
 
+bool RaidenMetricStore::IsCloudLoggingEnabled() const {
+  return cloud_logging_enabled_.load(std::memory_order_acquire);
+}
+
 absl::Status RaidenMetricStore::InitializeFromBackendNames(
     absl::Span<const absl::string_view> backend_names) {
+  // Pre-validate all backend names first to guarantee all-or-nothing semantics:
+  // if any backend name is unrecognized, existing backends remain unchanged.
+  for (absl::string_view backend_key : backend_names) {
+    std::string name =
+        absl::AsciiStrToLower(absl::StripAsciiWhitespace(backend_key));
+    if (name.empty()) {
+      continue;
+    }
+    if (name == kPrometheus || name == kBuffered ||
+        name == kCloudLogging
+    ) {
+      continue;
+    }
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unknown telemetry backend: ", backend_key));
+  }
+
+  // Clear any existing backends so that previous global metric registrations
+  // are unregistered before new ones are built.
+  SetBackends({});
+
   std::vector<std::unique_ptr<MetricsBackend>> new_backends;
   absl::flat_hash_set<std::string> seen_backends;
+  bool enable_cloud_logging = false;
+  bool has_buffered_exporter = false;
 
   for (absl::string_view backend_key : backend_names) {
     std::string name =
@@ -122,21 +165,40 @@ absl::Status RaidenMetricStore::InitializeFromBackendNames(
       continue;
     }
     if (name == kPrometheus) {
-      new_backends.push_back(
-          std::make_unique<PrometheusExporter>(ExporterOptions{
-              .bind_address = ResolveExporterHost(),
-              .port = ResolveExporterPort(),
-              .local_rank = ResolveLocalRank(),
-          }));
-    } else if (name == kBuffered) {
-      new_backends.push_back(std::make_unique<BufferedMetricsExporter>());
-    } else {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unknown telemetry backend: ", backend_key));
+      ExporterOptions exporter_options = {
+          .bind_address =
+              ResolveEnvVar(kPrometheusHostEnvVar, kDefaultExporterHost),
+          .port = ResolveExporterPort(),
+          .local_rank = ResolveEnvVar(kLocalRankEnvVar),
+          .shm_dir = ResolveEnvVar(kTelemetryMultiprocDirEnvVar),
+      };
+      if (exporter_options.shm_dir) {
+        if (!exporter_options.local_rank) {
+          LOG_FIRST_N(INFO, 1) << kLocalRankEnvVar << " is not set while "
+                               << kTelemetryMultiprocDirEnvVar
+                               << " is set; PrometheusShmExporter will omit "
+                                  "the local_rank label.";
+        }
+        new_backends.push_back(
+            std::make_unique<PrometheusShmExporter>(
+                std::move(exporter_options)));
+      } else {
+        new_backends.push_back(
+            std::make_unique<PrometheusExporter>(std::move(exporter_options)));
+      }
+    } else if (name == kBuffered || name == kCloudLogging) {
+      if (!has_buffered_exporter) {
+        new_backends.push_back(std::make_unique<BufferedMetricsExporter>());
+        has_buffered_exporter = true;
+      }
+      if (name == kCloudLogging) {
+        enable_cloud_logging = true;
+      }
     }
   }
 
   SetBackends(std::move(new_backends));
+  cloud_logging_enabled_.store(enable_cloud_logging, std::memory_order_release);
   return absl::OkStatus();
 }
 
@@ -146,7 +208,7 @@ absl::Status RaidenMetricStore::InitializeFromEnvironment() {
   }
   const char* env = std::getenv(kTelemetryBackendsEnvVar);
   if (env == nullptr) {
-    return absl::OkStatus();
+    return InitializeFromBackendNames({kBuffered});
   }
   std::vector<absl::string_view> backend_names =
       absl::StrSplit(env, absl::ByChar(','), absl::SkipWhitespace());
@@ -211,6 +273,68 @@ RaidenMetricStore::GetAndResetMetricSamples() {
     }
   }
   return result;
+}
+
+std::string RaidenMetricStore::FlushToCloudLogging(absl::string_view phase,
+                                                   uint64_t uuid,
+                                                   absl::string_view req_id) {
+  if (!IsCloudLoggingEnabled()) {
+    return "";
+  }
+  auto samples = GetAndResetMetricSamples();
+  std::string metrics_json;
+  for (const auto& [key, vals] : samples) {
+    size_t finite_count = 0;
+    double sum = 0.0;
+    double min_v = 0.0;
+    double max_v = 0.0;
+    double latest = 0.0;
+    for (double v : vals) {
+      if (!std::isfinite(v)) {
+        continue;
+      }
+      if (finite_count == 0) {
+        min_v = v;
+        max_v = v;
+      } else {
+        min_v = std::min(min_v, v);
+        max_v = std::max(max_v, v);
+      }
+      sum += v;
+      latest = v;
+      ++finite_count;
+    }
+    if (finite_count == 0) {
+      continue;
+    }
+    if (!metrics_json.empty()) {
+      absl::StrAppend(&metrics_json, ",");
+    }
+    absl::StrAppend(&metrics_json, "\"", absl::CEscape(key),
+                    "\":{\"count\":", finite_count, ",\"sum\":", sum,
+                    ",\"min\":", min_v, ",\"max\":", max_v,
+                    ",\"latest\":", latest, "}");
+  }
+  if (metrics_json.empty()) {
+    return "";
+  }
+  std::string workload_field;
+  if (std::optional<std::string> workload = ResolveWorkloadName()) {
+    workload_field =
+        absl::StrCat(",\"workload\":\"", absl::CEscape(*workload), "\"");
+  }
+  std::string req_id_field;
+  if (!req_id.empty()) {
+    req_id_field = absl::StrCat(",\"req_id\":\"", absl::CEscape(req_id), "\"");
+  }
+  std::string line = absl::StrCat(
+      "{\"severity\":\"INFO\",\"component\":\"tpu_raiden.weight_synchronizer\"",
+      workload_field, ",\"phase\":\"", absl::CEscape(phase),
+      "\",\"uuid\":", uuid, req_id_field, ",\"raiden_telemetry\":{",
+      metrics_json, "}}\n");
+  std::fwrite(line.data(), 1, line.size(), stdout);
+  std::fflush(stdout);
+  return line;
 }
 
 }  // namespace tpu_raiden::telemetry

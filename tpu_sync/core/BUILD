@@ -19,9 +19,19 @@ package(default_visibility = ["//visibility:public"])
 
 header_only_cc_info(
     name = "tsl_platform_headers",
+    defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
     deps = [
         "@xla//xla/tsl/platform:errors",
         "@xla//xla/tsl/platform:statusor",
+    ],
+)
+
+header_only_cc_info(
+    name = "xla_pjrt_headers",
+    defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
+    deps = [
+        "@xla//xla/pjrt:common_pjrt_client",
+        "@xla//xla/pjrt:pjrt_client",
     ],
 )
 
@@ -36,22 +46,10 @@ cc_library(
     ],
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
-)
-
-cc_library(
-    name = "status_macros",
-    hdrs = [
-        "status_macros.h",
-    ],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = ["-use_header_modules"],
-    visibility = ["//visibility:public"],
     deps = [
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status",
+        "//tpu_sync/proto:worker_service_cc_proto",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/transport:peer_endpoint",
     ],
 )
 
@@ -89,8 +87,10 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":raw_transfer_core",
+        ":xla_pjrt_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
         "@xla//xla/pjrt/c:pjrt_c_api_raw_buffer_extension_hdrs",
         "@xla//xla/pjrt/c:pjrt_c_api_raw_buffer_internal",
@@ -105,12 +105,63 @@ cc_test(
         "-fexceptions",
     ],
     features = ["-use_header_modules"],
+    tags = ["no_oss"],
     deps = [
         ":buffer_utils",
+        ":tsl_platform_headers",
+        ":xla_pjrt_headers",
         "@com_google_googletest//:gtest_main",
-        "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
-        "@xla//xla/tsl/platform:statusor",
+    ],
+)
+
+cc_library(
+    name = "staging_arena",
+    srcs = ["staging_arena.cc"],
+    hdrs = ["staging_arena.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":host_memory_allocator",
+        ":xla_pjrt_headers",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/kv_cache:logical_block_manager",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "staging_arena_test",
+    size = "small",
+    srcs = ["staging_arena_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":host_memory_allocator",
+        ":staging_arena",
+        ":tsl_platform_headers",
+        ":xla_pjrt_headers",
+        "//tpu_sync/kv_cache:logical_block_manager",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -129,25 +180,42 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
+        ":numa_thread_pool",
         ":raw_transfer_core",
+        ":staging_arena",
         ":tpu_utils",
         ":xla_raw_transfer_headers",
+        "//tpu_sync/common:trace",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/telemetry:metrics_api",
         "//tpu_sync/transport:block_transport",
         "//tpu_sync/transport:block_transport_delegate",
         "//tpu_sync/transport:buffer_push_task",
+        "//tpu_sync/transport:peer_endpoint",
+        "//tpu_sync/transport:transfer_session",
+        "@com_github_grpc_grpc//:grpc++",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
     ],
     alwayslink = 1,
 )
 
 header_only_cc_info(
     name = "xla_raw_transfer_headers",
+    defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_MACROS"],
     deps = [
         "@xla//xla:future",
         "@xla//xla:shape_util",
@@ -188,6 +256,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":tpu_utils",
+        ":xla_compat",
         ":xla_raw_transfer_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:node_hash_map",
@@ -213,8 +282,10 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
+        ":xla_pjrt_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/strings",
-        "@xla//xla/pjrt:pjrt_client",
+        "@com_google_absl//absl/synchronization",
         "@xla//xla/tsl/platform:logging",
     ],
 )
@@ -253,18 +324,93 @@ cc_library(
     deps = [
         ":host_memory_allocator",
         ":xla_raw_transfer_headers",
+        "//tpu_sync/kv_cache:kv_cache_manager_base",
+        "//tpu_sync/kv_cache:pool_layout",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
         "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+# Encapsulates version-fragile XLA PJRT types. Uses header-only XLA deps so the
+# extension resolves symbols dynamically against the runtime loaded in process.
+cc_library(
+    name = "xla_compat",
+    srcs = ["xla_compat.cc"],
+    hdrs = ["xla_compat.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":xla_raw_transfer_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        # buildcleaner: keep
+        "@xla//xla/pjrt/c:pjrt_c_api_raw_buffer_external",
+        # buildcleaner: keep
+        "//third_party/jax:raiden_jax_version",
+    ],
+)
+
+cc_library(
+    name = "layout_utils",
+    srcs = ["layout_utils.cc"],
+    hdrs = ["layout_utils.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla:shape_util",
+    ],
+)
+
+cc_test(
+    name = "layout_utils_test",
+    size = "small",
+    srcs = ["layout_utils_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    tags = ["no_oss"],
+    deps = [
+        ":layout_utils",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/hlo/parser:hlo_parser",
     ],
 )
 
 cc_library(
     name = "raw_transfer_core",
+    srcs = [
+        "raw_transfer_core.cc",
+    ],
     hdrs = [
         "raiden_future.h",
         "raw_transfer_core.h",
@@ -276,14 +422,76 @@ cc_library(
     ],
     features = ["-use_header_modules"],
     deps = [
+        ":tpu_utils",
+        ":xla_compat",
         ":xla_raw_transfer_headers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         # buildcleaner: keep
         "@xla//xla/pjrt/c:pjrt_c_api_raw_buffer_external",
-        "@xla//xla/tsl/concurrency:async_value",
+        "//tpu_sync/common:trace",
+        "//tpu_sync/transport:block_transport_delegate",
+    ],
+)
+
+cc_test(
+    name = "raw_transfer_slice_test",
+    srcs = ["raw_transfer_slice_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":raw_transfer_core",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+    ],
+)
+
+cc_library(
+    name = "raw_dma_pacer",
+    srcs = ["raw_dma_pacer.cc"],
+    hdrs = ["raw_dma_pacer.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:no_destructor",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@xla//xla:future",
+    ],
+)
+
+cc_test(
+    name = "raw_dma_pacer_test",
+    srcs = ["raw_dma_pacer_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":raw_dma_pacer",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:future",
     ],
 )
 
@@ -301,10 +509,12 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":raw_transfer_core",
-        ":status_macros",
         ":xla_raw_transfer_headers",
+        "//tpu_sync/common:trace",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -317,9 +527,12 @@ cc_library(
     deps = [
         ":raiden_transfer_endpoint",
         ":raw_transfer_core",
-        ":status_macros",
+        "//tpu_sync/kv_cache_offload/backends:backend",
         "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/transport:peer_endpoint",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
@@ -370,6 +583,10 @@ cc_test(
         ":kv_manager_holder",
         ":raiden_transfer_endpoint",
         "//tpu_sync/core/controller:test_util",
+        "//tpu_sync/kv_cache_offload/backends:backend",
+        "//tpu_sync/transport:peer_endpoint",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_googletest//:gtest_main",
     ],
 )
@@ -409,13 +626,8 @@ cc_test(
 )
 
 cc_library(
-    name = "kv_cache_manager_with_transfer",
-    srcs = [
-        "kv_cache_manager_with_transfer.cc",
-    ],
-    hdrs = [
-        "kv_cache_manager_with_transfer.h",
-    ],
+    name = "control_plane_backend_hdrs",
+    hdrs = ["control_plane_backend.h"],
     copts = [
         "-fno-strict-aliasing",
         "-fexceptions",
@@ -423,31 +635,135 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
-        ":host_memory_allocator",
-        ":metrics_collector",
-        ":pool_reshard_send_slots",
-        ":raiden_manager_base",
-        ":raiden_transfer_endpoint",
-        ":raw_transfer_core",
-        ":status_macros",
-        ":tpu_utils",
-        "//tpu_sync/kv_cache:kv_cache_manager_base",
-        "//tpu_sync/kv_cache:pool_layout",
-        "//tpu_sync/telemetry:metrics_api",
-        "//tpu_sync/telemetry:metrics_backend",
-        "//tpu_sync/transport:block_transport",
-        "//tpu_sync/transport:block_transport_delegate",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_library(
+    name = "tcp_control_plane_backend",
+    srcs = ["tcp_control_plane_backend.cc"],
+    hdrs = ["tcp_control_plane_backend.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":control_plane_backend_hdrs",
+        "//tpu_sync/fault_injection:hooks",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
-        "@com_google_absl//absl/types:span",
-        "@xla//xla/pjrt:pjrt_client",
-        "@xla//xla/tsl/platform:errors",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_library(
+    name = "grpc_control_plane_backend",
+    srcs = ["grpc_control_plane_backend.cc"],
+    hdrs = ["grpc_control_plane_backend.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = [
+        "-use_header_modules",
+        "-layering_check",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":control_plane_backend_hdrs",
+        "//tpu_sync/common:grpc_util",
+        "//tpu_sync/common/control_pipe:control_pipe_types",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/proto:kv_cache_control_plane_service_cc_grpc",
+        "//tpu_sync/proto:kv_cache_control_plane_service_cc_proto",
+        "@com_github_grpc_grpc//:grpc++",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_library(
+    name = "control_plane_backend",
+    srcs = ["control_plane_backend.cc"],
+    hdrs = ["control_plane_backend.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":control_plane_backend_hdrs",
+        ":grpc_control_plane_backend",
+        ":tcp_control_plane_backend",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_test(
+    name = "control_plane_backend_test",
+    size = "small",
+    srcs = ["control_plane_backend_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":control_plane_backend",
+        ":grpc_control_plane_backend",
+        ":tcp_control_plane_backend",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+# Transitional forwarding target. KVCacheManagerWithTransfer and the transfer /
+# reshard sessions moved to //tpu_sync/kv_cache. Depend
+# on //tpu_sync/kv_cache:kv_cache_manager_with_transfer
+# directly; this shim will be removed once all callers migrate.
+cc_library(
+    name = "kv_cache_manager_with_transfer",
+    hdrs = ["kv_cache_manager_with_transfer.h"],
+    features = ["-use_header_modules"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
     ],
 )
 
@@ -466,6 +782,7 @@ cc_library(
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
+        ":xla_pjrt_headers",
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
@@ -473,7 +790,6 @@ cc_library(
         "@com_google_absl//absl/types:span",
         "@xla//xla:literal",
         "@xla//xla:shape_util",
-        "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",
     ],
 )
@@ -534,9 +850,13 @@ cc_test(
         ":host_memory_allocator",
         ":tpu_pjrt_manager",
         ":utils",
+        ":xla_compat",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:str_format",
+        "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
         "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
@@ -579,6 +899,9 @@ cc_test(
     deps = [
         ":tpu_pjrt_manager",
         ":tpu_utils",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/strings:string_view",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/tsl/platform:logging",
         "@xla//xla/tsl/platform:statusor",
@@ -605,20 +928,64 @@ cc_test(
     deps = [
         ":host_memory_allocator",
         ":raiden_manager_base",
-        ":raw_transfer_core",
         ":tpu_pjrt_manager",
         ":tpu_utils",
-        "@com_google_absl//absl/status",
+        "//tpu_sync/transport:block_transport_delegate",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
-        "@xla//xla:future",
-        "@xla//xla:literal",
-        "@xla//xla/pjrt:pjrt_client",
+        "@com_google_absl//absl/types:span",
         "@xla//xla/pjrt/c:pjrt_c_api_raw_buffer_external",  # build_cleaner: keep
         "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
+    ],
+)
+
+cc_test(
+    name = "raiden_manager_base_host_buffer_test",
+    srcs = ["raiden_manager_base_host_buffer_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    tags = ["no_oss"],
+    deps = [
+        ":raiden_manager_base",
+        "//tpu_sync/transport:block_transport_delegate",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "raiden_manager_base_teardown_test",
+    srcs = ["raiden_manager_base_teardown_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    tags = ["no_oss"],
+    deps = [
+        ":raiden_manager_base",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/transport:block_transport_delegate",
+        "//tpu_sync/transport:buffer_push_task",
+        "//tpu_sync/transport:transfer_session",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
     ],
 )
 
@@ -649,6 +1016,29 @@ cc_test(
         "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
+    ],
+)
+
+cc_test(
+    name = "raw_transfer_bounds_test",
+    srcs = ["raw_transfer_bounds_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    tags = ["no_oss"],
+    deps = [
+        ":buffer_utils",
+        ":raw_transfer_core",
+        ":raw_transfer_impl",
+        ":tsl_platform_headers",
+        ":utils",
+        ":xla_pjrt_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
     ],
 )
 
@@ -710,39 +1100,6 @@ cc_test(
     ],
 )
 
-cc_test(
-    name = "kv_cache_manager_with_transfer_test",
-    srcs = ["kv_cache_manager_with_transfer_test.cc"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = [
-        "-use_header_modules",
-        "-layering_check",
-    ],
-    tags = [
-        "no_oss",
-        "requires-jellyfish",
-    ],
-    deps = [
-        ":kv_cache_manager_with_transfer",
-        ":raw_transfer_core",
-        ":tpu_pjrt_manager",
-        "//tpu_sync/kv_cache:kv_cache_manager_base",
-        "//tpu_sync/telemetry:metrics_api",
-        "//tpu_sync/telemetry:mock_metrics_backend",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest_main",
-        "@xla//xla:future",
-        "@xla//xla/pjrt:pjrt_client",
-        "@xla//xla/tsl/platform:statusor",
-        "@xla//xla/tsl/platform:test",
-        "@xla//xla/tsl/platform:test_main",
-    ],
-)
-
 # Hardware-free unit test for the ip wire-encoding.
 cc_test(
     name = "kv_cache_manager_with_transfer_ip_test",
@@ -756,110 +1113,8 @@ cc_test(
         "-layering_check",
     ],
     deps = [
-        ":kv_cache_manager_with_transfer",
+        ":tcp_control_plane_backend",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_test(
-    name = "kv_cache_manager_with_transfer_pool_reshard_test",
-    srcs = ["kv_cache_manager_with_transfer_pool_reshard_test.cc"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = [
-        "-use_header_modules",
-        "-layering_check",
-    ],
-    deps = [
-        ":kv_cache_manager_with_transfer",
-        "//tpu_sync/kv_cache:kv_cache_manager_base",
-        "//tpu_sync/kv_cache:pool_layout",
-        "//tpu_sync/rpc:raiden_service_cc_proto",
-        "//tpu_sync/telemetry:metrics_api",
-        "//tpu_sync/telemetry:mock_metrics_backend",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/time",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_test(
-    name = "kv_cache_manager_perf_test",
-    timeout = "long",
-    srcs = ["kv_cache_manager_perf_test.cc"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = [
-        "-use_header_modules",
-        "-layering_check",
-    ],
-    tags = [
-        "no_oss",
-        "notap",
-        "requires-ghostfish:4",
-    ],
-    deps = [
-        ":host_memory_allocator",
-        ":raw_transfer_core",
-        ":tpu_pjrt_manager",
-        ":tpu_utils",
-        "//tpu_sync/kv_cache:kv_cache_manager_base",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/time",
-        "@com_google_absl//absl/types:span",
-        "@xla//xla:future",
-        "@xla//xla:types",
-        "@xla//xla/pjrt:pjrt_client",
-        "@xla//xla/tsl/platform:statusor",
-        "@xla//xla/tsl/platform:test",
-        "@xla//xla/tsl/platform:test_main",
-    ],
-)
-
-cc_test(
-    name = "kv_cache_manager_with_transfer_perf_test",
-    timeout = "long",
-    srcs = ["kv_cache_manager_with_transfer_perf_test.cc"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = [
-        "-use_header_modules",
-        "-layering_check",
-    ],
-    tags = [
-        "no_oss",
-        "notap",
-        "requires-ghostfish:4",
-    ],
-    deps = [
-        ":host_memory_allocator",
-        ":kv_cache_manager_with_transfer",
-        ":raw_transfer_core",
-        ":tpu_pjrt_manager",
-        "//tpu_sync/kv_cache:kv_cache_manager_base",
-        "@com_google_absl//absl/flags:flag",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/time",
-        "@com_google_absl//absl/types:span",
-        "@xla//xla:future",
-        "@xla//xla/pjrt:pjrt_client",
-        "@xla//xla/tsl/platform:statusor",
-        "@xla//xla/tsl/platform:test",
-        "@xla//xla/tsl/platform:test_main",
     ],
 )
 

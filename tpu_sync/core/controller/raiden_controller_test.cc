@@ -14,12 +14,16 @@
 
 #include "tpu_sync/core/controller/raiden_controller.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -44,6 +48,8 @@
 #include "tpu_sync/core/controller/test_util.h"
 #include "tpu_sync/core/kv_manager_holder.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
+#include "tpu_sync/kv_cache_offload/backends/backend.h"
+#include "tpu_sync/kv_cache_offload/kv_cache_store_backend_factory.h"
 #include "tpu_sync/proto/worker_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 
@@ -1052,9 +1058,6 @@ TEST_F(RaidenControllerTest, TransferBuffersMatchesSrcEndpointGroupsByNodeId) {
 
 // Strict matching on the src side too: a local worker whose node_id has no
 // source group is a hard error, never a broadcast to some other node's shards.
-// (Asserted with a SINGLE registered worker: the per-worker loop dispatches
-// each RPC before validating the next, so with >1 worker an earlier RPC would
-// already be in flight when the mismatch is detected.)
 TEST_F(RaidenControllerTest, TransferBuffersUnmatchedSrcNodeIdFails) {
   ShardAwareMockTransferManager mock;
   test_server_->service->SetTransferManager(KVManagerHolder(&mock));
@@ -1082,6 +1085,102 @@ TEST_F(RaidenControllerTest, TransferBuffersUnmatchedSrcNodeIdFails) {
   // Never broadcast: no worker RPC was issued at all.
   EXPECT_EQ(mock.vector_h2h_read_calls, 0);
   EXPECT_EQ(mock.h2h_read_calls, 0);
+}
+
+// With >1 worker, a node_id mismatch on a later worker must still fail before
+// any worker RPC is issued; otherwise the earlier worker's copy is left running
+// after the caller has seen the error. worker_0 sorts before worker_1, and only
+// node 0 has a destination group.
+TEST_F(RaidenControllerTest, TransferBuffersUnmatchedNodeIdDispatchesNoWorker) {
+  auto test_server2 = CreateTestWorkerServer();
+  ShardAwareMockTransferManager mock0;  // node_id 0
+  ShardAwareMockTransferManager mock1;  // node_id 1
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock0));
+  test_server2->service->SetTransferManager(KVManagerHolder(&mock1));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/5, /*num_shards=*/2,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address,
+                        /*node_id=*/0);
+  RegisterAndInitWorker(*controller, "worker_1", test_server2->server_address,
+                        /*node_id=*/1);
+
+  std::vector<Buffer> src_buffers;
+  src_buffers.emplace_back(/*index=*/1, std::vector<BufferShard>{},
+                           std::nullopt, ::tpu_sync::rpc::MEMORY_TYPE_DRAM);
+  Buffer dst_buf(/*index=*/2, std::vector<BufferShard>{}, std::nullopt,
+                 ::tpu_sync::rpc::MEMORY_TYPE_DRAM);
+  dst_buf.set_remote_worker_endpoints(
+      {::tpu_raiden::RaidenWorkerEndpoints{0, "peer_0", {{"ep:1", {0, 1}}}}});
+  std::vector<Buffer> dst_buffers;
+  dst_buffers.push_back(std::move(dst_buf));
+
+  EXPECT_THAT(
+      controller->TransferBuffers(src_buffers, dst_buffers).Await(),
+      StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("node_id 1")));
+  // Worker RPCs are asynchronous: give a wrongly issued one time to arrive.
+  absl::SleepFor(absl::Milliseconds(100));
+  EXPECT_EQ(mock0.vector_h2h_write_calls, 0);
+  EXPECT_EQ(mock1.vector_h2h_write_calls, 0);
+}
+
+// Local HBM -> remote with no staging supplied auto-allocates local staging
+// blocks; a node_id mismatch must not leave them allocated.
+TEST_F(RaidenControllerTest,
+       TransferBuffersUnmatchedNodeIdDoesNotLeakAutoStaging) {
+  ShardAwareMockTransferManager mock;
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/5, /*num_shards=*/2,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address,
+                        /*node_id=*/0);
+
+  std::vector<Buffer> src_buffers;
+  src_buffers.emplace_back(/*index=*/1, std::vector<BufferShard>{},
+                           std::nullopt, ::tpu_sync::rpc::MEMORY_TYPE_HBM);
+  Buffer dst_buf(/*index=*/2, std::vector<BufferShard>{}, std::nullopt,
+                 ::tpu_sync::rpc::MEMORY_TYPE_DRAM);
+  dst_buf.set_remote_worker_endpoints(
+      {::tpu_raiden::RaidenWorkerEndpoints{7, "peer_7", {{"ep:1", {0, 1}}}}});
+  std::vector<Buffer> dst_buffers;
+  dst_buffers.push_back(std::move(dst_buf));
+
+  EXPECT_THAT(controller->TransferBuffers(src_buffers, dst_buffers).Await(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_EQ(controller->block_manager()->num_locked_blocks(), 0);
+}
+
+// Same as above, but the failure comes from building the worker request
+// (negative buffer index), which happens after staging is auto-allocated.
+TEST_F(RaidenControllerTest,
+       TransferBuffersRequestBuildFailureReleasesAutoStaging) {
+  ShardAwareMockTransferManager mock;
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock));
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/5, /*num_shards=*/2,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address,
+                        /*node_id=*/0);
+
+  std::vector<Buffer> src_buffers;
+  src_buffers.emplace_back(/*index=*/-1, std::vector<BufferShard>{},
+                           std::nullopt, ::tpu_sync::rpc::MEMORY_TYPE_HBM);
+  Buffer dst_buf(/*index=*/2, std::vector<BufferShard>{}, std::nullopt,
+                 ::tpu_sync::rpc::MEMORY_TYPE_DRAM);
+  dst_buf.set_remote_worker_endpoints(
+      {::tpu_raiden::RaidenWorkerEndpoints{0, "peer_0", {{"ep:1", {0, 1}}}}});
+  std::vector<Buffer> dst_buffers;
+  dst_buffers.push_back(std::move(dst_buf));
+
+  EXPECT_THAT(controller->TransferBuffers(src_buffers, dst_buffers).Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("negative index")));
+  EXPECT_EQ(controller->block_manager()->num_locked_blocks(), 0);
 }
 
 // The controller rejects a second worker that registers a duplicate non-zero
@@ -1410,6 +1509,386 @@ TEST_F(RaidenControllerTest, TransferBuffersRemoteDramToLocalHbmSuccess) {
   EXPECT_EQ(mock_mgr.last_peer, "remote_host:9090");
   EXPECT_THAT(mock_mgr.last_src_offsets, ElementsAre(0));
   EXPECT_THAT(mock_mgr.last_dst_offsets, ElementsAre(1));
+}
+
+// Builds a minimal valid secondary-backend config with the tp axis declared:
+// the worker rejects a tp_rank without a tp_size.
+kv_cache::BackendConfig PosixTestConfig(int tp_rank = 0, int tp_size = 1) {
+  kv_cache::BackendConfig cfg;
+  cfg.type = "posix";
+  cfg.parallelism.tp_rank = tp_rank;
+  cfg.parallelism.tp_size = tp_size;
+  return cfg;
+}
+
+// ===========================================================================
+// Secondary Backend Registration & Worker Transfer Dispatch
+// ===========================================================================
+
+TEST_F(RaidenControllerTest, WorkerBackendLookup) {
+  MockTransferManager mgr;
+  KVManagerHolder holder(&mgr);
+
+  EXPECT_EQ(holder.GetKVBackend("posix"), nullptr);
+  holder.RegisterKVBackends({PosixTestConfig()});
+
+  auto backend = holder.GetKVBackend("posix");
+  EXPECT_NE(backend, nullptr);
+  EXPECT_EQ(backend->name(), "posix");
+  EXPECT_EQ(holder.GetKVBackend("nonexistent"), nullptr);
+}
+
+// The worker aborts on an invalid storage config; MockTransferManager mirrors
+// that contract. These tests need no fixture: they never start a server.
+TEST(RaidenControllerDeathTest, WorkerBackendDiesOnTpRankWithoutTpSize) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  MockTransferManager mgr;
+  KVManagerHolder holder(&mgr);
+  EXPECT_DEATH(holder.RegisterKVBackends({PosixTestConfig(/*tp_rank=*/0,
+                                                          /*tp_size=*/-1)}),
+               "tp_rank 0 was given without tp_size");
+}
+
+TEST(RaidenControllerDeathTest, WorkerBackendDiesOnPpRankWithoutPpSize) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  kv_cache::BackendConfig cfg = PosixTestConfig();
+  cfg.parallelism.pp_rank = 1;  // pp_size left undeclared.
+  MockTransferManager mgr;
+  KVManagerHolder holder(&mgr);
+  EXPECT_DEATH(holder.RegisterKVBackends({cfg}),
+               "pp_rank 1 was given without pp_size");
+}
+
+TEST_F(RaidenControllerTest, WorkerBackendAcceptsPpAxis) {
+  kv_cache::BackendConfig cfg = PosixTestConfig();
+  cfg.parallelism.pp_size = 2;
+  cfg.parallelism.pp_rank = 1;
+  MockTransferManager mgr;
+  KVManagerHolder holder(&mgr);
+  holder.RegisterKVBackends({cfg});
+  auto backend = holder.GetKVBackend("posix");
+  ASSERT_NE(backend, nullptr);
+  ASSERT_NE(backend->mapper(), nullptr);
+  EXPECT_EQ(backend->mapper()->pp_size(), 2);
+  EXPECT_EQ(backend->mapper()->shards_per_block(), 2);
+}
+
+TEST_F(RaidenControllerTest, InitializeSecondaryBackendsProgrammaticConfig) {
+  kv_cache::BackendConfig cfg = PosixTestConfig();
+  cfg.SetProperty("storage_io_thread_pool_size", "32");
+  std::vector<kv_cache::BackendConfig> configs = {cfg};
+
+  MockTransferManager mgr;
+  KVManagerHolder holder(&mgr);
+  holder.RegisterKVBackends(configs);
+
+  auto posix = holder.GetKVBackend("posix");
+  ASSERT_NE(posix, nullptr);
+  EXPECT_EQ(posix->GetIntProperty("storage_io_thread_pool_size"), 32);
+  EXPECT_EQ(posix->GetIntProperty("tp_rank"), 0);
+}
+
+TEST_F(RaidenControllerTest, TransferBackendBuffersDispatchesOffloadAndRecall) {
+  MockTransferManager mock_mgr;
+  mock_mgr.RegisterKVBackends({PosixTestConfig()});
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock_mgr));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/5, /*num_shards=*/1,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address);
+
+  ::tpu_sync::proto::BackendTransferSpec backend_spec;
+  backend_spec.set_name("posix");
+
+  // OFFLOAD: D2hWriteToBackend(..., src_device_block_ids, dst_host_block_ids),
+  // so the HBM id must arrive as the source and the host id as the destination.
+  auto offload_status = controller->TransferBackendBuffers(
+      ::tpu_sync::proto::TRANSFER_DIR_OFFLOAD, {"block0"},
+      /*hbm_block_ids=*/{2}, /*host_block_ids=*/{3}, {backend_spec});
+  auto offload_transfer_status = offload_status.Await();
+  EXPECT_TRUE(offload_transfer_status.ok())
+      << offload_transfer_status.message();
+  EXPECT_EQ(mock_mgr.d2h_write_to_backend_calls, 1);
+  ASSERT_EQ(mock_mgr.last_d2h_backend_keys.size(), 1);
+  EXPECT_EQ(mock_mgr.last_d2h_backend_keys[0].block_hash, "block0");
+  EXPECT_THAT(mock_mgr.last_d2h_backend_keys[0].resolved_key,
+              HasSubstr("626c6f636b30.bin"));  // hex("block0")
+  EXPECT_THAT(mock_mgr.last_backend_src_block_ids, ElementsAre(2));
+  EXPECT_THAT(mock_mgr.last_backend_dst_block_ids, ElementsAre(3));
+
+  // RECALL: src = Host DRAM staging, dst = Device HBM. The two ids are
+  // deliberately distinct so an inverted dispatch cannot slip through.
+  // H2dReadFromBackend(..., src_host_block_ids, dst_device_block_ids) takes
+  // its id vectors in the OPPOSITE order to D2hWriteToBackend.
+  auto recall_status = controller->TransferBackendBuffers(
+      ::tpu_sync::proto::TRANSFER_DIR_RECALL, {"recall_block0"},
+      /*hbm_block_ids=*/{4}, /*host_block_ids=*/{1}, {backend_spec});
+  auto recall_transfer_status = recall_status.Await();
+  EXPECT_TRUE(recall_transfer_status.ok()) << recall_transfer_status.message();
+  EXPECT_EQ(mock_mgr.h2d_read_from_backend_calls, 1);
+  ASSERT_EQ(mock_mgr.last_h2d_backend_keys.size(), 1);
+  EXPECT_EQ(mock_mgr.last_h2d_backend_keys[0].block_hash, "recall_block0");
+  EXPECT_THAT(
+      mock_mgr.last_h2d_backend_keys[0].resolved_key,
+      HasSubstr("726563616c6c5f626c6f636b30.bin"));  // hex("recall_block0")
+  EXPECT_THAT(mock_mgr.last_backend_src_block_ids, ElementsAre(1));
+  EXPECT_THAT(mock_mgr.last_backend_dst_block_ids, ElementsAre(4));
+}
+
+TEST_F(RaidenControllerTest, TransferBuffersBackendSpecValidationRejections) {
+  MockTransferManager mock_mgr;
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock_mgr));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/10, /*num_shards=*/1,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address);
+
+  ::tpu_sync::proto::BackendTransferSpec backend_spec;
+  backend_spec.set_name("posix");
+
+  // 1. Mismatch between the block id lists and block_hashes, caught by the
+  //    controller before anything is dispatched.
+  auto status1 =
+      controller
+          ->TransferBackendBuffers(
+              ::tpu_sync::proto::TRANSFER_DIR_OFFLOAD,
+              {"block0", "block1"},  // 2 hashes for 1 id each
+              /*hbm_block_ids=*/{0}, /*host_block_ids=*/{1}, {backend_spec})
+          .Await();
+  EXPECT_FALSE(status1.ok());
+  EXPECT_THAT(status1.message(),
+              HasSubstr("must have the same non-zero length"));
+
+  // 2. The same contract, enforced SERVER-side. The equivalent check used to
+  //    live in BuildTransferBuffersRequest, which the new RPC bypasses, so
+  //    this sub-case goes straight at the worker with a hand-built request
+  //    that the controller's own validation would never have let through.
+  ::tpu_sync::proto::TransferBackendBuffersRequest bad_request;
+  bad_request.set_direction(::tpu_sync::proto::TRANSFER_DIR_OFFLOAD);
+  bad_request.add_block_hashes("block0");
+  bad_request.add_block_hashes("block1");
+  bad_request.add_hbm_block_ids(0);
+  bad_request.add_host_block_ids(1);
+  *bad_request.add_backend_specs() = backend_spec;
+  auto status2 =
+      test_server_->client->TransferBackendBuffers(bad_request).Await();
+  EXPECT_FALSE(status2.ok());
+  EXPECT_THAT(status2.message(), HasSubstr("Mismatch between block id count"));
+
+  // 3. Empty block_hashes rejection, on both sides of the wire.
+  auto status3 =
+      controller
+          ->TransferBackendBuffers(::tpu_sync::proto::TRANSFER_DIR_OFFLOAD,
+                                   /*block_hashes=*/{}, /*hbm_block_ids=*/{},
+                                   /*host_block_ids=*/{}, {backend_spec})
+          .Await();
+  EXPECT_FALSE(status3.ok());
+  EXPECT_THAT(status3.message(),
+              HasSubstr("must specify at least one block hash"));
+
+  ::tpu_sync::proto::TransferBackendBuffersRequest empty_request;
+  empty_request.set_direction(::tpu_sync::proto::TRANSFER_DIR_OFFLOAD);
+  *empty_request.add_backend_specs() = backend_spec;
+  auto status4 =
+      test_server_->client->TransferBackendBuffers(empty_request).Await();
+  EXPECT_FALSE(status4.ok());
+  EXPECT_THAT(status4.message(),
+              HasSubstr("must specify at least one block hash"));
+}
+
+TEST_F(RaidenControllerTest, TransferBuffersBackendSpecMissingMapperFails) {
+  MockTransferManager mock_mgr;
+  class BackendWithoutMapper : public kv_cache::backends::KVBackend {
+   public:
+    std::string name() const override { return "no_mapper"; }
+    void WriteAsync(const kv_cache::backends::BlockKey&,
+                    absl::Span<const kv_cache::backends::HostBufferDescriptor>,
+                    size_t, std::function<void(absl::Status)>) override {}
+    void ReadAsync(const kv_cache::backends::BlockKey&,
+                   absl::Span<const kv_cache::backends::HostBufferDescriptor>,
+                   size_t, std::function<void(absl::Status)>) override {}
+    void BatchExistsAsync(
+        absl::Span<const kv_cache::backends::BlockKey>,
+        std::function<void(std::vector<absl::StatusOr<bool>>)>) override {}
+  };
+  mock_mgr.backends["no_mapper"] = std::make_shared<BackendWithoutMapper>();
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock_mgr));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/5, /*num_shards=*/1,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address);
+
+  ::tpu_sync::proto::BackendTransferSpec backend_spec;
+  backend_spec.set_name("no_mapper");
+
+  auto status = controller->TransferBackendBuffers(
+      ::tpu_sync::proto::TRANSFER_DIR_OFFLOAD, {"block0"},
+      /*hbm_block_ids=*/{0}, /*host_block_ids=*/{1}, {backend_spec});
+  auto transfer_status = status.Await();
+  EXPECT_FALSE(transfer_status.ok());
+  EXPECT_THAT(transfer_status.message(), HasSubstr("has no mapper configured"));
+}
+
+TEST_F(RaidenControllerTest,
+       TransferBuffersBackendSpecMultiWorkerOffloadAndRecall) {
+  MockTransferManager mock_mgr_0;
+  mock_mgr_0.RegisterKVBackends(
+      {PosixTestConfig(/*tp_rank=*/0, /*tp_size=*/2)});
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock_mgr_0));
+
+  auto test_server_1 = CreateTestWorkerServer();
+  MockTransferManager mock_mgr_1;
+  mock_mgr_1.RegisterKVBackends(
+      {PosixTestConfig(/*tp_rank=*/1, /*tp_size=*/2)});
+  test_server_1->service->SetTransferManager(KVManagerHolder(&mock_mgr_1));
+
+  std::vector<std::string> addresses = {test_server_->server_address,
+                                        test_server_1->server_address};
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, addresses, /*num_blocks=*/10,
+                               /*num_shards=*/2, /*shard_size_bytes=*/512, ""));
+
+  // 1. Multi-Worker Offload: broadcast a single BackendTransferSpec across all
+  // workers
+  ::tpu_sync::proto::BackendTransferSpec offload_spec;
+  offload_spec.set_name("posix");
+
+  auto offload_status =
+      controller
+          ->TransferBackendBuffers(::tpu_sync::proto::TRANSFER_DIR_OFFLOAD,
+                                   {"block0", "block1"},
+                                   /*hbm_block_ids=*/{0, 1},
+                                   /*host_block_ids=*/{2, 3}, {offload_spec})
+          .Await();
+  EXPECT_TRUE(offload_status.ok()) << offload_status.message();
+
+  // Assert both worker managers received the offload dispatch
+  EXPECT_EQ(mock_mgr_0.d2h_write_to_backend_calls, 1);
+  EXPECT_EQ(mock_mgr_1.d2h_write_to_backend_calls, 1);
+  ASSERT_EQ(mock_mgr_0.last_d2h_backend_keys.size(), 2);
+  ASSERT_EQ(mock_mgr_1.last_d2h_backend_keys.size(), 2);
+  EXPECT_EQ(mock_mgr_0.last_d2h_backend_keys[0].block_hash, "block0");
+  EXPECT_EQ(mock_mgr_0.last_d2h_backend_keys[1].block_hash, "block1");
+  EXPECT_EQ(mock_mgr_1.last_d2h_backend_keys[0].block_hash, "block0");
+  EXPECT_EQ(mock_mgr_1.last_d2h_backend_keys[1].block_hash, "block1");
+  EXPECT_THAT(mock_mgr_0.last_backend_src_block_ids, ElementsAre(0, 1));
+  EXPECT_THAT(mock_mgr_0.last_backend_dst_block_ids, ElementsAre(2, 3));
+
+  // 2. Multi-Worker Recall: broadcast recall spec across all workers
+  ::tpu_sync::proto::BackendTransferSpec recall_spec;
+  recall_spec.set_name("posix");
+
+  auto recall_status =
+      controller
+          ->TransferBackendBuffers(::tpu_sync::proto::TRANSFER_DIR_RECALL,
+                                   {"block0", "block1"},
+                                   /*hbm_block_ids=*/{4, 5},
+                                   /*host_block_ids=*/{6, 7}, {recall_spec})
+          .Await();
+  EXPECT_TRUE(recall_status.ok()) << recall_status.message();
+
+  // Assert both worker managers received the recall dispatch
+  EXPECT_EQ(mock_mgr_0.h2d_read_from_backend_calls, 1);
+  EXPECT_EQ(mock_mgr_1.h2d_read_from_backend_calls, 1);
+  ASSERT_EQ(mock_mgr_0.last_h2d_backend_keys.size(), 2);
+  ASSERT_EQ(mock_mgr_1.last_h2d_backend_keys.size(), 2);
+  EXPECT_EQ(mock_mgr_0.last_h2d_backend_keys[0].block_hash, "block0");
+  EXPECT_EQ(mock_mgr_0.last_h2d_backend_keys[1].block_hash, "block1");
+  EXPECT_EQ(mock_mgr_1.last_h2d_backend_keys[0].block_hash, "block0");
+  EXPECT_EQ(mock_mgr_1.last_h2d_backend_keys[1].block_hash, "block1");
+  // Host ids are the source and HBM ids the destination on recall.
+  EXPECT_THAT(mock_mgr_0.last_backend_src_block_ids, ElementsAre(6, 7));
+  EXPECT_THAT(mock_mgr_0.last_backend_dst_block_ids, ElementsAre(4, 5));
+}
+
+TEST_F(RaidenControllerTest,
+       TransferBackendBuffersRejectsWrongNumberOfBackendSpecs) {
+  MockTransferManager mock_mgr;
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock_mgr));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto controller,
+      RaidenController::Create(unit_, /*num_blocks=*/5, /*num_shards=*/1,
+                               /*shard_size_bytes=*/512, ""));
+  RegisterAndInitWorker(*controller, "worker_0", test_server_->server_address);
+
+  ::tpu_sync::proto::BackendTransferSpec spec1;
+  spec1.set_name("posix");
+
+  ::tpu_sync::proto::BackendTransferSpec spec2;
+  spec2.set_name("other");
+
+  // More than one spec: v1 replicates to a single tier only.
+  auto too_many =
+      controller
+          ->TransferBackendBuffers(
+              ::tpu_sync::proto::TRANSFER_DIR_OFFLOAD, {"block0"},
+              /*hbm_block_ids=*/{0}, /*host_block_ids=*/{1}, {spec1, spec2})
+          .Await();
+  EXPECT_FALSE(too_many.ok());
+  EXPECT_THAT(too_many.message(), HasSubstr("requires exactly 1 backend_spec"));
+
+  // Zero specs: only reachable now that backend transfers have their own RPC,
+  // and silently a no-op if it were not rejected.
+  auto none = controller
+                  ->TransferBackendBuffers(
+                      ::tpu_sync::proto::TRANSFER_DIR_OFFLOAD, {"block0"},
+                      /*hbm_block_ids=*/{0}, /*host_block_ids=*/{1},
+                      /*backend_specs=*/{})
+                  .Await();
+  EXPECT_FALSE(none.ok());
+  EXPECT_THAT(none.message(), HasSubstr("requires exactly 1 backend_spec"));
+}
+
+TEST_F(RaidenControllerTest, ConcurrentAllocateAndNumFreeBlocksThreadSafe) {
+  constexpr int kNumBlocks = 16;
+  TF_ASSERT_OK_AND_ASSIGN(auto controller, RaidenController::Create(
+                                               unit_, /*num_blocks=*/kNumBlocks,
+                                               /*num_shards=*/1,
+                                               /*shard_size_bytes=*/512, ""));
+
+  std::atomic<bool> done{false};
+  constexpr int kWriterIterations = 5000;
+  constexpr int kMaxReaderIterations = 100000;
+
+  std::thread writer([&]() {
+    for (int i = 0; i < kWriterIterations; ++i) {
+      auto ids_or = controller->AllocateBlockIds(/*num_blocks=*/4);
+      if (!ids_or.ok()) {
+        ADD_FAILURE() << "AllocateBlockIds failed: " << ids_or.status();
+        break;
+      }
+      auto status = controller->DeallocateBlockIds(*ids_or);
+      if (!status.ok()) {
+        ADD_FAILURE() << "DeallocateBlockIds failed: " << status;
+        break;
+      }
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  std::thread reader([&]() {
+    for (int i = 0;
+         i < kMaxReaderIterations && !done.load(std::memory_order_acquire);
+         ++i) {
+      int total = controller->total_blocks();
+      int free = controller->num_free_blocks();
+      EXPECT_EQ(total, kNumBlocks);
+      EXPECT_GE(free, 0);
+      EXPECT_LE(free, total);
+    }
+  });
+
+  writer.join();
+  reader.join();
 }
 
 }  // namespace

@@ -20,6 +20,9 @@ py_library(
     name = "common",
     srcs = ["common.py"],
     visibility = ["//visibility:public"],
+    deps = [
+        "//tpu_sync/telemetry/python:_telemetry_binding_test_ext",
+    ],
 )
 
 py_test(
@@ -28,6 +31,21 @@ py_test(
     main = "common_test.py",
     deps = [
         ":common",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
+
+py_library(
+    name = "weight_sync_common",
+    srcs = ["weight_sync_common.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "weight_sync_common_test",
+    srcs = ["weight_sync_common_test.py"],
+    deps = [
+        ":weight_sync_common",
         "@com_google_absl_py//absl/testing:absltest",
     ],
 )

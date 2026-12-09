@@ -86,7 +86,9 @@ class TelemetryBindingTest(absltest.TestCase):
   def test_configure_telemetry_no_args_initializes_from_environment_unset(self):
     with mock.patch.dict(os.environ, {}, clear=True):
       telemetry_ext.configure_telemetry()
-      self.assertEqual(telemetry_ext.get_metric_metadata(), [])
+      self.assertEqual(
+          telemetry_ext.get_metric_metadata(), telemetry_ext.ALL_METRICS
+      )
       self.assertEqual(telemetry_ext.get_raiden_metrics_prometheus_text(), "")
 
   def test_configure_telemetry_no_args_initializes_from_environment_prometheus(
@@ -167,7 +169,9 @@ class TelemetryBindingTest(absltest.TestCase):
     sent_bytes_meta = metrics[0]
     self.assertEqual(sent_bytes_meta.name, "sent_bytes_total")
     self.assertIn("sent", sent_bytes_meta.description.lower())
-    self.assertEqual(sent_bytes_meta.label_names, [])
+    self.assertEqual(
+        sent_bytes_meta.label_names, ["direction", "src_ip", "dst_ip"]
+    )
     self.assertEqual(
         sent_bytes_meta.buckets,
         [
@@ -198,7 +202,7 @@ class TelemetryBindingTest(absltest.TestCase):
     repr_str = repr(sent_bytes_meta)
     self.assertIn("sent_bytes_total", repr_str)
     self.assertIn("MetricType.COUNTER", repr_str)
-    self.assertIn("label_names=[]", repr_str)
+    self.assertIn("label_names=['direction', 'src_ip', 'dst_ip']", repr_str)
 
     # Test equality with same object / identical values
     self.assertEqual(sent_bytes_meta, metrics[0])
@@ -211,15 +215,214 @@ class TelemetryBindingTest(absltest.TestCase):
 
     # Verify label names for all standard metrics
     metrics_by_name = {m.name: m for m in metrics}
-    self.assertEqual(metrics_by_name["sent_bytes_total"].label_names, [])
-    self.assertEqual(metrics_by_name["received_bytes_total"].label_names, [])
     self.assertEqual(
-        metrics_by_name["transfer_failures_total"].label_names, []
+        metrics_by_name["sent_bytes_total"].label_names,
+        ["direction", "src_ip", "dst_ip"],
+    )
+    self.assertEqual(
+        metrics_by_name["received_bytes_total"].label_names, ["direction"]
+    )
+    self.assertEqual(
+        metrics_by_name["transfer_failures_total"].label_names,
+        ["direction", "error_code"],
     )
     self.assertEqual(metrics_by_name["transfer_duration_ms"].label_names, [])
-    self.assertEqual(metrics_by_name["buffer_allocated_bytes"].label_names, [])
+    self.assertEqual(
+        metrics_by_name["p2p_transfer_time_ms"].label_names,
+        ["src_ip", "dst_ip", "local_rank"],
+    )
+    self.assertEqual(
+        metrics_by_name["h2d_bytes_total"].label_names,
+        ["host_ip", "local_rank"],
+    )
     self.assertEqual(metrics_by_name["h2d_transfer_time_ms"].label_names, [])
+    self.assertEqual(
+        metrics_by_name["h2d_dma_time_ms"].label_names,
+        ["host_ip", "local_rank"],
+    )
+    self.assertEqual(
+        metrics_by_name["d2h_bytes_total"].label_names,
+        ["host_ip", "local_rank"],
+    )
     self.assertEqual(metrics_by_name["d2h_transfer_time_ms"].label_names, [])
+    self.assertEqual(
+        metrics_by_name["d2h_dma_time_ms"].label_names,
+        ["host_ip", "local_rank"],
+    )
+    self.assertEqual(metrics_by_name["buffer_allocated_bytes"].label_names, [])
+    self.assertEqual(
+        metrics_by_name["storage_bytes_total"].label_names,
+        ["local_rank", "direction"],
+    )
+    self.assertEqual(
+        metrics_by_name["host_memory_breakdown_bytes"].label_names,
+        ["component"],
+    )
+    self.assertEqual(
+        metrics_by_name["host_numa_memory_bytes"].label_names,
+        ["numa_node", "state"],
+    )
+    self.assertEqual(
+        metrics_by_name["storage_filesystem_bytes"].label_names,
+        ["mount", "state"],
+    )
+    self.assertEqual(
+        metrics_by_name["storage_io_time_ms"].label_names,
+        ["local_rank", "direction"],
+    )
+    self.assertEqual(
+        metrics_by_name["storage_io_errors_total"].label_names,
+        ["local_rank", "direction", "error_code"],
+    )
+    self.assertEqual(
+        metrics_by_name["host_pool_blocks"].label_names,
+        ["dp_rank", "state"],
+    )
+
+    # Verify weight sync metrics
+    self.assertLen(metrics, 41)
+    self.assertEqual(
+        metrics_by_name["weight_sync_sent_bytes_total"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_received_bytes_total"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_transfer_failures_total"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_p2p_transfer_time_ms"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_h2d_transfer_time_ms"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_d2h_transfer_time_ms"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_tiling_time_ms"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_detiling_time_ms"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_push_duration_ms"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_schedule_generation_time_ms"].label_names,
+        [],
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_e2e_broadcast_duration_ms"].label_names,
+        [],
+    )
+    self.assertEqual(
+        metrics_by_name["weight_sync_buffer_allocated_bytes"].label_names, []
+    )
+
+    # Verify peregrine metrics
+    self.assertEqual(
+        metrics_by_name["peregrine_e2e_latency_us"].label_names, []
+    )
+    self.assertEqual(
+        metrics_by_name["peregrine_request_size_bytes"].label_names, []
+    )
+    self.assertEqual(metrics_by_name["peregrine_bytes_total"].label_names, [])
+    self.assertEqual(metrics_by_name["peregrine_errors_total"].label_names, [])
+    self.assertEqual(
+        metrics_by_name["storage_metadata_check_total"].label_names,
+        ["dp_rank", "result"],
+    )
+    self.assertEqual(
+        metrics_by_name["storage_lookup_duration_ms"].label_names,
+        ["dp_rank"],
+    )
+
+    # Verify KV cache store metrics
+    self.assertEqual(
+        metrics_by_name["kv_recall_blocks_total"].label_names,
+        ["dp_rank", "tier", "outcome"],
+    )
+    self.assertEqual(
+        metrics_by_name["kv_save_blocks_total"].label_names,
+        ["dp_rank", "tier", "outcome"],
+    )
+    self.assertEqual(
+        metrics_by_name["kv_evicted_blocks_total"].label_names,
+        ["dp_rank"],
+    )
+    self.assertEqual(
+        metrics_by_name["kv_recall_duration_ms"].label_names,
+        ["dp_rank", "tier", "outcome"],
+    )
+
+  def test_increment_counter_and_observe_in_buffered_backend(self):
+    telemetry_ext.configure_telemetry(["buffered"])
+    telemetry_ext.set_gauge(
+        "host_pool_blocks",
+        64.0,
+        {"dp_rank": "0", "state": "total"},
+    )
+    telemetry_ext.increment_counter("weight_sync_sent_bytes_total", 4096)
+    telemetry_ext.increment_counter("weight_sync_sent_bytes_total", 2048)
+    telemetry_ext.increment_counter(
+        "kv_evicted_blocks_total", 5, {"dp_rank": "0"}
+    )
+    telemetry_ext.set_gauge("weight_sync_buffer_allocated_bytes", 1048576.0)
+    telemetry_ext.observe_histogram(
+        "weight_sync_p2p_transfer_time_ms", 12.5, {"direction": "push"}
+    )
+    telemetry_ext.observe_histogram(
+        "kv_recall_duration_ms",
+        4.5,
+        {"dp_rank": "0", "tier": "local_dram", "outcome": "ok"},
+    )
+
+    samples = telemetry_ext.get_and_reset_metric_samples()
+    self.assertIn(
+        'tpu_raiden_host_pool_blocks{dp_rank="0",state="total"}',
+        samples,
+    )
+    self.assertEqual(
+        samples[
+            'tpu_raiden_host_pool_blocks{dp_rank="0",state="total"}'
+        ][-1],
+        64.0,
+    )
+    self.assertIn("tpu_raiden_weight_sync_sent_bytes_total", samples)
+    self.assertEqual(
+        sum(samples["tpu_raiden_weight_sync_sent_bytes_total"]), 6144
+    )
+    self.assertIn(
+        'tpu_raiden_kv_evicted_blocks_total{dp_rank="0"}',
+        samples,
+    )
+    self.assertEqual(
+        samples['tpu_raiden_kv_evicted_blocks_total{dp_rank="0"}'],
+        [5],
+    )
+    self.assertIn("tpu_raiden_weight_sync_buffer_allocated_bytes", samples)
+    self.assertEqual(
+        samples["tpu_raiden_weight_sync_buffer_allocated_bytes"][-1], 1048576.0
+    )
+    self.assertIn(
+        'tpu_raiden_weight_sync_p2p_transfer_time_ms{direction="push"}', samples
+    )
+    self.assertEqual(
+        samples[
+            'tpu_raiden_weight_sync_p2p_transfer_time_ms{direction="push"}'
+        ],
+        [12.5],
+    )
+    self.assertEqual(
+        samples[
+            'tpu_raiden_kv_recall_duration_ms{dp_rank="0",outcome="ok",tier="local_dram"}'
+        ],
+        [4.5],
+    )
+
+    samples_after = telemetry_ext.get_and_reset_metric_samples()
+    self.assertEqual(samples_after, {})
 
   def test_get_metric_metadata_empty_when_no_backends(self):
     telemetry_ext.configure_telemetry([])
@@ -252,6 +455,41 @@ class TelemetryBindingTest(absltest.TestCase):
       telemetry_ext.configure_telemetry(["prometheus"])
       with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics") as resp:
         self.assertEqual(resp.status, 200)
+
+  def test_configure_telemetry_cloud_logging_and_flush(self):
+    import json  # pylint: disable=g-import-not-at-top
+
+    telemetry_ext.configure_telemetry(["cloud_logging"])
+    self.assertEqual(
+        telemetry_ext.get_metric_metadata(), telemetry_ext.ALL_METRICS
+    )
+    telemetry_ext.increment_counter("weight_sync_sent_bytes_total", 4096)
+    telemetry_ext.observe_histogram("weight_sync_push_duration_ms", 25.0)
+
+    line = telemetry_ext.flush_cloud_logging(
+        phase="source_push", uuid=101, req_id="req_abc"
+    )
+    self.assertTrue(line.endswith("\n"))
+    payload = json.loads(line)
+    self.assertEqual(payload["severity"], "INFO")
+    self.assertEqual(payload["component"], "tpu_raiden.weight_synchronizer")
+    self.assertEqual(payload["phase"], "source_push")
+    self.assertEqual(payload["uuid"], 101)
+    self.assertEqual(payload["req_id"], "req_abc")
+    self.assertIn("raiden_telemetry", payload)
+    self.assertEqual(
+        payload["raiden_telemetry"]["tpu_raiden_weight_sync_sent_bytes_total"][
+            "sum"
+        ],
+        4096,
+    )
+    self.assertEqual(
+        payload["raiden_telemetry"]["tpu_raiden_weight_sync_push_duration_ms"][
+            "latest"
+        ],
+        25.0,
+    )
+    self.assertEqual(telemetry_ext.get_and_reset_metric_samples(), {})
 
 
 if __name__ == "__main__":

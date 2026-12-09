@@ -761,6 +761,65 @@ class KVCacheManagerTest(parameterized.TestCase):
       out = np.asarray(dst_caches[i])
       np.testing.assert_array_equal(out[6], src_refs[i][5])
 
+  def test_notify_for_read_rejects_an_invalid_registration(self):
+    """Verifies that invalid read registrations raise instead of returning 0."""
+    tpu_sharding = self.setup_shardings()
+    shape = (8, 128, 8, 8, 128)
+    caches = [
+        jax.device_put(jnp.zeros(shape, dtype=jnp.float32), tpu_sharding)
+        for _ in range(2)
+    ]
+    jax.block_until_ready(caches)
+    producer = _kv_cache_manager.KVCacheManager(
+        kv_caches=caches,
+        local_control_port=0,
+        max_blocks=2,
+        num_slots=2,
+        unsafe_skip_buffer_lock=self.skip_lock,
+        parallelism=1,
+    )
+
+    with self.assertRaisesRegex(
+        ValueError, r"duplicate block 5 .*positions 0 and 2 of 3 blocks"
+    ):
+      producer.notify_for_read("req", 7, [5, 9, 5])
+    self.assertEqual(producer.notify_for_read("req", 7, [5, 9]), 7)
+    with self.assertRaisesRegex(RuntimeError, "duplicate uuid=7"):
+      producer.notify_for_read("again", 7, [6])
+    # An empty block list still returns 0 ("nothing to send").
+    self.assertEqual(producer.notify_for_read("empty", 8, []), 0)
+
+  def test_read_host_memory_clamps_and_maps_out_of_range_layer_to_empty(
+      self,
+  ) -> None:
+    """Verifies read_host_memory clamps num_floats and returns [] on OOR."""
+    tpu_sharding = self.setup_shardings()
+    n_layers = 2
+    shape = (8, 128, 8, 8, 128)
+    caches = [
+        jax.device_put(jnp.zeros(shape, dtype=jnp.float32), tpu_sharding)
+        for _ in range(n_layers)
+    ]
+    jax.block_until_ready(caches)
+    manager = _kv_cache_manager.KVCacheManager(
+        device_arrays=caches,
+        host_blocks_to_allocate=2,
+        unsafe_skip_buffer_lock=self.skip_lock,
+    )
+    num_floats = 16
+
+    # In range: the last layer has a host buffer.
+    self.assertLen(
+        manager.read_host_memory(n_layers - 1, 0, num_floats), num_floats
+    )
+    # Oversized read clamps to the host buffer capacity instead of reading OOB.
+    oversized_num_floats = 10_000_000
+    clamped = manager.read_host_memory(n_layers - 1, 0, oversized_num_floats)
+    self.assertGreater(len(clamped), num_floats)
+    self.assertLess(len(clamped), oversized_num_floats)
+    # Out of range: GetHostBuffer fails and read_host_memory returns [].
+    self.assertEqual(manager.read_host_memory(n_layers, 0, num_floats), [])
+
 
 if __name__ == "__main__":
   absltest.main()

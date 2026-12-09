@@ -1,15 +1,15 @@
-# Builds the tpu_raiden Python wheels — one per framework, so the JAX and Torch
+# Builds the tpu_sync Python wheels — one per framework, so the JAX and Torch
 # stacks can be pinned/installed independently:
-#   //ci/wheel:raiden_jax_wheel    -> tpu_raiden_jax   (pulls jax/jaxlib)
-#   //ci/wheel:raiden_torch_wheel  -> tpu_raiden_torch (no jax deps)
-# Both share the tpu_raiden import root (tpu_raiden.frameworks.*, tpu_raiden.api.*)
+#   //ci/wheel:raiden_jax_wheel    -> tpu_sync_jax   (pulls jax/jaxlib)
+#   //ci/wheel:raiden_torch_wheel  -> tpu_sync_torch (no jax deps)
+# Both share the tpu_sync import root (tpu_sync.frameworks.*, tpu_sync.api.*)
 # and are mutually-exclusive variants — install one. Build with:
 #
 #   bazel build -c opt //ci/wheel:raiden_torch_wheel \
 #     --repo_env=WHEEL_VERSION_EXTRAS=.dev$(date +%Y%m%d%H%M%S)
 #
 # The torch wheel additionally needs the torch_tpu module
-# (--override_module=torch_tpu=../torch_tpu) and a local torch
+# (the wheel-backed module under shims/torch_tpu by default) and a local torch
 # (--define=TORCH_SOURCE=local). See //ci/build_wheel.sh.
 
 load("@nanobind_bazel//:build_defs.bzl", "nanobind_extension")
@@ -17,6 +17,7 @@ load("@raiden_version//:version.bzl", "WHEEL_VERSION")
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 load("@rules_python//python:packaging.bzl", "py_package")
+load("//third_party/jax:requires.bzl", "jax_stack_requires")
 load(":wheel.bzl", "raiden_framework_wheel")
 
 package(default_visibility = ["//visibility:public"])
@@ -40,8 +41,9 @@ TORCH_REQ = select({
 # wheels (pyproject.toml declares none). torch_tpu is intentionally omitted: it
 # is published only to a private Artifact Registry, and it is a documented
 # prerequisite for the torch extensions that has to match the torch_tpu build
-# raiden was compiled against. Each wheel states its own libtpu requirement --
-# the JAX wheel pins it in jax/jaxlib lockstep, the Torch wheel sets a floor.
+# raiden was compiled against. Both wheels state a minimum floor for libtpu/jax
+# rather than an exact pin so the environment stays free to move across
+# compatible 0.11.x releases.
 COMMON_REQUIRES = [
     "tpu-info==0.7.1",
     "numpy",
@@ -50,14 +52,9 @@ COMMON_REQUIRES = [
     "requests",
 ]
 
-# The JAX wheel pulls the JAX stack; the Torch wheel deliberately does NOT, so
-# it can be installed alongside torch_tpu/torch without dragging jax/jaxlib
-# (e.g. sglang / vLLM). torch itself is provided by the environment (TORCH_REQ).
-JAX_REQUIRES = COMMON_REQUIRES + [
-    "jax==0.11.0",
-    "jaxlib==0.11.0",
-    "libtpu==0.0.47",
-]
+# The JAX wheel requirements come from the selected version pins, not literals,
+# ensuring wheels declare the JAX version they were compiled against.
+JAX_REQUIRES = COMMON_REQUIRES + jax_stack_requires()
 
 # The torch extension reaches the TPU through torch_tpu. Multi-process TPU v7 needs
 # the DmaMap fix that shipped in 0.0.47, and an older libtpu aborts inside the
@@ -70,25 +67,31 @@ TORCH_REQUIRES = COMMON_REQUIRES + TORCH_REQ + ["libtpu>=0.0.47"]
 #
 COMMON_DEPS = [
     "//tpu_sync/api:common",
+    "//tpu_sync/api:weight_sync_common",
+    "//tpu_sync/api:weight_synchronizer_manager",
     "//tpu_sync/rpc:coordination_helper",
     "//tpu_sync/rpc:raiden_controller",
 ]
 
-# JAX native extensions + wrappers + public API. (TransferEngine was merged into
-# KVCacheManager upstream, so there is no _transfer_engine target.)
+# JAX native extension + wrappers + public API. _tpu_raiden_jax includes the
+# mooncake_provider submodule, and standalone FFI C++ extensions are omitted
+# under raiden_wheel_build=true so multi-ABI wheels ship a single .so per JAX
+# release.
 JAX_DEPS = [
     "//tpu_sync/frameworks/jax:_tpu_raiden_jax",
-    "//tpu_sync/frameworks/jax:_kv_cache_manager_ffi",
-    "//tpu_sync/frameworks/jax:_weight_synchronizer_ffi",
     "//tpu_sync/frameworks/jax:weight_synchronizer_ffi_py",
     "//tpu_sync/frameworks/jax:resharding_planner",
     "//tpu_sync/frameworks/jax:jax_test_utils",
     "//tpu_sync/api/jax:kv_cache_manager_jax_py",
     "//tpu_sync/api/jax:weight_synchronizer_jax_py",
+    # TPU buffer provider that Mooncake imports as
+    # tpu_sync.solutions.mooncake.jax.mooncake_provider; submodule of
+    # _tpu_raiden_jax (no extra .so).
+    "//tpu_sync/solutions/mooncake/jax:mooncake_provider",
 ]
 # Excluded (non-OSS internal grpc / global registry):
 # //tpu_sync/api/jax:kv_cache_store depends on
-# //tpu_sync/kv_cache:kv_cache_store -> //kv_cache/global_registry.
+# //tpu_sync/kv_cache_offload:kv_cache_store -> //kv_cache_offload/global_registry.
 
 # Torch native extensions + public API (require the torch_tpu module at build).
 # binary_launcher additionally bundles the global_registry_server and
@@ -98,6 +101,14 @@ JAX_DEPS = [
 TORCH_DEPS = [
     "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
     "//tpu_sync/api/torch:kv_cache_manager_torch_py",
+    # Raw d2h/h2d DMA shim; the bindings themselves ride inside
+    # _tpu_raiden_torch as its raw_transfer submodule (no extra .so).
+    "//tpu_sync/api/torch:raw_transfer",
+    # Fault/latency injection shim; submodule of _tpu_raiden_torch (no extra .so).
+    "//tpu_sync/api/torch:fault_injection",
+    # TPU buffer provider for Mooncake TENT; submodule of _tpu_raiden_torch (no
+    # extra .so).
+    "//tpu_sync/solutions/mooncake/torch:mooncake_provider",
     "//tpu_sync/api/torch:reshard_client",
     "//tpu_sync/api/torch:reshard_store",
     "//tpu_sync/api/torch:weight_synchronizer_torch_py",
@@ -114,12 +125,12 @@ TORCH_ENTRY_POINTS = {
 }
 
 # Two separate wheels, one per framework, so the JAX and Torch stacks can be
-# pinned and installed independently (e.g. sglang/vLLM consume tpu_raiden_torch
-# without the JAX deps). Both share the `tpu_raiden` import root and are
+# pinned and installed independently (e.g. sglang/vLLM consume tpu_sync_torch
+# without the JAX deps). Both share the `tpu_sync` import root and are
 # mutually-exclusive variants (like opencv-python vs opencv-python-headless):
 # install one. Common py attributes are factored into //ci/wheel:wheel.bzl.
 
-# ---- JAX wheel (tpu_raiden_jax) ----
+# ---- JAX wheel (tpu_sync_jax) ----
 py_library(
     name = "jax_raiden_files",
     visibility = ["//visibility:private"],
@@ -137,13 +148,13 @@ py_package(
 
 raiden_framework_wheel(
     name = "raiden_jax_wheel",
-    distribution = "tpu_raiden_jax",
+    distribution = "tpu_sync_jax",
     package = ":raiden_jax_package",
     requires = JAX_REQUIRES,
     version = WHEEL_VERSION,
 )
 
-# ---- Torch wheel (tpu_raiden_torch) ----
+# ---- Torch wheel (tpu_sync_torch) ----
 py_library(
     name = "torch_raiden_files",
     visibility = ["//visibility:private"],
@@ -161,7 +172,7 @@ py_package(
 
 raiden_framework_wheel(
     name = "raiden_torch_wheel",
-    distribution = "tpu_raiden_torch",
+    distribution = "tpu_sync_torch",
     entry_points = TORCH_ENTRY_POINTS,
     package = ":raiden_torch_package",
     requires = TORCH_REQUIRES,

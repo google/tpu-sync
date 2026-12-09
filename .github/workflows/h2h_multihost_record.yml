@@ -1,0 +1,36 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Re-record cross-host H2H gate floors on the multi-host runner, download
+# h2h_multihost_baselines.json from the run's BAP artifact, keep only the P=1
+# gate config, and commit it to tpu_sync/benchmarks/h2h_multihost_baselines.json.
+name: H2H Multi-Host Record
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: Run H2H Multi-Host Record
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      registry_file: "tpu_sync/benchmarks/benchmark_registry_h2h_multihost_record.pbtxt"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      runner: "linux-x86-n4-8"

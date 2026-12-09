@@ -20,14 +20,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include "absl/base/nullability.h"
@@ -41,10 +44,35 @@
 #include "absl/strings/strip.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "tpu_sync/core/tpu_utils.h"
+#include "tpu_sync/core/xla_compat.h"
 
 namespace tpu_raiden {
 namespace {
 thread_local const xla::PjRtDevice* g_current_device = nullptr;
+
+// DmaMap otherwise faults in large anonymous buffers on the calling thread.
+// Prepare disjoint ranges first; new threads inherit the caller's NUMA policy.
+// This is only a hint: unsupported advice or unavailable workers leave DmaMap
+// responsible for faulting in the remaining pages before returning the buffer.
+void PopulateHostMemory(void* ptr, size_t size) {
+#ifdef MADV_POPULATE_WRITE
+  constexpr size_t kWorkers = 4;
+  if (size < (8UL << 20)) return;
+  const size_t chunk = ((size + kWorkers - 1) / kWorkers + 4095) & ~4095UL;
+  std::array<std::jthread, kWorkers> workers;
+  try {
+    for (size_t i = 0; i < kWorkers; ++i) {
+      const size_t offset = i * chunk;
+      workers[i] = std::jthread([ptr, offset, size, chunk]() {
+        (void)madvise(static_cast<uint8_t*>(ptr) + offset,
+                      std::min(chunk, size - offset), MADV_POPULATE_WRITE);
+      });
+    }
+  } catch (const std::system_error&) {
+    // The jthread destructors join any workers already started.
+  }
+#endif
+}
 
 // Reserves [offset, offset + length) of the segment file, extending it if
 // needed, so /dev/shm exhaustion surfaces here as an error instead of a
@@ -63,10 +91,10 @@ absl::Status ReserveSegmentRange(int fd, size_t offset, size_t length,
   return absl::OkStatus();
 }
 
-// Compares the identity fields. block_size is deliberately absent: the
-// allocator derives it from the first allocation and validates it against
-// that derivation (OpenSegment), not against the caller schema, which
-// leaves it zero.
+// Compares the identity fields. The region table is deliberately absent:
+// the allocator records it allocation by allocation and validates a warm
+// segment's table against the replay (OpenSegment and AllocateRegion), not
+// against the caller schema, which leaves it empty.
 bool HeaderMatchesSchema(const SharedMemoryHeader& header,
                          const SharedMemoryHeader& expected) {
   bool compatible = true;
@@ -139,7 +167,7 @@ ScopedShmLock::~ScopedShmLock() {
 
 absl::StatusOr<std::unique_ptr<HostMemoryAllocator>>
 HostMemoryAllocator::Create(xla::PjRtClient* pjrt_client) {
-  if (pjrt_client != nullptr && pjrt_client->platform_name() != "cpu") {
+  if (raiden::PjRtClientSupportsDma(pjrt_client)) {
     return XlaHostMemoryAllocator::Create(pjrt_client);
   }
   return std::unique_ptr<HostMemoryAllocator>(
@@ -169,19 +197,12 @@ XlaHostMemoryAllocator::AllocateDmaMappedForDevice(
           << (device ? device->DebugString() : "nullptr")
           << ", resolved NUMA node: " << numa_node;
   if (numa_node >= 0) {
-    // Bind this thread's allocations to the TPU's local NUMA node
-    SetThreadMempolicy(2, numa_node);  // MPOL_BIND
+    // Prefer allocating on the TPU's local NUMA node for maximum PCIe/DMA
+    // bandwidth, while gracefully allowing fallback to other NUMA nodes if
+    // the local node is at capacity.
+    SetThreadMempolicy(1, numa_node);  // MPOL_PREFERRED
 
     auto alloc_or = AllocateDmaMapped(size_bytes);
-    if (alloc_or.ok()) {
-      // Touch one byte per page (4KB) using a volatile pointer to force
-      // physical page allocation (first-touch) on the bound NUMA node.
-      volatile uint8_t* p =
-          static_cast<volatile uint8_t*>(alloc_or.value().ptr);
-      for (size_t i = 0; i < size_bytes; i += 4096) {
-        p[i] = 0;
-      }
-    }
 
     // Restore default policy
     SetThreadMempolicy(0);  // MPOL_DEFAULT
@@ -212,7 +233,8 @@ absl::StatusOr<HostBufferAllocation> XlaHostMemoryAllocator::Allocate(
         absl::StrCat("mmap failed for size: ", aligned_size));
   }
 
-  auto status = client_->DmaMap(ptr, aligned_size);
+  PopulateHostMemory(ptr, aligned_size);
+  auto status = raiden::PjRtClientDmaMap(client_, ptr, aligned_size);
   if (!status.ok()) {
     munmap(ptr, aligned_size);
     return absl::InternalError(
@@ -225,7 +247,7 @@ absl::StatusOr<HostBufferAllocation> XlaHostMemoryAllocator::Allocate(
 
   xla::PjRtClient* client = client_;
   alloc.owner = std::shared_ptr<void>(ptr, [client, aligned_size](void* p) {
-    (void)client->DmaUnmap(p);
+    (void)raiden::PjRtClientDmaUnmap(client, p);
     munmap(p, aligned_size);
   });
 
@@ -331,7 +353,7 @@ SharedMemoryHostMemoryAllocator::~SharedMemoryHostMemoryAllocator() {
   for (auto& [name, segment] : segments_) {
     for (PayloadRegion& region : segment.regions) {
       if (region.dma_mapped && client_ != nullptr) {
-        (void)client_->DmaUnmap(region.ptr);
+        (void)raiden::PjRtClientDmaUnmap(client_, region.ptr);
       }
       munmap(region.ptr, region.size_bytes);
     }
@@ -371,17 +393,6 @@ SharedMemoryHostMemoryAllocator::OpenSegment(const std::string& segment_name,
   }
 
   const size_t aligned_request = (first_request_bytes + 4095) & ~4095;
-  // The request is num_blocks * bytes-per-block, so a pinned block count
-  // recovers the bytes-per-block factor of the region stride that the
-  // identity fields alone cannot.
-  uint64_t bytes_per_block = 0;
-  if (expected_schema_.num_blocks > 0 &&
-      first_request_bytes % expected_schema_.num_blocks == 0) {
-    bytes_per_block = first_request_bytes / expected_schema_.num_blocks;
-    if (bytes_per_block > std::numeric_limits<uint32_t>::max()) {
-      bytes_per_block = 0;
-    }
-  }
 
   int fd = shm_open(segment_name.c_str(), O_RDWR, 0666);
   bool warm = (fd >= 0);
@@ -414,19 +425,28 @@ SharedMemoryHostMemoryAllocator::OpenSegment(const std::string& segment_name,
           compatible = false;
         }
         if (compatible) {
-          if (bytes_per_block > 0) {
-            // Exact stride check: the predecessor's regions must have been
-            // this run's size, or their bytes belong to other offsets.
-            if (header->block_size != bytes_per_block) {
-              VLOG(1) << "block size mismatch: " << header->block_size
-                      << " vs derived " << bytes_per_block;
-              compatible = false;
+          // The recorded region table is the recovery layout; a corrupt
+          // table means the bytes cannot be replayed.
+          uint64_t recorded_total = 0;
+          bool table_ok = header->region_count > 0 &&
+                          header->region_count <= kMaxShmRegions;
+          for (uint32_t i = 0; table_ok && i < header->region_count; ++i) {
+            const uint64_t region = header->region_sizes[i];
+            if (region == 0 || region % 4096 != 0) {
+              table_ok = false;
             }
-          } else if (header->total_payload_bytes % aligned_request != 0) {
-            // Without a pinned block count, whole-multiple divisibility is
-            // the only replay tripwire available.
-            VLOG(1) << "recorded payload " << header->total_payload_bytes
-                    << " is not a multiple of the request "
+            recorded_total += region;
+          }
+          if (!table_ok || recorded_total != header->total_payload_bytes) {
+            VLOG(1) << "recorded region table is corrupt";
+            compatible = false;
+          } else if (header->region_sizes[0] != aligned_request) {
+            // A first region of a different size than this run's first
+            // request is a different geometry. Only the first region can be
+            // judged here -- later regions are checked as the replay
+            // reaches them, when a cold restart is no longer possible.
+            VLOG(1) << "first region size " << header->region_sizes[0]
+                    << " does not match this run's first request "
                     << aligned_request;
             compatible = false;
           }
@@ -480,14 +500,15 @@ SharedMemoryHostMemoryAllocator::OpenSegment(const std::string& segment_name,
     VLOG(1) << "[SHM_ALLOCATOR] Initializing fresh shm header schema...";
     header = static_cast<SharedMemoryHeader*>(header_ptr);
     std::memcpy(header, &expected_schema_, sizeof(SharedMemoryHeader));
-    header->block_size = static_cast<uint32_t>(bytes_per_block);
     header->total_payload_bytes = 0;
     header->reference_count = 1;
+    header->region_count = 0;
   }
 
   Segment& segment = segments_[segment_name];
   segment.fd = fd;
   segment.warm = warm;
+  segment.recovered_region_count = warm ? header->region_count : 0;
   segment.header = header;
   return &segment;
 }
@@ -518,30 +539,47 @@ SharedMemoryHostMemoryAllocator::AllocateRegion(size_t size_bytes) {
     segment = *segment_or;
   }
 
-  if (segment->region_size == 0) {
-    segment->region_size = aligned_size;
-  } else if (aligned_size != segment->region_size) {
-    return absl::InternalError(absl::StrCat(
-        "shm segment ", segment_name, " serves ", segment->region_size,
-        "-byte regions; refusing a ", aligned_size,
-        "-byte allocation, the recovery layout assumes one uniform size"));
-  }
-
+  const uint32_t index = segment->alloc_index;
   const size_t region_offset = kPayloadOffset + segment->payload_cursor;
   bool zero_fill = !segment->warm;
-  if (segment->warm && segment->payload_cursor + aligned_size >
-                           segment->header->total_payload_bytes) {
-    if (!segment->degradation_warned) {
-      LOG(WARNING) << "[SHM_ALLOCATOR] Segment " << segment_name
-                   << " recorded " << segment->header->total_payload_bytes
-                   << " payload bytes; allocations beyond them are served "
-                      "zeroed instead of recovered";
-      segment->degradation_warned = true;
-    } else {
-      VLOG(1) << "[SHM_ALLOCATOR] Region at offset " << region_offset
-              << " of segment " << segment_name << " served zeroed";
+  if (index < segment->recovered_region_count) {
+    // Replaying the recorded layout: this allocation must be the size the
+    // predecessor put at this position, or its bytes belong to other
+    // offsets. Only the sequence's first size could be judged when the
+    // segment was opened; by the time a later position diverges, earlier
+    // regions have already been handed out as recovered data, so a cold
+    // restart is no longer possible and the mismatch must fail loudly.
+    if (segment->header->region_sizes[index] != aligned_size) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "shm segment ", segment_name, " recorded a ",
+          segment->header->region_sizes[index], "-byte region at position ",
+          index, ", but this run requests ", aligned_size,
+          " bytes there: the segment holds a different geometry. Remove it "
+          "from /dev/shm (or change RAIDEN_SHM_KEY) to start cold."));
     }
-    zero_fill = true;
+  } else {
+    // Past the recorded layout: a fresh region, appended to the table so
+    // the next restart can replay it.
+    if (index >= kMaxShmRegions) {
+      return absl::ResourceExhaustedError(absl::StrCat(
+          "shm segment ", segment_name, " cannot record more than ",
+          kMaxShmRegions, " regions"));
+    }
+    if (segment->warm) {
+      if (!segment->degradation_warned) {
+        LOG(WARNING) << "[SHM_ALLOCATOR] Segment " << segment_name
+                     << " recorded " << segment->recovered_region_count
+                     << " regions; allocations beyond them are served "
+                        "zeroed instead of recovered";
+        segment->degradation_warned = true;
+      } else {
+        VLOG(1) << "[SHM_ALLOCATOR] Region at offset " << region_offset
+                << " of segment " << segment_name << " served zeroed";
+      }
+      zero_fill = true;
+    }
+    segment->header->region_sizes[index] = aligned_size;
+    segment->header->region_count = index + 1;
   }
   if (zero_fill) {
     absl::Status reserved = ReserveSegmentRange(segment->fd, region_offset,
@@ -569,10 +607,18 @@ SharedMemoryHostMemoryAllocator::AllocateRegion(size_t size_bytes) {
   }
 
   segment->payload_cursor += aligned_size;
+  segment->alloc_index = index + 1;
   if (segment->payload_cursor > segment->header->total_payload_bytes) {
     segment->header->total_payload_bytes = segment->payload_cursor;
   }
-  segment->regions.push_back(PayloadRegion{ptr, aligned_size, false});
+  segment->regions.push_back(PayloadRegion{
+      .ptr = ptr,
+      .size_bytes = aligned_size,
+      .dma_mapped = false,
+      .fd = segment->fd,
+      .fd_offset = static_cast<int64_t>(region_offset),
+      .shm_name = segment_name,
+  });
   return &segment->regions.back();
 }
 
@@ -587,11 +633,15 @@ absl::StatusOr<HostBufferAllocation> SharedMemoryHostMemoryAllocator::Allocate(
 
   auto region_or = AllocateRegion(size_bytes);
   if (!region_or.ok()) return region_or.status();
+  PayloadRegion* region = *region_or;
 
   HostBufferAllocation alloc;
-  alloc.ptr = static_cast<uint8_t*>((*region_or)->ptr);
+  alloc.ptr = static_cast<uint8_t*>(region->ptr);
   alloc.size = size_bytes;
-  alloc.owner = std::shared_ptr<void>((*region_or)->ptr, [](void*) {});
+  alloc.fd = region->fd;
+  alloc.fd_offset = region->fd_offset;
+  alloc.shm_name = region->shm_name;
+  alloc.owner = std::shared_ptr<void>(region->ptr, [](void*) {});
   return alloc;
 }
 
@@ -608,11 +658,11 @@ SharedMemoryHostMemoryAllocator::AllocateDmaMapped(size_t size_bytes) {
   if (!region_or.ok()) return region_or.status();
   PayloadRegion* region = *region_or;
 
-  if (!region->dma_mapped && client_ != nullptr &&
-      client_->platform_name() != "cpu") {
+  if (!region->dma_mapped && raiden::PjRtClientSupportsDma(client_)) {
     VLOG(1) << "[SHM_ALLOCATOR] Registering shared memory region with PjRt "
                "DMA engine...";
-    auto status = client_->DmaMap(region->ptr, region->size_bytes);
+    auto status =
+        raiden::PjRtClientDmaMap(client_, region->ptr, region->size_bytes);
     if (!status.ok()) {
       return absl::InternalError(absl::StrCat(
           "DmaMap failed on shared memory region: ", status.message()));
@@ -623,6 +673,9 @@ SharedMemoryHostMemoryAllocator::AllocateDmaMapped(size_t size_bytes) {
   HostBufferAllocation alloc;
   alloc.ptr = static_cast<uint8_t*>(region->ptr);
   alloc.size = size_bytes;
+  alloc.fd = region->fd;
+  alloc.fd_offset = region->fd_offset;
+  alloc.shm_name = region->shm_name;
   alloc.owner = std::shared_ptr<void>(region->ptr, [](void*) {});
   return alloc;
 }

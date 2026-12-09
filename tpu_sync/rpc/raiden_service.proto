@@ -72,7 +72,30 @@ message VariableMetadataProto {
   repeated int32 layout = 4;
   int32 item_size = 5;
   int32 layer_idx = 6;
+  // Sharding specification (e.g. ['fsdp', 'tp']).
+  // No longer necessary when global_shard_indices is populated.
   repeated string sharding_spec = 7;
+
+  // When provided, specifies the exact global shard index (in the range
+  // [0, prod(mesh_shape))) that each local shard (in range [0, len(shards)))
+  // holds for this variable.
+  //
+  // When global_shard_indices is populated:
+  // - mesh_axes (in RegisterWorkUnitRequest) is no longer necessary.
+  // - top-level mesh_shape (in RegisterWorkUnitRequest) is no longer necessary.
+  // - sharding_spec (in VariableMetadataProto) is no longer necessary.
+  //
+  // Note: var.shape and var.mesh_shape are still required to define the slice
+  // geometry (via nd_slice_math.compute_nd_shard_slices) that
+  // global_shard_indices indexes into.
+  repeated int64 global_shard_indices = 8;
+}
+
+// The control endpoint(s) and data endpoints that one registration of a work
+// unit named together.
+message HostEndpointsProto {
+  string control_address = 1;  // As registered; may be comma-joined.
+  repeated string shards = 2;  // Data-plane "ip:port" endpoints.
 }
 
 message RegisterWorkUnitRequest {
@@ -97,15 +120,28 @@ message RegisterWorkUnitRequest {
   // Multi-variable manifest
   repeated VariableMetadataProto variables = 14;
   // Optional list of logical mesh axis names (e.g. ['fsdp', 'tp']).
+  // No longer necessary when variables specify global_shard_indices.
   repeated string mesh_axes = 15;
+  // Deprecated and ignored by the controller. Shard placement must be
+  // expressed via VariableMetadataProto.global_shard_indices.
+  repeated int64 host_subgrid = 16 [deprecated = true];
+  // Set only in GetMetadataResponse.metadata, and only by the Python
+  // weight-sync controller, for a unit whose current addresses come from one
+  // RegisterWorkUnit call. Empty otherwise. That controller rejects a
+  // registration that sets this field.
+  repeated HostEndpointsProto hosts = 17;
+  // Peregrine control endpoint per entry of `shards` (same index); empty when
+  // the worker does not run the Peregrine backend.
+  repeated string peregrine_endpoints = 18;
 }
 
 // Defines an explicit 1D linear memory push operation from a local source to a
 // remote destination shard.
 message ShardPushEntryProto {
   // Network coordinate "ip:port" or BNS of the remote Destination Worker Data
-  // servicer.
-  string dst_peer = 1;
+  // servicer. Deprecated in favor of dst_peers for multi-peer broadcast
+  // deduplication.
+  string dst_peer = 1 [deprecated = true];
   // Logical shard partition index managed by the target Destination Worker
   // process.
   int32 dst_shard_idx = 2;
@@ -128,6 +164,18 @@ message ShardPushEntryProto {
   // (multi-tag transfers); single-tag plans leave it zero and scope every
   // entry to every transfer pool, preserving the legacy replay.
   optional int32 pool_group = 12;
+  // Deduplicated destination worker peers for multi-peer broadcast pushes.
+  repeated string dst_peers = 13;
+  // Optional outer strided dimensions (from outermost to innermost outer dim)
+  // for N-D strided pushes. Each outer dimension repeats the inner (or
+  // subsequent outer) slice `outer_counts[d]` times with byte steps
+  // `outer_src_strides_bytes[d]` and `outer_dst_strides_bytes[d]`.
+  repeated int64 outer_src_strides_bytes = 14;
+  repeated int64 outer_dst_strides_bytes = 15;
+  repeated int32 outer_counts = 16;
+  // Destination worker's Peregrine control endpoint ("ip:peregrine_port");
+  // empty when that receiver has no Peregrine backend.
+  string dst_peregrine_peer = 17;
 }
 
 // A collection of network push entries orchestrated by a specific source TPU
@@ -184,6 +232,62 @@ message StartTransferRequest {
   // destined for this receiver for each layer/tensor. Used to trigger pipelined
   // per-layer H2D upon completion of all chunks for a layer.
   map<int32, int64> expected_layer_chunk_counts = 21;
+  optional int32 broadcast_round = 22;
+  repeated BroadcastRoundDestinationsProto broadcast_round_destinations = 23;
+  // A sender addresses its pools by local index; this maps each local index
+  // to the destination index that names the pool on the wire. The coordinator
+  // fills it for every sender from the plan's pool pairing, identity entries
+  // included; a pool absent from the map is named by its local index.
+  map<int32, int32> wire_pool_indices = 24;
+  // Sender-only: each receiver's pool addresses, keyed by the receiver's data
+  // endpoint (ControlRequest.peers), used by the sender to compute
+  // remote addresses (raddr).
+  map<string, ReceiverAddrsProto> receiver_addrs = 25;
+  // Layout of the weight-sync host buffers moved by this transfer; see
+  // HostTilingMode.
+  HostTilingMode host_tiling_mode = 26;
+  // Pool reshard: this plan's position in its request's sub-transfer chain
+  // (a request whose destination exceeds the receiver's bounded-staging
+  // window is coordinated as sub_plan_count plans with derived uuids). The
+  // engine reports the request's send/receive terminal once every
+  // sub-plan has settled. Both zero = the request is one plan (legacy).
+  int32 sub_plan_index = 27;
+  int32 sub_plan_count = 28;
+  // Sender-only: the listener endpoint (control_plane_rpc_address) of each
+  // receiver this sender pushes to, keyed by the receiver's data endpoint
+  // exactly as the push names it: ControlRequest.peers for a push without
+  // schedules, otherwise each schedule entry's dst_peers or, when that is
+  // empty, its dst_peer. The sender dials the endpoint for the PSP-TCP key
+  // exchange. A sender that requires PSP-TCP fails the push unless this
+  // request has an entry for every peer it pushes to.
+  map<string, string> peer_control_endpoints = 29;
+}
+
+// How a weight-sync transfer treats the device (tiled) layout of the host
+// staging buffers.
+enum HostTilingMode {
+  // Default when unset; behaves like HOST_TILING_MODE_DEFERRED.
+  HOST_TILING_MODE_UNSPECIFIED = 0;
+  // The receiver's host buffers hold logical-layout bytes; they are tiled
+  // into a scratchpad at H2D time.
+  HOST_TILING_MODE_DEFERRED = 1;
+  // Receiver-only: logical-layout data from the source; the receiver tiles
+  // each layer's host buffers into device layout in place as soon as the
+  // layer has arrived, so H2D is a raw copy. Used for tree-broadcast seeds.
+  HOST_TILING_MODE_ON_ARRIVAL = 2;
+  // The transfer carries host buffers that are already in device layout,
+  // i.e. a relay between receivers with identical sharding. The sender
+  // pushes each whole shard ([0, device size)) once its in-place tiling is
+  // done, and the receiver neither tiles nor alters the bytes, so H2D is a
+  // raw copy.
+  HOST_TILING_MODE_PRE_TILED = 3;
+}
+
+// Round-grouped destination targets for tree-based broadcast logging and audit.
+message BroadcastRoundDestinationsProto {
+  int32 round_idx = 1;
+  repeated string dst_units = 2;
+  repeated string dst_peers = 3;
 }
 
 // One tag class's slice of a multi-tag byte-span transfer.
@@ -218,12 +322,38 @@ message ControlRequest {
     COMMAND_REGISTER_WORK_UNIT = 3;
     COMMAND_GET_METADATA = 4;
     COMMAND_REGISTER_TRANSFER_SCHEDULE = 5;
+    // Cancels the receive a worker prepared for a transfer plan, or the send
+    // it started.
+    COMMAND_CANCEL_TRANSFER = 7;
   }
   Command command = 1;
   repeated string peers = 2;
 
   StartTransferRequest start_transfer_request = 3;
   RegisterWorkUnitRequest register_work_unit_request = 4;
+  CancelTransferRequest cancel_transfer_request = 5;
+}
+
+message CancelTransferRequest {
+  // Plan uuid of the receive or send to cancel.
+  int64 uuid = 1;
+  // Cancel the plan's send instead of its receive.
+  bool is_sender = 2;
+}
+
+// Pool base address per local shard of the receiving worker.
+message PoolHostAddrsProto {
+  repeated uint64 host_base_addrs = 1;
+  int64 block_stride_bytes = 2;
+  int64 num_blocks = 3;
+  // Bounded staging: device block id -> host slot leased to this transfer.
+  // Demand staging: device block id -> host block allocated for this transfer.
+  // Empty means each block lands at its own id.
+  map<int64, int64> host_slot_by_block = 4;
+}
+
+message ReceiverAddrsProto {
+  map<int32, PoolHostAddrsProto> pools = 1;
 }
 
 message ControlResponse {
@@ -231,12 +361,8 @@ message ControlResponse {
   string message = 2;
   string response_data = 3;
   GetMetadataResponse get_metadata_response = 4;
+  map<int32, PoolHostAddrsProto> receiver_pool_addrs = 5;
+  // COMMAND_CANCEL_TRANSFER: nothing of the receive or send is still running.
+  // False while a push or copy is in flight.
+  bool cancel_settled = 6;
 }
-
-// Service providing a gRPC communication channel for Weight Synchronizer worker control plane.
-service WeightSynchronizationWorkerService {
-  // Handles generic ControlRequest commands (such as START_TRANSFER, SHUTDOWN).
-  rpc HandleControl(ControlRequest) returns (ControlResponse) {  }
-}
-
-

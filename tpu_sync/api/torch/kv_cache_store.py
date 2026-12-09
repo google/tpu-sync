@@ -14,7 +14,7 @@
 
 """Raiden KV Cache Store API for PyTorch."""
 
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from tpu_sync.api.torch import torch_tpu_common_loader
 
@@ -33,7 +33,15 @@ _impl = torch_abi.load_extension(
 from tpu_sync.api import common
 
 BlockStatus = common.BlockStatus
+LookupMatchMode = common.LookupMatchMode
 RaidenId = getattr(_impl, "RaidenId", common.RaidenId)
+
+# Mirrors the extension's capability marker, which out-of-tree connectors
+# probe directly: True when the store composes a per-worker KVTransferSpec
+# for workers that register different block arrays (e.g. pipeline stages).
+SUPPORTS_PER_WORKER_KV_TRANSFER_SPEC = bool(
+    _impl.kv_cache_store_supports_per_worker_kv_transfer_spec
+)
 
 
 class RaidenBlockId:
@@ -148,6 +156,7 @@ class KVCacheStore:
       raiden_controller_port: int = 0,
       expected_worker_count: int = 0,
       kv_pool_group: str = "",
+      secondary_backend_configs: Sequence[Any] = (),
   ):
     """Creates a KVCacheStore.
 
@@ -191,9 +200,19 @@ class KVCacheStore:
         store_server_ip.
       expected_worker_count: When > 0, constructor blocks until that many
         workers have registered with the controller (times out and throws after
-        RAIDEN_EXPECTED_WORKERS_TIMEOUT_S, default 120s).
+        RAIDEN_EXPECTED_WORKERS_TIMEOUT_S, default 120s). With a global
+        registry, their node_ids must then form the dense range
+        [0, expected_worker_count) (see KVCacheManager's node_id); the
+        constructor raises otherwise.
       kv_pool_group: KV pool group this store's KVTransferSpec is published
         under in global registry; empty falls back to raiden_id.job_name.
+      secondary_backend_configs: Optional sequence of BackendConfig instances
+        (e.g. persistent storage) to register with this store coordinator at
+        initialization for offload and recall operations. Pass the same
+        BackendConfig objects given to every KVCacheManager(backend_configs=).
+        The posix backend derives its storage topology from `parallelism`:
+        declare the same axes and sizes (`<axis>_size`) as the workers. Ranks
+        are ignored. An invalid config fails construction.
     """
     raw_raiden_id = RaidenId()
     if raiden_id is not None:
@@ -210,6 +229,7 @@ class KVCacheStore:
         raiden_controller_port=raiden_controller_port,
         expected_worker_count=expected_worker_count,
         kv_pool_group=kv_pool_group,
+        secondary_backend_configs=list(secondary_backend_configs),
     )
 
   @property
@@ -231,11 +251,13 @@ class KVCacheStore:
       block_hashes: list[bytes],
       enable_global: bool = False,
       pin_found: bool = True,
+      host_resident_only: bool = False,
+      mode: LookupMatchMode = LookupMatchMode.PREFIX,
   ) -> list[tuple[bytes, RaidenBlockId]]:
-    """Checks the LRU directory for cached block hashes.
+    """Checks the LRU directory and secondary storage tiers for cached blocks.
 
-    PINS every hash it returns by default (pin_found=True), one pin each, so
-    the answer cannot be evicted between being given and being used. The
+    PINS every local hash it returns by default (pin_found=True), one pin each,
+    so the answer cannot be evicted between being given and being used. The
     operation the caller goes on to perform consumes that pin: load() drops it
     on a successful local load, and save() drops it on success.
 
@@ -245,25 +267,57 @@ class KVCacheStore:
     and back, which reorders the LRU.
 
     Locally cached hits are pinned. Hashes resolved only through the global
-    registry are not: they name a block on another node, and there is nothing
-    here to hold.
+    registry or secondary storage are not: there is no local host block here to
+    hold.
+
+    ONE ANSWER CAN MIX SOURCES: local host (HOST / HOST_AND_HBM), then peers
+    (REMOTE -- only with enable_global, possibly several peers), then secondary
+    storage (SHARED_STORAGE, probed for unresolved hashes whatever enable_global
+    is, unless host_resident_only=True). Only local hits are pinned. Route by
+    status:
+      HOST / HOST_AND_HBM     -> load()         consumes the lookup pin
+      REMOTE, SHARED_STORAGE  -> read_remote()  no pin; one call per peer, and
+                                                the storage hits may join any
+                                                of them (or go alone)
 
     Args:
       block_hashes: Incoming block hashes to check.
-      enable_global: Whether to fallback to global registry on miss. Defaults
-        to False; the fallback is a blocking RPC.
-      pin_found: Whether to pin every local hit. Defaults to True. Pass False
-        to observe residency without acquiring anything.
+      enable_global: Whether to fallback to global registry on miss. Defaults to
+        False; the fallback is a blocking RPC.
+      pin_found: Whether to pin every local hit. Defaults to True. Pass False to
+        observe residency without acquiring anything.
+      host_resident_only: Whether to match only blocks physically resident in
+        local host DRAM (HOST / HOST_AND_HBM), excluding HBM-only entries and
+        skipping secondary storage tiers. Cannot be combined with
+        enable_global=True. Defaults to False.
+      mode: Controls how `block_hashes` are matched. `LookupMatchMode.PREFIX`
+        (default) returns the longest contiguous prefix of hits starting at
+        index 0, halting at the first miss. `LookupMatchMode.SUBSET` checks
+        every hash independently across host RAM and secondary storage tiers,
+        skipping misses and returning all matches in input order (or
+        snapshotting host RAM when `block_hashes` is empty).
+        `LookupMatchMode.SUBSET` cannot be combined with `enable_global=True`.
 
     Returns:
       A list of tuples containing the block hash and the matching
-      RaidenBlockId replica, halting immediately upon the first cache miss.
+      RaidenBlockId replica (contiguous prefix in `LookupMatchMode.PREFIX`, or
+      all matching entries in input order in `LookupMatchMode.SUBSET`).
 
     Raises:
       RuntimeError: if the underlying lookup failed outright (a backend
-        error, not a cache miss).
+        error, or an invalid option combination such as
+        host_resident_only=True or mode=LookupMatchMode.SUBSET with
+        enable_global=True).
     """
-    raw_res = self._impl.lookup(block_hashes, enable_global, pin_found)
+    if mode == LookupMatchMode.PREFIX:
+      raw_res = self._impl.lookup(
+          block_hashes, enable_global, pin_found, host_resident_only
+      )
+    else:
+      mode_val = getattr(_impl.LookupMatchMode, mode.name)
+      raw_res = self._impl.lookup(
+          block_hashes, enable_global, pin_found, host_resident_only, mode_val
+      )
     final_res = []
     for hash_val, raw_slice in raw_res:
       final_res.append((hash_val, RaidenBlockId(impl=raw_slice)))
@@ -389,15 +443,17 @@ class KVCacheStore:
       slices: list[RaidenBlockId] | None = None,
   ) -> bool:
     """Asynchronously loads KV cache blocks to device (HBM), either from local
-    host DRAM or from a peer (if `slices` is provided).
+    host DRAM, a peer, or shared storage (if `slices` is provided).
 
     If `slices` is None, this is LOCAL-ONLY: a hash whose cached entry has
     status REMOTE is refused (the call returns False) -- passing `slices` is
-    the only way to load from a peer.
-    If `slices` is provided, it handles loading from local host DRAM or from a peer.
+    the only way to load from a peer or shared storage.
+    If `slices` is provided, it handles loading from local host DRAM, a peer, or shared storage.
 
-    ONE CALL IS ONE SOURCE. Every block in a batch must carry the same status,
-    and remote blocks must all refer to the same peer.
+    A single instance of the load call should not mix local and non-local sources.
+    All HOST / HOST_AND_HBM slices load from local host DRAM. All REMOTE (one peer)
+    and/or SHARED_STORAGE slices are handled exactly as read_remote(). Mixing local
+    and non-local slices is refused (returns False).
 
     `device_block_ids` is the destination and must name one device block per hash.
 
@@ -409,9 +465,11 @@ class KVCacheStore:
                        stays pinned so you can retry, or release it
                        deliberately. Giving up is your decision, not the
                        store's.
-      remote source -- no pin is required and none is consumed. A hash resolved
-                       only through the registry never entered the local cache,
-                       so there is nothing here to have pinned.
+      non-local     -- (REMOTE / SHARED_STORAGE) no pin is required and none is
+                       consumed, exactly as read_remote(). lookup() never pins
+                       peer or storage hits. A recalled storage block is kept
+                       in this store's host cache as an unpinned HOST_AND_HBM
+                       entry; a peer load records nothing.
 
     A load from a peer records NOTHING locally: no host copy is kept, so a
     later lookup() of that hash is still a miss. Your own block manager is what
@@ -482,7 +540,9 @@ class KVCacheStore:
 
     For completed LOCAL transfers, it advances the LRU block states to
     HOST_AND_HBM and updates their device block locations. A completed REMOTE
-    load is only reported here -- it records nothing locally.
+    load is only reported here -- it records nothing locally. A completed
+    SHARED_STORAGE recall is published into this store's host cache as an
+    unpinned HOST_AND_HBM entry.
 
     Returns:
       A tuple of (done, failed, pending), where:
@@ -492,52 +552,83 @@ class KVCacheStore:
     """
     return self._impl.poll_load_status()
 
+  def set_eviction_callback(
+      self, callback: Callable[[list[bytes]], None] | None
+  ) -> None:
+    """Registers a callback invoked upon host LRU cache eviction.
+
+    Args:
+      callback: Function called with the list of evicted block hashes, or None
+        to unregister.
+    """
+    self._impl.set_eviction_callback(callback)
+
   def read_remote(
       self,
       block_hashes: list[bytes],
       slices: list[RaidenBlockId],
       device_block_ids: list[int],
   ) -> bool:
-    """Reads REMOTE blocks from their owning peers straight into local HBM.
+    """Reads REMOTE and/or SHARED_STORAGE blocks into local HBM.
 
-    Returns as soon as the reads are issued; poll with
-    poll_remote_read_status().
+    Returns as soon as the reads are issued; poll with poll_load_status()
+    (poll_remote_read_status() is an alias). Each slice is routed by status:
+    REMOTE -> its owning peer (one peer per call), SHARED_STORAGE -> the
+    secondary storage tier. Both may be mixed in one call. Local HOST blocks
+    go through load(). This is load(slices=...) restricted to non-local
+    slices: both reach the same C++ path.
 
-    This store's cache is neither consulted nor modified. The hashes need not
-    be present locally and need not be pinned; nothing is inserted on success
-    and nothing is left behind on failure. The bytes land ONLY in the given
-    device blocks -- no local host copy is kept, so a later local load() of the
-    same hash is still a miss.
+    PIN CONTRACT: none. No pin is required, taken or consumed; do not release()
+    these hashes.
 
-    Compare with load(): both bring a peer's block into local HBM. Use load()
-    when the hash may be resident locally and you want the store to decide; use
-    read_remote() when you already hold the source coordinates and want no
-    local record of the transfer.
+    STAGING BEHAVIOR: the store allocates host staging blocks internally. For
+    both sources it may evict UNPINNED cached blocks to make room, never
+    pinned ones (your lookup() pins for load() are safe); a block evicted this
+    way is dropped from this store's host cache, not moved to another tier.
+    A read from a peer with no store registered in the global registry fails
+    without evicting; a registered but unreachable peer may still evict.
+      REMOTE peer    -- the staging blocks are freed on success and on
+                        failure.
+      SHARED_STORAGE -- on success each block is kept in this store's host
+                        cache as an unpinned HOST_AND_HBM entry; on failure
+                        the staging blocks are freed.
 
-    Requires a global registry: it is what maps the owning peer to the
-    controller address this store acquires its read lease from. A store built
-    without a global_registry_address fails every read.
+    SUBSEQUENT LOOKUPS:
+      REMOTE peer    -- nothing is recorded locally: lookup() without global
+                        still misses, and a global lookup() may report REMOTE
+                        again. Your own block manager must remember that it
+                        owns the device block.
+      SHARED_STORAGE -- a later lookup() is a local HOST_AND_HBM hit (pinned if
+                        pin_found), so load it with load() under the local pin
+                        contract. The entry is unpinned and may be evicted at
+                        any time, after which lookup() reports SHARED_STORAGE
+                        again.
+      Failure        -- nothing is recorded for either source.
+
+    A peer read needs a global registry to resolve the peer; without one the
+    peer hashes are reported failed.
 
     Args:
       block_hashes: Block hashes to read.
-      slices: One REMOTE RaidenBlockId per hash, naming where to read from. Only
-        two fields are used -- raiden_id (the owning peer) and host_block_id
-        (the block on that peer) -- so a lookup() answer can be passed straight
-        through.
+      slices: One REMOTE or SHARED_STORAGE RaidenBlockId per hash; a lookup()
+        answer can be passed straight through.
       device_block_ids: One local device block id per hash. Mandatory. On
-        FAILURE their contents are UNDEFINED: they are written before the
-        source's verdict is known. Treat them as scratch until the read reports
-        success.
+        FAILURE their contents are UNDEFINED; treat them as scratch until the
+        read reports success.
 
     Returns:
-      True if successfully launched.
+      True if launched; False if validation failed (a slice that is not
+      REMOTE or SHARED_STORAGE, two peers, duplicate hash, a REMOTE slice
+      naming this store, a hash already loading, or SHARED_STORAGE with no
+      secondary backend). A launched read may still fail, including for lack
+      of host staging blocks; check the poll.
     """
-    raw_slices = []
-    for s in slices:
-      if isinstance(s, RaidenId):
-        s = RaidenBlockId(raiden_id=s)
-      raw_slices.append(s._impl)  # pylint: disable=protected-access
-    return self._impl.read_remote(block_hashes, raw_slices, device_block_ids)
+    # Local slices would take load()'s local path and consume the caller's
+    # pins, which this call promises never to do.
+    non_local = (BlockStatus.REMOTE, BlockStatus.SHARED_STORAGE)
+    if any(s.status not in non_local for s in slices):
+      return False
+    return self.load(block_hashes, device_block_ids, slices=slices)
 
   def poll_remote_read_status(
       self,
@@ -550,4 +641,4 @@ class KVCacheStore:
         failed: List of block hashes whose remote read failed.
         pending: List of block hashes whose remote read is still in progress.
     """
-    return self._impl.poll_remote_read_status()
+    return self.poll_load_status()

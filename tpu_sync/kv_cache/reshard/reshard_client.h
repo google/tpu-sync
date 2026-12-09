@@ -31,13 +31,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/time/time.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/raiden_id.h"
-#include "tpu_sync/kv_cache/reshard/declaration_types.h"
-#include "tpu_sync/kv_cache/reshard/framed_rpc.h"
 #include "tpu_sync/rpc/controller_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 
@@ -91,6 +92,7 @@ struct ClientPoolSpans {
 struct RegisterWorkUnitArgs {
   RaidenId unit;
   std::vector<std::string> shards;
+  std::vector<std::string> peregrine_endpoints;
   // Python: control_plane_rpc_address if control_plane_rpc_address else ""
   std::string control_plane_rpc_address;
   // Python presence quirks preserved: `if mesh_shape:` — present-but-empty
@@ -113,6 +115,10 @@ struct RegisterWorkUnitArgs {
   std::vector<std::string> variables;
 };
 
+// True for a StartTransfer failure that left no receive on any destination
+// unit (ControllerResponse.transfer_released).
+bool IsTransferReleased(const absl::Status& status);
+
 struct StartTransferArgs {
   std::vector<RaidenId> src_units;
   std::vector<RaidenId> dst_units;
@@ -133,17 +139,21 @@ struct StartTransferArgs {
   // Per-tag destination clip; `if dst_skip_bytes:` — truthy, so empty
   // (no clip) is absent and skip-free encodings stay byte-identical.
   std::vector<int64_t> dst_skip_bytes;
+  // Per-tag bounded-staging window (destination blocks per sub-transfer);
+  // `if dst_window_blocks:` — truthy, so empty (unbounded) is absent and
+  // window-free encodings stay byte-identical.
+  std::vector<int64_t> dst_window_blocks;
   // num_tokens is accepted by the shim for caller compatibility and
   // dropped, exactly like the facade (retired from the wire).
 };
 
 class ReshardClient {
  public:
-  // `transport` is borrowed when non-null (tests); otherwise the client
-  // owns a SocketFramedTransport. Timeout matches the facade's
+  // `client` is borrowed when non-null (tests); otherwise the client
+  // owns a ControlPipeClient. Timeout matches the facade's
   // connect_socket(timeout=300.0) per call.
   explicit ReshardClient(std::string address,
-                         FramedTransport* transport = nullptr);
+                         ControlPipeClient* client = nullptr);
 
   // --- request builders (encoding ownership) ----------------------------
   static tpu_sync::rpc::ControlRequest BuildRegisterWorkUnit(
@@ -162,6 +172,8 @@ class ReshardClient {
       const StartTransferArgs& args);
   static tpu_sync::rpc::ControllerRequest BuildGetTransferStatus(
       const std::string& req_id, int64_t uuid);
+  static tpu_sync::rpc::ControllerRequest BuildGetRequestBlockStatus(
+      const std::vector<std::pair<std::string, int64_t>>& keys);
   static tpu_sync::rpc::ControlRequest BuildGetMetadata();
   static tpu_sync::rpc::ControlRequest BuildShutdown();
 
@@ -179,6 +191,9 @@ class ReshardClient {
   absl::StatusOr<bool> StartTransfer(const StartTransferArgs& args);
   absl::StatusOr<int32_t> GetTransferStatus(const std::string& req_id,
                                             int64_t uuid);
+  // GetRequestBlockStatusResponse::Status values, parallel to keys.
+  absl::StatusOr<std::vector<int32_t>> GetRequestBlockStatus(
+      const std::vector<std::pair<std::string, int64_t>>& keys);
   // Serialized RegisterWorkUnitRequest payloads; the Python shim parses
   // them back into pb2 objects so callers see the facade's return shape.
   absl::StatusOr<std::vector<std::string>> GetMetadata();
@@ -188,13 +203,14 @@ class ReshardClient {
 
  private:
   absl::StatusOr<tpu_sync::rpc::ControllerResponse> CallController(
-      const tpu_sync::rpc::ControllerRequest& request);
+      const tpu_sync::rpc::ControllerRequest& request,
+      absl::Duration connect_retry_budget = absl::ZeroDuration());
   absl::StatusOr<tpu_sync::rpc::ControlResponse> CallRaiden(
       const tpu_sync::rpc::ControlRequest& request);
 
   std::string address_;
-  std::unique_ptr<SocketFramedTransport> owned_transport_;
-  FramedTransport* transport_;
+  std::unique_ptr<ControlPipeClient> owned_client_;
+  ControlPipeClient* client_;
 };
 
 }  // namespace reshard

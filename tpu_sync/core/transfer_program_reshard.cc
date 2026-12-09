@@ -148,6 +148,8 @@ absl::StatusOr<::tpu_sync::proto::TransferProgramRequest> CompileStartTransfer(
   envelope->set_role(request.is_sender()
                          ? ::tpu_sync::proto::TRANSFER_ROLE_SENDER
                          : ::tpu_sync::proto::TRANSFER_ROLE_RECEIVER_ARM);
+  envelope->set_sub_plan_index(request.sub_plan_index());
+  envelope->set_sub_plan_count(request.sub_plan_count());
 
   ::tpu_sync::proto::TransferProgram* program = out.mutable_program();
 
@@ -168,6 +170,10 @@ absl::StatusOr<::tpu_sync::proto::TransferProgramRequest> CompileStartTransfer(
   *binding->mutable_transfer_pool_indices() =
       request.transfer_pool_indices();
   *binding->mutable_pool_dtype_tags() = request.pool_dtype_tags();
+  for (const auto& [local, wire] : request.wire_pool_indices()) {
+    (*binding->mutable_wire_pool_indices())[local] = wire;
+  }
+  *binding->mutable_receiver_addrs() = request.receiver_addrs();
 
   ::tpu_sync::proto::FanIn* fan_in =
       program->mutable_completion()->mutable_fan_in();
@@ -216,6 +222,7 @@ absl::StatusOr<::tpu_sync::proto::TransferProgramRequest> CompileStartTransfer(
       if (entry.has_layer_idx()) {
         step->set_layer_idx(entry.layer_idx());
       }
+      step->set_dst_peregrine_peer(entry.dst_peregrine_peer());
     }
   }
   return out;
@@ -235,12 +242,18 @@ absl::StatusOr<::tpu_sync::rpc::StartTransferRequest> LowerToStartTransfer(
   out.set_req_id(request.envelope().req_id());
   out.set_is_sender(request.envelope().role() ==
                     ::tpu_sync::proto::TRANSFER_ROLE_SENDER);
+  out.set_sub_plan_index(request.envelope().sub_plan_index());
+  out.set_sub_plan_count(request.envelope().sub_plan_count());
 
   const ::tpu_sync::proto::ReshardBinding& binding = program.reshard();
   *out.mutable_src_units() = binding.src_units();
   *out.mutable_dst_units() = binding.dst_units();
   *out.mutable_transfer_pool_indices() = binding.transfer_pool_indices();
   *out.mutable_pool_dtype_tags() = binding.pool_dtype_tags();
+  for (const auto& [local, wire] : binding.wire_pool_indices()) {
+    (*out.mutable_wire_pool_indices())[local] = wire;
+  }
+  *out.mutable_receiver_addrs() = binding.receiver_addrs();
 
   const ::tpu_sync::proto::ExecutionPolicy& policy = program.policy();
   out.set_parallelism(policy.parallelism());
@@ -298,6 +311,7 @@ absl::StatusOr<::tpu_sync::rpc::StartTransferRequest> LowerToStartTransfer(
     if (step.has_group()) {
       entry->set_pool_group(step.group());
     }
+    entry->set_dst_peregrine_peer(step.dst_peregrine_peer());
   }
   return out;
 }

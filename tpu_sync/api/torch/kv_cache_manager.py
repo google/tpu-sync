@@ -14,7 +14,8 @@
 
 """High-performance PyTorch KV Cache Manager (repurposed as TransferEngine)."""
 
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import dataclasses
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 _HOST_IMPL = None
 _TORCH_IMPL = None
@@ -52,6 +53,67 @@ def _torch_impl():
   return _TORCH_IMPL
 
 
+@dataclasses.dataclass(frozen=True)
+class SettledTransfer:
+  """What is known about one settled transfer.
+
+  New fields must have defaults, so callers that read only the fields they
+  know keep working.
+
+  Attributes:
+    req_id: The transfer's request ID.
+    completed_ns: When the transfer completed, in time.perf_counter_ns()
+      nanoseconds; None if not recorded.
+    elapsed_ns: Duration from transfer registration until settlement, in
+      nanoseconds; None if not recorded.
+    peer: Comma-separated remote peer endpoints; None if not known.
+    code: Canonical status code name for a failed transfer (e.g.
+      "DEADLINE_EXCEEDED" or "UNAVAILABLE"); None if it succeeded.
+    reason: Error message for a failed transfer; None if it succeeded.
+    phase: Execution phase where a failed transfer failed ("await_pull",
+      "staging", "d2h", or "push" for a send; "connect", "receive", or "h2d" for
+      a receive); None if it succeeded or the phase was not recorded.
+  """
+
+  req_id: str
+  completed_ns: Optional[int] = None
+  elapsed_ns: Optional[int] = None
+  peer: Optional[str] = None
+  code: Optional[str] = None
+  reason: Optional[str] = None
+  phase: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class PollStatsWithDetails:
+  """Result of poll_stats_with_details(): transfers settled since last poll."""
+
+  sent: List[SettledTransfer]
+  received: List[SettledTransfer]
+  # Failed sends and receives.
+  failed: List[SettledTransfer]
+
+
+# Where a transfer's blocks live on this manager: in the device KV caches it
+# wraps ("device"), or in its host pool ("host"). Host blocks are the ids
+# ``d2h`` / ``h2d`` address. "host" needs a manager built over a host pool
+# alone (``host_blocks_to_allocate``, no staging slots); with a control port
+# such a manager serves "host" reads only.
+BlockLocation = Literal["device", "host"]
+
+
+def _native_block_location(location: BlockLocation, what: str) -> Any:
+  """Maps ``location`` onto the extension's ``BlockLocation`` enum."""
+  impl = _torch_impl()
+  native_by_location = {
+      "device": impl.BlockLocation.DEVICE,
+      "host": impl.BlockLocation.HOST,
+  }
+  if location not in native_by_location:
+    raise ValueError(f"{what} must be 'device' or 'host', got {location!r}")
+  return native_by_location[location]
+
+
 class KVCacheManager:
   """Wrapper around compiled C++ KV Cache Manager.
 
@@ -75,21 +137,34 @@ class KVCacheManager:
       raiden_controller_address: Optional[str] = None,
       worker_id: Optional[str] = None,
       enable_shm: bool = False,
+      backend_configs: Optional[Sequence[Any]] = None,
+      num_staging_layers: Optional[int] = None,
   ):
     """Instantiates the TransferEngine-based KVCacheManager.
 
     Args:
       kv_caches: List of device-placed contiguous Tensors representing the
         sharded KV caches.
-      local_control_port: TCP socket server port for control plane coordination.
+      local_control_port: TCP port for the pull-serve control server, which
+        only the producer (the ``register_read`` side) needs. With
+        ``max_blocks``/``num_slots``, 0 picks a free port. With
+        ``host_blocks_to_allocate``, > 0 serves host reads on that port and
+        <= 0 opens no server (the data port is always ephemeral).
       max_blocks: Maximum number of blocks per staging slot.
       num_slots: Number of transfer slots to allocate.
-      timeout_s: Timeout in seconds for transfer operations.
+      timeout_s: Timeout in seconds for transfer operations (ignored with
+        ``host_blocks_to_allocate``, where transfers use the 120 s default).
       unsafe_skip_buffer_lock: Skip dynamic safety locking.
       host_blocks_to_allocate: Legacy/unified total blocks to allocate in host
-        pool.
+        pool, with no staging slots (see ``BlockLocation``).
       parallelism: Number of parallel network copies per layer.
-      node_id: Unique identifier for this host/node in the distributed mesh.
+      node_id: This worker's index among the workers of its store: the
+        workers registering with one controller must cover the dense range
+        [0, expected_worker_count) (checked when the store has a global
+        registry). Peer stores pair transfers on it -- worker k of one store
+        reads from worker k of another -- so it must name the same KV shard
+        in every store: the rank within the engine (TP x PCP x PP), not a
+        rank counted across data-parallel replicas.
       listener_port: Sockets server port for incoming C++ KVCacheListener
         commands.
       raiden_worker_port: Port for the gRPC Raiden Worker service.
@@ -100,13 +175,43 @@ class KVCacheManager:
         segments named by RAIDEN_SHM_KEY. The env var supplies the segment
         namespace; this flag supplies the per-manager decision. Managers whose
         host buffers are transient staging must leave it off.
+      backend_configs: Optional backend configurations (e.g. persistent
+        storage). Pass the same BackendConfig objects given to the store's
+        secondary_backend_configs. The posix backend derives its storage
+        topology from `parallelism`: declare at least one axis (`tp`, `pcp`,
+        `pp`) with `<axis>_size`, using the same axes and sizes as the store,
+        and set `<axis>_rank` to this worker's rank in [0, size). Duplicate or
+        missing ranks cause wrong or missed recalls. An invalid config aborts
+        the process (LOG(FATAL)) at registration.
+      num_staging_layers: Optional number of host staging layer buffers to
+        allocate, in [1, num_layers]. Layer-major transfers lease these buffers
+        per layer, bounding host DRAM to num_staging_layers x num_slots x
+        max_blocks blocks instead of a full per-layer mirror. None keeps one
+        host buffer per layer. Only valid on the (max_blocks, num_slots) path.
     """
     self._admission_summary = None
     impl = _torch_impl()
+    if num_staging_layers is not None:
+      if host_blocks_to_allocate is not None:
+        raise ValueError(
+            "num_staging_layers is not supported with host_blocks_to_allocate."
+        )
+      # Checked here, before the C++ constructor pins the TPU buffers.
+      if not 1 <= num_staging_layers <= len(kv_caches):
+        raise ValueError(
+            f"num_staging_layers={num_staging_layers} must be in"
+            f" [1, {len(kv_caches)}] (number of kv_caches layers)."
+        )
     if host_blocks_to_allocate is not None:
+      # A host-pool manager opens a control server only for a port > 0: the
+      # C++ constructor treats any port >= 0 as a request for one, and host-pool
+      # callers that never serve reads (store workers, benchmarks, pure
+      # consumers) pass 0.
+      control_port = local_control_port if local_control_port > 0 else -1
       self._impl = impl.KVCacheManager(
           kv_caches,
-          local_control_port if local_control_port > 0 else None,
+          # The data port is ephemeral; the control port is the caller's.
+          None,
           host_blocks_to_allocate,
           unsafe_skip_buffer_lock,
           parallelism,
@@ -117,6 +222,7 @@ class KVCacheManager:
           # node_id (see the non-host_blocks branch, which already forwards it).
           node_id=node_id,
           enable_shm=enable_shm,
+          local_control_port=control_port,
       )
     else:
       if max_blocks is None or num_slots is None:
@@ -138,7 +244,10 @@ class KVCacheManager:
           raiden_controller_address=raiden_controller_address,
           worker_id=worker_id,
           enable_shm=enable_shm,
+          num_staging_layers=num_staging_layers,
       )
+    if backend_configs:
+      self._impl.register_kv_backends(list(backend_configs))
 
   @classmethod
   def create_host_only_for_testing(
@@ -196,6 +305,14 @@ class KVCacheManager:
     return self._impl.transfer_address
 
   @property
+  def peregrine_transfer_address(self) -> str:
+    """Returns the Peregrine control endpoint string (host:port).
+
+    Returns an empty string when Peregrine is not enabled.
+    """
+    return self._impl.peregrine_transfer_address
+
+  @property
   def listener_address(self) -> str:
     """Returns the formatted control listener endpoint string (host:port)."""
     return self._impl.listener_address
@@ -233,6 +350,17 @@ class KVCacheManager:
     """
     return [int(b) for b in self._impl.plan_host_blocks(uuid, list(block_ids))]
 
+  def receiver_addrs(self, uuid: int) -> bytes:
+    """Host addresses a sender uses to address this receiver's blocks.
+
+    Args:
+      uuid: The plan's identifier, as passed to ``register_active_plan``.
+
+    Returns:
+      A serialized ``ReceiverAddrsProto``.
+    """
+    return bytes(self._impl.receiver_addrs(uuid))
+
   def push_registered_plan(
       self,
       uuid: int,
@@ -241,6 +369,7 @@ class KVCacheManager:
       dst_block_ids: Sequence[int],
       layer_idx: int = -1,
       parallelism: int = 1,
+      peregrine_endpoint: str = "",
   ) -> None:
     """Synchronously pushes host blocks using an already registered plan."""
     self._impl.push_registered_plan(
@@ -250,6 +379,7 @@ class KVCacheManager:
         list(dst_block_ids),
         layer_idx,
         parallelism,
+        peregrine_endpoint,
     )
 
   def read_block_bytes(self, layer_idx: int, block_id: int) -> bytes:
@@ -420,20 +550,40 @@ class KVCacheManager:
     self._impl.RegisterRecv(uuid, req_id, expected_block_count)
 
   def register_read(
-      self, req_id: str, uuid: int, block_ids: List[int]
+      self,
+      req_id: str,
+      uuid: int,
+      block_ids: List[int],
+      source: BlockLocation = "device",
   ) -> bool:
     """Producer node notifies the registry/peer that blocks are ready for read.
 
     Args:
       req_id: The request ID of the transfer operation.
       uuid: The UUID of the request.
-      block_ids: The list of block IDs to be read.
+      block_ids: The block IDs to be read. Host blocks are pushed as they are
+        (no staging, no D2H): writes into them must have completed before this
+        call, and they must stay unchanged until the send settles.
+      source: Where ``block_ids`` live (see ``BlockLocation``).
 
     Returns:
       True if a transfer is indeed needed; False if there is nothing to be
       transferred.
+
+    Raises:
+      ValueError: If ``source`` is not "device" or "host", if `block_ids`
+        repeats a block or (with "host") names one outside the host pool, or if
+        this manager cannot serve ``source`` (see ``BlockLocation``).
+      RuntimeError: If `uuid` already has an active registered read.
     """
-    return bool(self._impl.notify_for_read(req_id, uuid, block_ids))
+    return bool(
+        self._impl.notify_for_read(
+            req_id,
+            uuid,
+            block_ids,
+            source=_native_block_location(source, "source"),
+        )
+    )
 
   def start_read(
       self,
@@ -443,15 +593,42 @@ class KVCacheManager:
       remote_block_ids: List[int],
       local_block_ids: List[int],
       parallelism: int = 1,
-  ) -> int:
-    """Consumer node initiates an asynchronous pull of blocks from a remote peer."""
-    return self._impl.start_read(
+      destination: BlockLocation = "device",
+  ) -> None:
+    """Consumer node starts an asynchronous pull of blocks from a remote peer.
+
+    Only the producer needs a control port. Failures after admission (e.g. the
+    producer never registered ``uuid``) are reported by ``poll_stats``, not
+    raised.
+
+    Args:
+      req_id: The request ID of the transfer operation.
+      uuid: The UUID of the request, as the producer registered it.
+      remote_endpoint: The producer's control endpoint, or its endpoint
+        descriptors.
+      remote_block_ids: The producer's block IDs, as it registered them.
+      local_block_ids: The blocks the pull lands in: device blocks copied into
+        from host staging, or host blocks (no repeats, no H2D) that settle once
+        every layer has arrived.
+      parallelism: Streams per layer.
+      destination: Where the read lands (see ``BlockLocation``).
+
+    Raises:
+      ValueError: If ``destination`` is not "device" or "host", if the block id
+        lists disagree in length, if a host destination names a block outside
+        the host pool or twice, or if this manager cannot hold ``destination``
+        (see ``BlockLocation``).
+      RuntimeError: If ``remote_endpoint`` is neither a str nor a list of
+        endpoint descriptors.
+    """
+    self._impl.start_read(
         req_id,
         uuid,
         remote_endpoint,
         remote_block_ids,
         local_block_ids,
         parallelism,
+        destination=_native_block_location(destination, "destination"),
     )
 
   def poll_stats(self) -> Tuple[List[str], List[str], List[str]]:
@@ -461,7 +638,30 @@ class KVCacheManager:
       A tuple of (done_sending, done_recving, failed_recving) lists of request
       IDs.
     """
-    return self._impl.complete_read()
+    sent, received, failed, _ = self._impl.complete_read()
+    return sent, received, failed
+
+  def poll_stats_with_details(self) -> PollStatsWithDetails:
+    """Like poll_stats(), with the details of each settled transfer.
+
+    poll_stats() and poll_stats_with_details() drain the same reports; use one.
+
+    Returns:
+      The settled transfers, one SettledTransfer each.
+    """
+    sent, received, failed, details = self._impl.complete_read()
+
+    def settled(req_ids: List[str]) -> List[SettledTransfer]:
+      return [
+          SettledTransfer(req_id=req_id, **details.get(req_id, {}))
+          for req_id in req_ids
+      ]
+
+    return PollStatsWithDetails(
+        sent=settled(sent),
+        received=settled(received),
+        failed=settled(failed),
+    )
 
   def d2h(
       self,
@@ -514,3 +714,145 @@ class KVCacheManager:
   def is_listener_active(self) -> bool:
     """Returns whether the native C++ KVCacheListener is actively running."""
     return self._impl.is_listener_active
+
+  # =========================================================================
+  # EXPERIMENTAL SHARED-MEMORY DMA APIs
+  # The following APIs register a caller-owned host memory pool for TPU DMA
+  # and transfer directly to and from tensors inside that pool, bypassing the
+  # manager's own host staging blocks. They are experimental and subject to
+  # change in future releases.
+  # =========================================================================
+
+  def experimental_map_shared_memory(
+      self,
+      mapped_address: int,
+      pool_size_bytes: int,
+      *,
+      page_nbytes: Optional[int] = None,
+  ) -> None:
+    """[EXPERIMENTAL] Registers an existing whole-pool mapping for TPU DMA.
+
+    WARNING: This API is experimental and subject to change in future releases.
+
+    The external pool owner must keep this process-local virtual address
+    mapped and page-locked until ``experimental_unmap_shared_memory``
+    succeeds.
+
+    At most one pool may be mapped at a time; mapping a different pool
+    requires unmapping the current one first.
+
+    ``page_nbytes`` fixes how many bytes ``experimental_h2d`` and
+    ``experimental_d2h`` move per block per layer while this pool stays
+    mapped. Block ids count pages of this size: block ``b`` starts at byte
+    ``b * page_nbytes`` of each layer's device buffer. A page of ``k`` device
+    blocks lets a caller whose block spans ``k`` consecutive device blocks
+    move it with one block id.
+
+    Args:
+      mapped_address: Process-local virtual address of the shared pool.
+      pool_size_bytes: Total byte length of the shared pool.
+      page_nbytes: Bytes per block per layer. Must be a positive multiple of
+        the device block size (the device bytes of one index along the KV
+        cache's leading dimension) and divide each layer's device buffer.
+        Every object tensor passed to ``experimental_h2d`` or
+        ``experimental_d2h`` must have it as its last dimension. Defaults to
+        one device block, which is checked the same way.
+    """
+    self._impl.map_shared_memory(mapped_address, pool_size_bytes, page_nbytes)
+
+  def experimental_unmap_shared_memory(self) -> None:
+    """[EXPERIMENTAL] Drains submitted copies and releases the registration.
+
+    WARNING: This API is experimental and subject to change in future releases.
+    """
+    self._impl.unmap_shared_memory()
+
+  @property
+  def experimental_is_shared_memory_mapped(self) -> bool:
+    """[EXPERIMENTAL] Returns whether shared memory is currently DMA mapped.
+
+    WARNING: This API is experimental and subject to change in future releases.
+    """
+    return self._impl.is_shared_memory_mapped
+
+  def experimental_d2h(
+      self,
+      block_ids: List[int],
+      object_tensors: List[Any],
+      rank_id: int,
+  ) -> Any:
+    """[EXPERIMENTAL] Copies device KV cache blocks into mapped host tensors.
+
+    WARNING: This API is experimental and subject to change in future releases.
+
+    This is not the same addressing scheme as ``d2h``. ``d2h`` takes block
+    offsets into the manager's own host staging buffers; this transfers
+    directly into caller-owned CPU tensors that live inside the shared memory
+    pool registered by ``experimental_map_shared_memory``. DMA is issued
+    against those tensors' memory, so the pool must still be mapped and every
+    tensor must lie entirely inside it.
+
+    Each object tensor is contiguous with a 1-byte dtype (e.g. ``uint8`` or
+    ``int8``) and shape ``[num_ranks, num_layers, page_nbytes]``, where
+    ``page_nbytes`` is the page size the pool was mapped with. Only the
+    ``rank_id`` slice takes part: for layer ``l``, the ``page_nbytes`` bytes at
+    ``tensor[rank_id, l]`` are filled from block ``block_ids[i]`` of layer
+    ``l``'s device buffer, where ``i`` is that tensor's index.
+
+    Args:
+      block_ids: Block ids, one per object tensor. Block ``b`` is the page at
+        byte ``b * page_nbytes`` of each layer's device buffer, so ids count
+        pages, not bytes. Must be unique and within
+        ``[0, layer_nbytes // page_nbytes)``, where ``layer_nbytes`` is the
+        size of one layer's device buffer.
+      object_tensors: Caller-owned contiguous CPU tensors with a 1-byte dtype
+        and shape ``[num_ranks, num_layers, page_nbytes]``, residing inside the
+        mapped pool. One per entry of ``block_ids``.
+      rank_id: Index into each tensor's first dimension, selecting which
+        rank's slice to transfer.
+
+    Returns:
+      A future representing the asynchronous copy transfer operation.
+    """
+    return self._impl.d2h(list(block_ids), list(object_tensors), int(rank_id))
+
+  def experimental_h2d(
+      self,
+      block_ids: List[int],
+      object_tensors: List[Any],
+      rank_id: int,
+  ) -> Any:
+    """[EXPERIMENTAL] Copies mapped host tensors into device KV cache blocks.
+
+    WARNING: This API is experimental and subject to change in future releases.
+
+    This is not the same addressing scheme as ``h2d``. ``h2d`` takes block
+    offsets into the manager's own host staging buffers; this transfers
+    directly from caller-owned CPU tensors that live inside the shared memory
+    pool registered by ``experimental_map_shared_memory``. DMA is issued
+    against those tensors' memory, so the pool must still be mapped and every
+    tensor must lie entirely inside it.
+
+    Each object tensor is contiguous with a 1-byte dtype (e.g. ``uint8`` or
+    ``int8``) and shape ``[num_ranks, num_layers, page_nbytes]``, where
+    ``page_nbytes`` is the page size the pool was mapped with. Only the
+    ``rank_id`` slice takes part: for layer ``l``, the ``page_nbytes`` bytes at
+    ``tensor[rank_id, l]`` are written to block ``block_ids[i]`` of layer
+    ``l``'s device buffer, where ``i`` is that tensor's index.
+
+    Args:
+      block_ids: Block ids, one per object tensor. Block ``b`` is the page at
+        byte ``b * page_nbytes`` of each layer's device buffer, so ids count
+        pages, not bytes. Must be unique and within
+        ``[0, layer_nbytes // page_nbytes)``, where ``layer_nbytes`` is the
+        size of one layer's device buffer.
+      object_tensors: Caller-owned contiguous CPU tensors with a 1-byte dtype
+        and shape ``[num_ranks, num_layers, page_nbytes]``, residing inside the
+        mapped pool. One per entry of ``block_ids``.
+      rank_id: Index into each tensor's first dimension, selecting which
+        rank's slice to transfer.
+
+    Returns:
+      A future representing the asynchronous copy transfer operation.
+    """
+    return self._impl.h2d(list(block_ids), list(object_tensors), int(rank_id))

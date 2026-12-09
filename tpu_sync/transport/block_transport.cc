@@ -23,65 +23,156 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <future>  // NOLINT
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>  // NOLINT
 #include <utility>
 #include <vector>
 
-#include "absl/cleanup/cleanup.h"
-#include "absl/flags/flag.h"
+#include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/absl_check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "tpu_sync/core/status_macros.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/telemetry/metrics_api.h"
 #include "tpu_sync/telemetry/metrics_backend.h"
 #include "tpu_sync/transport/block_transport_delegate.h"
+#include "tpu_sync/transport/block_transport_session.h"
 #include "tpu_sync/transport/buffer_push_task.h"
+#include "tpu_sync/transport/lib/adapter/peregrine_transport_adapter.h"
+#include "tpu_sync/transport/lib/adapter/socket_transport_adapter.h"
+#include "tpu_sync/transport/lib/adapter/transport_adapter.h"
 #include "tpu_sync/transport/lib/chunk.h"
-#include "tpu_sync/transport/lib/chunk_serializer.h"
-#include "tpu_sync/transport/lib/peregrine_control_service.h"
+#include "tpu_sync/transport/lib/psp/peregrine_control_service.h"
 #include "tpu_sync/transport/lib/raw_buffer_transport.h"
-#include "tpu_sync/transport/lib/socket_transport_adapter.h"
-#include "tpu_sync/transport/lib/transport_adapter.h"
-#include "tpu_sync/transport/peregrine/src/api/socket_util.h"
+#include "tpu_sync/transport/peer_endpoint.h"
+#include "tpu_sync/transport/transfer_session.h"
 
 namespace tpu_raiden {
 namespace transport {
 
 namespace {
 
-size_t GetCoalesceWindowBytes() {
-  const char* env = std::getenv("RAIDEN_TRANSPORT_COALESCE_WINDOW_BYTES");
-  if (env != nullptr && *env != '\0') {
-    size_t val = 0;
-    if (absl::SimpleAtoi(env, &val)) {
-      return val;
+constexpr absl::Duration kTransportMetricsPollInterval = absl::Seconds(1);
+
+void ApplyPeregrineEnv(BlockTransport::Config& config) {
+  const char* raw = std::getenv("TPU_RAIDEN_ENABLE_PEREGRINE");
+  if (raw == nullptr) return;
+  const std::string val =
+      absl::AsciiStrToLower(absl::StripAsciiWhitespace(raw));
+  if (val.empty() || val == "false" || val == "0") return;
+  if (val == "true" || val == "all") {
+    for (lib::TransferOp op :
+         {lib::TransferOp::kBlockPush, lib::TransferOp::kBlockPull,
+          lib::TransferOp::kBlockPushExplicit}) {
+      config.op_backends[op] = TransportBackend::kPeregrine;
+    }
+    return;
+  }
+  for (absl::string_view entry :
+       absl::StrSplit(val, ',', absl::SkipWhitespace())) {
+    int op = 0;
+    if (absl::SimpleAtoi(absl::StripAsciiWhitespace(entry), &op) &&
+        (op == 1 || op == 2 || op == 6)) {
+      config.op_backends[static_cast<lib::TransferOp>(op)] =
+          TransportBackend::kPeregrine;
+    } else {
+      LOG(WARNING) << "TPU_RAIDEN_ENABLE_PEREGRINE=\"" << raw
+                   << "\": ignoring entry \"" << entry
+                   << "\"; expected true|all, false|0, or a comma-separated "
+                      "list of block ops in {1, 2, 6}";
     }
   }
-  return 0;
 }
 
-using ::peregrine::ReadExact;
-using ::peregrine::ReadVExact;
-using ::peregrine::WriteExact;
-using ::peregrine::WriteVExact;
+BlockTransport::Config ReadConfigFromEnv(bool socket_only_transport,
+                                         MajorOrder major_order) {
+  BlockTransport::Config config;
+  config.major_order = major_order;
+  if (const char* val =
+          std::getenv("TPU_RAIDEN_DECODE_HANDSHAKE_READ_TIMEOUT_S");
+      val != nullptr && val[0] != '\0') {
+    double parsed = 0.0;
+    if (absl::SimpleAtod(val, &parsed) && parsed > 0.0) {
+      config.handshake_read_timeout_ms =
+          static_cast<int>(absl::ToInt64Milliseconds(absl::Seconds(parsed)));
+    } else {
+      LOG(WARNING) << "TPU_RAIDEN_DECODE_HANDSHAKE_READ_TIMEOUT_S=\"" << val
+                   << "\" must be a positive number; using default (no "
+                      "timeout)";
+    }
+  }
+  if (const char* val =
+          std::getenv("TPU_RAIDEN_DECODE_PAYLOAD_READ_TIMEOUT_S");
+      val != nullptr && val[0] != '\0') {
+    double parsed = 0.0;
+    if (absl::SimpleAtod(val, &parsed) && parsed > 0.0) {
+      config.payload_read_timeout_ms =
+          static_cast<int>(absl::ToInt64Milliseconds(absl::Seconds(parsed)));
+    } else {
+      LOG(WARNING) << "TPU_RAIDEN_DECODE_PAYLOAD_READ_TIMEOUT_S=\"" << val
+                   << "\" must be a positive number; using default (no "
+                      "timeout)";
+    }
+  }
+  if (const char* val = std::getenv("TPU_RAIDEN_DECODE_ACK_WRITE_TIMEOUT_S");
+      val != nullptr && val[0] != '\0') {
+    double parsed = 0.0;
+    if (absl::SimpleAtod(val, &parsed) && parsed > 0.0) {
+      config.ack_write_timeout_ms =
+          static_cast<int>(absl::ToInt64Milliseconds(absl::Seconds(parsed)));
+    } else {
+      LOG(WARNING) << "TPU_RAIDEN_DECODE_ACK_WRITE_TIMEOUT_S=\"" << val
+                   << "\" must be a positive number; using default (no "
+                      "timeout)";
+    }
+  }
+  if (const char* val =
+          std::getenv("TPU_RAIDEN_DECODE_PAYLOAD_WRITE_TIMEOUT_S");
+      val != nullptr && val[0] != '\0') {
+    double parsed = 0.0;
+    if (absl::SimpleAtod(val, &parsed) && parsed > 0.0) {
+      config.payload_write_timeout_ms =
+          static_cast<int>(absl::ToInt64Milliseconds(absl::Seconds(parsed)));
+    } else {
+      LOG(WARNING) << "TPU_RAIDEN_DECODE_PAYLOAD_WRITE_TIMEOUT_S=\"" << val
+                   << "\" must be a positive number; using default (no "
+                      "timeout)";
+    }
+  }
+  if (const char* val = std::getenv("RAIDEN_TRANSPORT_COALESCE_WINDOW_BYTES");
+      val != nullptr && val[0] != '\0') {
+    size_t parsed = 0;
+    if (absl::SimpleAtoi(val, &parsed)) {
+      config.coalesce_window_bytes = parsed;
+    }
+  }
+  if (!socket_only_transport) ApplyPeregrineEnv(config);
+  return config;
+}
+
 using ::tpu_raiden::telemetry::MetricLabel;
 using ::tpu_raiden::telemetry::RaidenMetricStore;
 namespace metric_labels = ::tpu_raiden::telemetry::metric_labels;
@@ -100,64 +191,7 @@ void RecordTransferFailure(const absl::Status& status,
   store.IncrementCounter(metric_names::kTransferFailuresTotal, labels, count);
 }
 
-constexpr MetricLabel kPushLabels[] = {
-    {.key = metric_labels::kDirection, .value = metric_labels::kDirectionPush},
-};
-
-constexpr MetricLabel kPullResponseLabels[] = {
-    {.key = metric_labels::kDirection,
-     .value = metric_labels::kDirectionPullResponse},
-};
-
 constexpr uint8_t kUseBlockChunksFlag = 0x80;
-
-#ifndef UIO_MAXIOV
-#define UIO_MAXIOV 1024
-#endif
-
-#ifndef IOV_MAX
-#define IOV_MAX UIO_MAXIOV
-#endif
-
-std::vector<struct iovec> ToIovec(const std::vector<BlockChunk>& chunks) {
-  std::vector<struct iovec> iov;
-  iov.reserve(chunks.size());
-  for (const auto& chunk : chunks) {
-    if (chunk.size > 0) {
-      iov.push_back({.iov_base = chunk.ptr, .iov_len = chunk.size});
-    }
-  }
-  return iov;
-}
-
-absl::Status ValidateChunks(BlockTransportDelegate* delegate, size_t l,
-                            size_t sh, const std::vector<BlockChunk>& chunks) {
-  uint8_t* base = delegate->GetBlockArrayHostPointer(l, sh);
-  // Some legacy delegates intentionally expose only scattered per-block
-  // pointers and no flat array base. Preserve that contract; pool-aware
-  // managers always expose their exact pool span here.
-  if (base != nullptr) {
-    const size_t host_size = delegate->GetBlockArrayHostSize(l, sh);
-    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base);
-    for (const auto& chunk : chunks) {
-      const uintptr_t chunk_addr = reinterpret_cast<uintptr_t>(chunk.ptr);
-      if (chunk_addr < base_addr) {
-        return absl::OutOfRangeError(absl::StrCat(
-            "Chunk out of bounds. Chunk ptr: ", chunk_addr,
-            ", size: ", chunk.size, ", Block array base: ", base_addr,
-            ", Block array size: ", host_size));
-      }
-      const size_t offset = chunk_addr - base_addr;
-      if (offset > host_size || chunk.size > host_size - offset) {
-        return absl::OutOfRangeError(absl::StrCat(
-            "Chunk out of bounds. Chunk ptr: ", chunk_addr,
-            ", size: ", chunk.size, ", Block array base: ", base_addr,
-            ", Block array size: ", host_size));
-      }
-    }
-  }
-  return absl::OkStatus();
-}
 
 absl::StatusOr<MajorOrder> ParseMajorOrder(uint8_t value) {
   uint8_t order_val = value & ~kUseBlockChunksFlag;
@@ -175,13 +209,14 @@ absl::StatusOr<MajorOrder> ParseMajorOrder(uint8_t value) {
 template <typename Fn>
 absl::Status ForEachPayload(MajorOrder major_order,
                             const std::vector<int>& layer_ids,
-                            size_t num_shards, size_t num_blocks, Fn fn) {
+                            absl::Span<const int> shard_ids, size_t num_blocks,
+                            Fn fn) {
   switch (static_cast<int>(major_order)) {
     case static_cast<int>(MajorOrder::kLayerMajor):
       for (int l : layer_ids) {
-        for (size_t sh = 0; sh < num_shards; ++sh) {
+        for (int sh : shard_ids) {
           for (size_t k = 0; k < num_blocks; ++k) {
-            RETURN_IF_ERROR(fn(l, sh, k));
+            ABSL_RETURN_IF_ERROR(fn(l, static_cast<size_t>(sh), k));
           }
         }
       }
@@ -189,8 +224,8 @@ absl::Status ForEachPayload(MajorOrder major_order,
     case static_cast<int>(MajorOrder::kBlockMajor):
       for (size_t k = 0; k < num_blocks; ++k) {
         for (int l : layer_ids) {
-          for (size_t sh = 0; sh < num_shards; ++sh) {
-            RETURN_IF_ERROR(fn(l, sh, k));
+          for (int sh : shard_ids) {
+            ABSL_RETURN_IF_ERROR(fn(l, static_cast<size_t>(sh), k));
           }
         }
       }
@@ -199,34 +234,188 @@ absl::Status ForEachPayload(MajorOrder major_order,
   return absl::InvalidArgumentError("Unknown block transport major order");
 }
 
+std::vector<int> AllShards(size_t num_shards) {
+  std::vector<int> shards(num_shards);
+  std::iota(shards.begin(), shards.end(), 0);
+  return shards;
+}
+
+// Shard subset addressed by a push stream's `ChunkHeader::buffer_id`; 0 is
+// the legacy "every shard" encoding.
+absl::StatusOr<std::vector<int>> ShardsFromMask(uint16_t mask,
+                                                size_t num_shards) {
+  if (mask == 0) return AllShards(num_shards);
+  std::vector<int> shards;
+  for (int sh = 0; sh < kMaxShardMaskBits; ++sh) {
+    if ((mask >> sh) & 1u) {
+      if (static_cast<size_t>(sh) >= num_shards) {
+        return absl::OutOfRangeError(
+            absl::StrCat("push stream shard mask ", mask, " addresses shard ",
+                         sh, " but the receiver has ", num_shards));
+      }
+      shards.push_back(sh);
+    }
+  }
+  return shards;
+}
+
+// Shards of one push that share a NUMA node and therefore one set of streams.
+struct ShardGroup {
+  int numa_node;            // -1 = unknown / legacy.
+  std::vector<int> shards;  // Ascending local shard indices.
+  uint16_t shard_mask;      // 0 for the single legacy group.
+};
+
+// Groups `shards` by NUMA node, ordered by first appearance. Returns a single
+// legacy group (every shard, mask 0, node -1) whenever a split is not possible
+// or not useful: no placement info, every shard on one node, any shard on an
+// unknown node, or more shards than fit in the wire mask.
+std::vector<ShardGroup> ShardGroupsByNuma(absl::Span<const ShardInfo> shards,
+                                          size_t num_shards) {
+  std::vector<ShardGroup> groups;
+  if (shards.size() == num_shards &&
+      num_shards <= static_cast<size_t>(kMaxShardMaskBits)) {
+    for (const ShardInfo& info : shards) {
+      if (info.numa_node < 0 || info.local_index < 0 ||
+          static_cast<size_t>(info.local_index) >= num_shards) {
+        groups.clear();
+        break;
+      }
+      auto it = std::find_if(
+          groups.begin(), groups.end(),
+          [&](const ShardGroup& g) { return g.numa_node == info.numa_node; });
+      if (it == groups.end()) {
+        groups.push_back(ShardGroup{info.numa_node, {}, 0});
+        it = std::prev(groups.end());
+      }
+      it->shards.push_back(info.local_index);
+      it->shard_mask |= static_cast<uint16_t>(1u << info.local_index);
+    }
+  }
+  if (groups.size() <= 1) {
+    return {ShardGroup{-1, AllShards(num_shards), 0}};
+  }
+  for (ShardGroup& g : groups) std::sort(g.shards.begin(), g.shards.end());
+  return groups;
+}
+
 }  // namespace
 
 BlockTransport::BlockTransport(BlockTransportDelegate* delegate, int local_port,
                                const std::vector<std::string>& local_ips,
-                               int parallelism)
+                               int parallelism, bool socket_only_transport,
+                               MajorOrder major_order)
     : block_delegate_(delegate),
       parallelism_(parallelism),
+      config_(ReadConfigFromEnv(socket_only_transport, major_order)),
+      peregrine_adapter_(StartPeregrineIfConfigured(local_ips)),
       raw_transport_(
           delegate, local_port, local_ips,
           [this](int client_fd, const lib::ChunkHeader& header) {
             return HandleCustomRequest(client_fd, header);
           },
-          GetCoalesceWindowBytes()),
+          config_.coalesce_window_bytes),
       peregrine_control_(
           std::make_unique<lib::PeregrineControlServiceImpl>(&raw_transport_)),
       transport_adapter_(std::make_unique<lib::SocketTransportAdapter>(
-          &raw_transport_, parallelism_)) {}
+          &raw_transport_, parallelism_)) {
+  // Pin a send adapter to each NUMA node the local shards span, but only when
+  // they span more than one: that is the only case where pushes are split by
+  // source node. Single-node managers keep the legacy send path untouched.
+  std::vector<int> send_numa_nodes;
+  for (const ShardInfo& shard : block_delegate_->shards()) {
+    if (shard.numa_node >= 0 &&
+        !absl::c_linear_search(send_numa_nodes, shard.numa_node)) {
+      send_numa_nodes.push_back(shard.numa_node);
+    }
+  }
+  if (send_numa_nodes.size() > 1) {
+    for (const int node : send_numa_nodes) {
+      numa_adapters_[node] = std::make_unique<lib::SocketTransportAdapter>(
+          &raw_transport_, parallelism_, node);
+    }
+  }
+  LOG(INFO) << "local_port=" << local_port
+            << ", local_ips=" << absl::StrJoin(local_ips, ",")
+            << ", parallelism=" << parallelism_
+            << ", numa_send_adapters=" << numa_adapters_.size();
+  if (peregrine_adapter_ != nullptr) {
+    metrics_thread_ = std::thread([this]() {
+      while (!stop_metrics_thread_.WaitForNotificationWithTimeout(
+          kTransportMetricsPollInterval)) {
+        metrics_exporter_.Export(peregrine_adapter_->GetTransportMetrics());
+      }
+    });
+  }
+}
+
+std::unique_ptr<lib::PeregrineTransportAdapter>
+BlockTransport::StartPeregrineIfConfigured(
+    const std::vector<std::string>& local_ips) {
+  // The Peregrine transport is started only when a block op selects it; the
+  // default socket configuration never touches Peregrine.
+  if (!config_.uses_peregrine()) return nullptr;
+  const std::string bind_ip = local_ips.empty() ? "127.0.0.1" : local_ips[0];
+  absl::StatusOr<std::unique_ptr<lib::PeregrineTransportAdapter>> adapter =
+      lib::PeregrineTransportAdapter::Create(
+          bind_ip, /*port=*/0, parallelism_,
+          lib::PeregrineTransportAdapter::RecvHooks{
+              .on_post_complete =
+                  [this](const lib::PostMetadata& post,
+                         const absl::Status& post_status) {
+                    return OnRecvComplete(post, /*requests=*/{}, post_status);
+                  },
+              .resolve_addr =
+                  [this](const lib::PostMetadata& post,
+                         const lib::RequestMetadata& req) {
+                    return ResolveRecvBuffer(post, req);
+                  },
+          });
+  if (!adapter.ok()) {
+    throw std::runtime_error(absl::StrCat(
+        "TPU_RAIDEN_ENABLE_PEREGRINE is set but the Peregrine transport "
+        "failed to start: ",
+        adapter.status().ToString()));
+  }
+  return *std::move(adapter);
+}
 
 BlockTransport::~BlockTransport() {
+  // The metrics thread reads the adapter, so it must stop first.
+  stop_metrics_thread_.Notify();
+  if (metrics_thread_.joinable()) {
+    metrics_thread_.join();
+  }
+  // Stop Peregrine before tearing down the rest: its receive threads invoke
+  // ResolveRecvBuffer/OnRecvComplete on this object, and destroying the
+  // adapter joins those threads.
+  peregrine_adapter_.reset();
+  std::vector<std::shared_ptr<BlockTransportServerPullSession>> pull_sessions;
+  std::vector<std::shared_ptr<BlockTransportServerPushSession>> push_sessions;
   {
-    absl::MutexLock lock(active_sends_mu_);
-    for (const auto& [uuid, state] : active_sends_) {
-      if (state && state->client_fd >= 0) {
-        shutdown(state->client_fd, SHUT_RDWR);
-      }
+    absl::MutexLock lock(server_sessions_mu_);
+    for (const auto& [id, session] : active_pull_sessions_) {
+      if (session) pull_sessions.push_back(session);
     }
-    active_sends_mu_.Await(absl::Condition(
-        +[](const SendMap* s) { return s->empty(); }, &active_sends_));
+    for (const auto& [uuid, session] : active_push_sessions_) {
+      if (session) push_sessions.push_back(session);
+    }
+    active_push_sessions_.clear();
+  }
+  for (const auto& session : pull_sessions) {
+    session->Cancel();
+  }
+  for (const auto& session : push_sessions) {
+    session->Cancel();
+  }
+  {
+    absl::MutexLock lock(server_sessions_mu_);
+    server_sessions_mu_.Await(absl::Condition(
+        +[](const absl::flat_hash_map<
+             uint64_t, std::shared_ptr<BlockTransportServerPullSession>>* s) {
+          return s->empty();
+        },
+        &active_pull_sessions_));
   }
 }
 
@@ -255,499 +444,246 @@ absl::Status BlockTransport::HandleCustomRequest(
   }
 }
 
+std::shared_ptr<BlockTransportServerPushSession>
+BlockTransport::GetOrCreatePushSession(uint64_t uuid) {
+  absl::MutexLock lock(server_sessions_mu_);
+  auto& session = active_push_sessions_[uuid];
+  if (session != nullptr &&
+      (!session->IsDone() || session->HasAdmittedPosts())) {
+    return session;
+  }
+  session = std::make_shared<BlockTransportServerPushSession>(
+      uuid, block_delegate_, config_);
+  return session;
+}
+
+void BlockTransport::DeletePushSession(
+    const std::shared_ptr<BlockTransportServerPushSession>& session) {
+  absl::MutexLock lock(server_sessions_mu_);
+  auto it = active_push_sessions_.find(session->uuid());
+  if (it != active_push_sessions_.end() && it->second == session &&
+      !session->HasAdmittedPosts()) {
+    active_push_sessions_.erase(it);
+  }
+}
+
+void BlockTransport::DeletePullSession(uint64_t session_id) {
+  absl::MutexLock lock(server_sessions_mu_);
+  active_pull_sessions_.erase(session_id);
+}
+
 absl::Status BlockTransport::HandleIncomingPush(
     int client_fd, const lib::ChunkHeader& header) {
-  ASSIGN_OR_RETURN(MajorOrder major_order, ParseMajorOrder(header.flags));
-  std::vector<int> target_layers;
-  if (header.local_id == 0xFFFFFFFF) {
-    target_layers.resize(block_delegate_->num_block_arrays());
-    std::iota(target_layers.begin(), target_layers.end(), 0);
-  } else {
-    if (header.local_id >= block_delegate_->num_block_arrays()) {
-      return absl::OutOfRangeError(
-          absl::StrCat("push block-array index ", header.local_id,
-                       " out of range: ", block_delegate_->num_block_arrays()));
-    }
-    target_layers = {static_cast<int>(header.local_id)};
+  std::shared_ptr<BlockTransportServerPushSession> session =
+      GetOrCreatePushSession(header.uuid);
+  absl::Status status = session->StartStream(client_fd, header);
+  if (session->IsDone()) {
+    DeletePushSession(session);
   }
+  return status;
+}
 
-  // Resolve the expectation source before the explicit-destination handshake
-  // or any payload write. A uuid whose registered receive plan carries pool
-  // fields is plan-declared: it addresses exactly one declared pool and its
-  // completion gate is the plan's global push count. nullopt keeps the
-  // header-declared (legacy) contract.
-  std::optional<PoolPushProgressSpec> pool_progress_spec;
-  for (int target_layer : target_layers) {
-    ASSIGN_OR_RETURN(
-        std::optional<PoolPushProgressSpec> candidate,
-        block_delegate_->GetPoolPushProgressSpec(target_layer, header.uuid));
-    if (!candidate.has_value()) {
-      if (pool_progress_spec.has_value()) {
-        return absl::InvalidArgumentError(
-            "push mixes pool-keyed and legacy block arrays");
-      }
-      continue;
-    }
-    if (target_layers.size() != 1) {
-      return absl::InvalidArgumentError(
-          "pool-keyed push must address exactly one transfer pool");
-    }
-    if (candidate->expected_pushes == 0 || candidate->expected_pools == 0) {
-      return absl::InvalidArgumentError(
-          "pool-keyed push progress counts must be positive");
-    }
-    pool_progress_spec = *candidate;
+// ---------------------------------------------------------------------------
+// Peregrine receive path.
+// ---------------------------------------------------------------------------
+absl::Span<uint8_t> BlockTransport::ResolveRecvBuffer(
+    const lib::PostMetadata& post, const lib::RequestMetadata& req) {
+  std::shared_ptr<BlockTransportServerPushSession> session =
+      GetOrCreatePushSession(post.uuid);
+  absl::StatusOr<absl::Span<uint8_t>> buf =
+      session->ResolveRecvBuffer(post, req);
+  if (session->IsDone()) {
+    DeletePushSession(session);
   }
-
-  if (header.op == 6 && !pool_progress_spec.has_value() &&
-      !block_delegate_->AcceptsPlanlessExplicitPush(header.uuid)) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("explicit-destination push for uuid ", header.uuid,
-                     " has no registered plan on this pool-mode worker"));
+  if (!buf.ok()) {
+    LOG_EVERY_N_SEC(ERROR, 1)
+        << "Peregrine request rejected: uuid=" << post.uuid
+        << " remote=" << post.remote_id << " local_id=" << post.local_id
+        << " shard_mask=" << post.shard_mask << " shard=" << req.shard
+        << " block=" << req.block_id << " src_block=" << req.src_block_id
+        << " chunk=" << req.chunk_idx << " len=" << req.len << ": "
+        << buf.status();
+    return {};
   }
+  return *buf;
+}
 
-  std::vector<int> allocated_ids;
-
-  std::vector<int> src_block_ids;
-  if (header.op == 1) {
-    ASSIGN_OR_RETURN(allocated_ids, block_delegate_->AllocateBlocks(
-                                        header.count_or_size, header.uuid));
-    const std::vector<uint8_t> s_ids = lib::SerializeBlockIds(allocated_ids);
-    RETURN_IF_ERROR(WriteExact(client_fd, s_ids.data(), s_ids.size()));
-  } else {
-    std::vector<uint8_t> ids_buf(header.count_or_size * sizeof(uint32_t));
-    RETURN_IF_ERROR(ReadExact(client_fd, ids_buf.data(), ids_buf.size()));
-    allocated_ids = lib::DeserializeBlockIds(ids_buf);
-
-    RETURN_IF_ERROR(ReadExact(client_fd, ids_buf.data(), ids_buf.size()));
-    src_block_ids = lib::DeserializeBlockIds(ids_buf);
-    uint8_t ack = 1;
-    RETURN_IF_ERROR(WriteExact(client_fd, &ack, 1));
+absl::Status BlockTransport::OnRecvComplete(
+    const lib::PostMetadata& post,
+    absl::Span<const lib::RequestMetadata> requests,
+    const absl::Status& post_status) {
+  std::shared_ptr<BlockTransportServerPushSession> session =
+      GetOrCreatePushSession(post.uuid);
+  absl::Status status =
+      session->OnPeregrinePostComplete(post, requests, post_status);
+  if (session->IsDone()) {
+    DeletePushSession(session);
   }
-
-  uint64_t total_received_bytes = 0;
-  RETURN_IF_ERROR(ForEachPayload(
-      major_order, target_layers, block_delegate_->num_shards(),
-      header.count_or_size, [&](size_t l, size_t sh, size_t k) -> absl::Status {
-        ABSL_DCHECK_LT(k, allocated_ids.size());
-        const int dst_id = allocated_ids[k];
-        uint8_t size_buf[lib::kChunkSizeFieldSize];
-        RETURN_IF_ERROR(ReadExact(client_fd, size_buf, sizeof(size_buf)));
-        const uint32_t sender_size = lib::DeserializeChunkSize(size_buf);
-
-        const int64_t block_id_val = dst_id;
-        int64_t src_bid = -1;
-        if (!src_block_ids.empty()) {
-          ABSL_DCHECK_LT(k, src_block_ids.size());
-          src_bid = src_block_ids[k];
-        }
-        std::vector<BlockChunk> chunks = block_delegate_->GetBlockChunks(
-            l, sh, absl::MakeConstSpan(&block_id_val, 1), sender_size,
-            header.uuid, static_cast<int64_t>(header.remote_id),
-            /*peer=*/"", src_bid);
-        if (chunks.empty()) {
-          return absl::NotFoundError(
-              absl::StrCat("No transfer chunks found for block ", dst_id,
-                           " and uuid ", header.uuid));
-        }
-        RETURN_IF_ERROR(ValidateChunks(block_delegate_, l, sh, chunks));
-
-        uint32_t expected_size = 0;
-        for (const auto& chunk : chunks) {
-          expected_size += chunk.size;
-        }
-        if (sender_size != expected_size) {
-          // The connection is dropped after this return; without a log the
-          // sender only ever sees an anonymous "Push verification failed".
-          LOG(ERROR) << "Incoming push size mismatch: sender offered "
-                     << sender_size << " bytes, receiver expected "
-                     << expected_size << " bytes (chunks=" << chunks.size()
-                     << ") uuid=" << header.uuid << " layer/pool=" << l
-                     << " src_block=" << src_bid << " dst_block=" << dst_id;
-          return absl::InternalError(absl::StrCat(
-              "Block transfer size mismatch! Sender offered: ", sender_size,
-              " bytes, but Receiver expected: ", expected_size,
-              " bytes for Block ID: ", dst_id));
-        }
-
-        if (expected_size > 0) {
-          RETURN_IF_ERROR(ReadVExact(client_fd, ToIovec(chunks)));
-          total_received_bytes += expected_size;
-        }
-        return absl::OkStatus();
-      }));
-
-  if (total_received_bytes > 0) {
-    // TODO: Add interface name (e.g. eth0, lo) using
-    // GetSocketLocalNic(client_fd) as a label key.
-    RaidenMetricStore::GetGlobalMetricStore().IncrementCounter(
-        metric_names::kReceivedBytesTotal, kPushLabels, total_received_bytes);
-  }
-
-  // Unified receive accounting: one progress map and one increment path for
-  // both contracts; only the expectation source and the completion callback
-  // differ. Plan-declared mode counts every sender's streams against the
-  // plan's global per-pool total and retires the uuid when all declared pools
-  // complete; header-declared (legacy) mode counts this push's parallelism
-  // from header.reserved and retires the uuid when all constructor layers
-  // complete.
-  const int l =
-      (header.local_id == 0xFFFFFFFF) ? 0 : static_cast<int>(header.local_id);
-  const bool plan_declared = pool_progress_spec.has_value();
-  const size_t expected_chunks =
-      plan_declared ? pool_progress_spec->expected_pushes : header.reserved;
-  // A receive plan assembled from several senders completes a block array
-  // only when every declared sender's streams for it have landed. The plan's
-  // sender count is fixed for the life of the uuid, so it is resolved on the
-  // array's first stream and kept with the array's progress.
-  std::optional<size_t> expected_senders;
-  bool resolve_senders = false;
-  if (!plan_declared) {
-    absl::MutexLock lock(progress_mu_);
-    auto it = layer_progress_.find({header.uuid, l});
-    if (it != layer_progress_.end() && it->second.expected_senders_resolved) {
-      expected_senders = it->second.expected_senders;
-    } else {
-      resolve_senders = true;
-    }
-  }
-  if (resolve_senders) {
-    expected_senders = block_delegate_->ExpectedPushSenders(header.uuid);
-  }
-  bool trigger_completion = false;
-  {
-    absl::MutexLock lock(progress_mu_);
-    auto& progress = layer_progress_[{header.uuid, l}];
-    if (!plan_declared) {
-      if (!progress.expected_senders_resolved) {
-        progress.expected_senders = expected_senders;
-        progress.expected_senders_resolved = true;
-      }
-      expected_senders = progress.expected_senders;
-    }
-    progress.completed_chunks++;
-    if (plan_declared && progress.completed_chunks > expected_chunks) {
-      return absl::AlreadyExistsError(
-          absl::StrCat("pool ", l, " received more than ", expected_chunks,
-                       " push streams for UUID ", header.uuid));
-    }
-    bool array_complete = false;
-    if (expected_senders.has_value()) {
-      auto& streams = progress.sender_streams[header.remote_id];
-      if (streams.landed == 0) {
-        if (header.reserved == 0) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "block array ", l, " sender ", header.remote_id,
-              " declared no streams for UUID ", header.uuid));
-        }
-        streams.declared = header.reserved;
-        if (progress.sender_streams.size() > *expected_senders) {
-          return absl::AlreadyExistsError(absl::StrCat(
-              "block array ", l, " received pushes from more than ",
-              *expected_senders, " senders for UUID ", header.uuid));
-        }
-      } else if (streams.declared != header.reserved) {
-        return absl::FailedPreconditionError(absl::StrCat(
-            "block array ", l, " sender ", header.remote_id, " declared ",
-            header.reserved, " streams after declaring ", streams.declared,
-            " for UUID ", header.uuid));
-      }
-      ++streams.landed;
-      if (streams.landed == streams.declared) {
-        ++progress.senders_complete;
-      } else if (streams.landed > streams.declared) {
-        return absl::AlreadyExistsError(absl::StrCat(
-            "block array ", l, " received ", streams.landed,
-            " streams from sender ", header.remote_id, " which declared ",
-            streams.declared, " for UUID ", header.uuid));
-      }
-      array_complete = progress.senders_complete == *expected_senders;
-    } else {
-      array_complete = progress.completed_chunks == expected_chunks;
-    }
-    if (array_complete && !progress.on_layer_received_called) {
-      progress.on_layer_received_called = true;
-      trigger_completion = true;
-      if (plan_declared) {
-        size_t completed_pools = 0;
-        for (const auto& [key, pool_progress] : layer_progress_) {
-          if (key.first == header.uuid &&
-              pool_progress.on_layer_received_called) {
-            ++completed_pools;
-          }
-        }
-        if (completed_pools == pool_progress_spec->expected_pools) {
-          for (auto it = layer_progress_.begin();
-               it != layer_progress_.end();) {
-            if (it->first.first == header.uuid) {
-              auto erase_it = it++;
-              layer_progress_.erase(erase_it);
-            } else {
-              ++it;
-            }
-          }
-        }
-      } else {
-        bool all_layers_called = true;
-        for (size_t layer = 0; layer < block_delegate_->num_layers(); ++layer) {
-          auto it = layer_progress_.find({header.uuid, layer});
-          if (it == layer_progress_.end() ||
-              !it->second.on_layer_received_called) {
-            all_layers_called = false;
-            break;
-          }
-        }
-        if (all_layers_called) {
-          for (size_t layer = 0; layer < block_delegate_->num_layers();
-               ++layer) {
-            layer_progress_.erase({header.uuid, layer});
-          }
-        }
-      }
-    }
-  }
-
-  if (trigger_completion) {
-    if (plan_declared) {
-      RETURN_IF_ERROR(block_delegate_->OnPoolReceived(l, header.uuid));
-    } else {
-      RETURN_IF_ERROR(block_delegate_->OnLayerReceived(l, header.uuid));
-    }
-  }
-
-  LOG(INFO) << "HandleCustomRequest (H2H read complete): client_fd="
-            << client_fd << ", uuid=" << header.uuid
-            << ", numa=" << block_delegate_->node_id();
-  RETURN_IF_ERROR(
-      block_delegate_->OnBlocksReceived(allocated_ids, header.uuid));
-  uint8_t ack = 1;
-  RETURN_IF_ERROR(WriteExact(client_fd, &ack, 1));
-  return absl::OkStatus();
+  return status;
 }
 
 absl::Status BlockTransport::HandleIncomingPull(
     int client_fd, const lib::ChunkHeader& header) {
-  ASSIGN_OR_RETURN(MajorOrder major_order, ParseMajorOrder(header.flags));
-  if (block_delegate_->shard_factor() == 0) {
-    return absl::InvalidArgumentError("shard_factor must be positive");
-  }
-  if (header.count_or_size % block_delegate_->shard_factor() != 0) {
-    return absl::InvalidArgumentError(
-        "Requested remote block count is not divisible by shard_factor");
-  }
-  lib::ChunkHeader resp_header = {};
-  resp_header.version = 1;
-  resp_header.op = 2;
-  resp_header.flags = header.flags;
-  resp_header.remote_id = header.local_id;
-  resp_header.local_id = 0;
-  resp_header.count_or_size = header.count_or_size;
-  const auto s = lib::SerializeChunkHeader(resp_header);
-  RETURN_IF_ERROR(WriteExact(client_fd, s.data(), s.size()));
-
-  size_t local_blocks = header.count_or_size / block_delegate_->shard_factor();
-  if (header.remote_id >
-          static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
-      local_blocks > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-      local_blocks > static_cast<size_t>(std::numeric_limits<int>::max()) -
-                         static_cast<size_t>(header.remote_id)) {
-    return absl::OutOfRangeError("Requested block range exceeds int range");
-  }
-
-  auto state = std::make_shared<SendStreamState>();
-  state->client_fd = client_fd;
-  state->uuid = header.uuid;
-  state->remote_id = static_cast<int>(header.remote_id);
-  state->count_or_size = header.count_or_size;
-  state->major_order = major_order;
-  state->current_step = 0;
-  state->total_steps = block_delegate_->num_block_arrays() *
-                       block_delegate_->num_shards() * local_blocks;
-
+  uint64_t session_id;
+  std::shared_ptr<BlockTransportServerPullSession> session;
   {
-    absl::MutexLock lock(active_sends_mu_);
-    active_sends_[header.uuid] = state;
-  }
-
-  TriggerNextSendStep(state);
-  return absl::OkStatus();
-}
-
-void BlockTransport::TriggerNextSendStep(
-    std::shared_ptr<SendStreamState> state) {
-  if (state->current_step >= state->total_steps) {
-    {
-      absl::MutexLock lock(active_sends_mu_);
-      active_sends_.erase(state->uuid);
-    }
-    return;
-  }
-
-  size_t l, sh, k;
-  ResolveStepCoordinates(state, &l, &sh, &k);
-  int block_id = state->remote_id + k;
-
-  block_delegate_->RegisterBlockReadinessCallback(
-      l, sh, block_id, state->uuid,
-      [this, state, l, sh, block_id](absl::Status status) {
-        if (!status.ok()) {
-          LOG(ERROR) << "Pull response failed at step " << state->current_step
-                     << " for uuid " << state->uuid
-                     << ", status: " << status.ToString();
-          shutdown(state->client_fd, SHUT_RDWR);
-          absl::MutexLock lock(active_sends_mu_);
-          active_sends_.erase(state->uuid);
-          return;
-        }
-
-        block_delegate_->ScheduleAsyncTask([this, state, l, sh, block_id]() {
-          const int64_t block_id_val = block_id;
-          std::vector<BlockChunk> chunks = block_delegate_->GetBlockChunks(
-              l, sh, absl::MakeConstSpan(&block_id_val, 1),
-              block_delegate_->block_bytes(l), state->uuid);
-          if (chunks.empty()) {
-            LOG(ERROR) << "No transfer chunks found for block " << block_id
-                       << " and uuid " << state->uuid;
-            shutdown(state->client_fd, SHUT_RDWR);
-            absl::MutexLock lock(active_sends_mu_);
-            active_sends_.erase(state->uuid);
-            return;
-          }
-          absl::Status s = ValidateChunks(block_delegate_, l, sh, chunks);
-          if (!s.ok()) {
-            LOG(ERROR) << "Chunks validation failed: " << s.ToString();
-            shutdown(state->client_fd, SHUT_RDWR);
-            absl::MutexLock lock(active_sends_mu_);
-            active_sends_.erase(state->uuid);
-            return;
-          }
-
-          uint32_t total_size = GetChunksTotalSize(chunks);
-          const std::array<uint8_t, lib::kChunkSizeFieldSize> s_size =
-              lib::SerializeChunkSize(total_size);
-          s = WriteExact(state->client_fd, s_size.data(), s_size.size());
-          if (!s.ok()) {
-            LOG(ERROR) << "Write size failed: " << s.ToString();
-            shutdown(state->client_fd, SHUT_RDWR);
-            absl::MutexLock lock(active_sends_mu_);
-            active_sends_.erase(state->uuid);
-            return;
-          }
-          if (total_size > 0) {
-            s = WriteVExact(state->client_fd, ToIovec(chunks));
-          }
-          if (!s.ok()) {
-            LOG(ERROR) << "Write payload failed: " << s.ToString();
-            shutdown(state->client_fd, SHUT_RDWR);
-            absl::MutexLock lock(active_sends_mu_);
-            active_sends_.erase(state->uuid);
-            return;
-          }
-
-          if (total_size > 0) {
-            // TODO: Add interface name (e.g. eth0, lo) using
-            // GetSocketLocalNic(state->client_fd) as a label key.
-            RaidenMetricStore::GetGlobalMetricStore().IncrementCounter(
-                metric_names::kSentBytesTotal, kPullResponseLabels, total_size);
-          }
-
-          state->current_step++;
-          TriggerNextSendStep(state);
+    absl::MutexLock lock(server_sessions_mu_);
+    session_id = ++next_pull_session_id_;
+    session = std::make_shared<BlockTransportServerPullSession>(
+        header.uuid, block_delegate_, config_, raw_transport_.local_ips(),
+        [this, session_id](uint64_t /*uuid*/) {
+          DeletePullSession(session_id);
         });
-      });
-}
-
-void BlockTransport::ResolveStepCoordinates(
-    const std::shared_ptr<SendStreamState>& state, size_t* layer, size_t* shard,
-    size_t* block_idx) {
-  size_t L = block_delegate_->num_block_arrays();
-  size_t Sh = block_delegate_->num_shards();
-  size_t K = state->count_or_size / block_delegate_->shard_factor();
-  size_t s = state->current_step;
-
-  if (state->major_order == MajorOrder::kLayerMajor) {
-    *block_idx = s % K;
-    *shard = (s / K) % Sh;
-    *layer = s / (K * Sh);
-  } else {
-    *shard = s % Sh;
-    *layer = (s / Sh) % L;
-    *block_idx = s / (Sh * L);
+    active_pull_sessions_[session_id] = session;
   }
-}
-
-uint32_t BlockTransport::GetChunksTotalSize(
-    const std::vector<BlockChunk>& chunks) {
-  uint32_t total = 0;
-  for (const auto& chunk : chunks) {
-    total += chunk.size;
+  absl::Status status = session->StartStream(client_fd, header);
+  if (!status.ok()) {
+    DeletePullSession(session_id);
   }
-  return total;
+  return status;
 }
 
-absl::StatusOr<std::vector<int>> BlockTransport::SyncPush(
-    const std::vector<std::string>& peers,
-    const std::vector<int>& src_block_ids,
-    const std::vector<int>& dst_block_ids, int parallelism,
-    MajorOrder major_order, uint64_t uuid, int layer_idx) {
-  auto promise =
-      std::make_shared<std::promise<absl::StatusOr<std::vector<int>>>>();
-  auto future = promise->get_future();
-  AsyncPush(peers, src_block_ids, dst_block_ids, parallelism, major_order, uuid,
-            layer_idx, [promise](absl::StatusOr<std::vector<int>> res) {
-              promise->set_value(std::move(res));
-            });
-  return future.get();
-}
-
-void BlockTransport::AsyncPush(
-    const std::vector<std::string>& peers,
+tsl::Future<std::vector<int>> BlockTransport::AsyncPush(
+    const std::vector<PeerEndpoint>& peers,
     const std::vector<int>& src_block_ids,
     const std::vector<int>& dst_block_ids, int parallelism,
     MajorOrder major_order, uint64_t uuid, int layer_idx,
-    std::function<void(absl::StatusOr<std::vector<int>>)> raw_on_complete) {
-  auto on_complete = [raw_on_complete](absl::StatusOr<std::vector<int>> res) {
+    std::optional<int> wire_layer_idx) {
+  return AsyncPushInternal(peers, src_block_ids, dst_block_ids, parallelism,
+                           major_order, uuid, layer_idx, wire_layer_idx);
+}
+
+tsl::Future<std::vector<int>> BlockTransport::AsyncPushInternal(
+    const std::vector<PeerEndpoint>& peers,
+    const std::vector<int>& src_minor_dim_indices,
+    const std::vector<int>& dst_minor_dim_indices, int parallelism,
+    MajorOrder major_order, uint64_t uuid, int major_dim_idx,
+    std::optional<int> wire_major_dim_idx) {
+  const size_t num_shards = block_delegate_->num_shards();
+  const lib::TransferOp op = dst_minor_dim_indices.empty()
+                                 ? lib::TransferOp::kBlockPush
+                                 : lib::TransferOp::kBlockPushExplicit;
+  const TransportBackend backend = BackendForTransfer(op, peers);
+  if (backend == TransportBackend::kPeregrine) {
+    absl::StatusOr<lib::TransportAdapter*> adapter = AdapterForBackend(backend);
+    if (!adapter.ok()) {
+      RecordTransferFailure(adapter.status(), metric_labels::kDirectionPush);
+      return tsl::Future<std::vector<int>>(adapter.status());
+    }
+    const std::vector<int> all_shards = AllShards(num_shards);
+    return AsyncPushShards(peers, src_minor_dim_indices, dst_minor_dim_indices,
+                           parallelism, major_order, uuid, major_dim_idx,
+                           wire_major_dim_idx, all_shards,
+                           /*num_groups=*/1, backend, *adapter)
+        .Map<std::vector<int>>(
+            [dst_minor_dim_indices](const std::vector<int>&) {
+              return dst_minor_dim_indices;
+            });
+  }
+  // Split the push by source NUMA node: every group of shards sharing a node
+  // is pushed by the adapter pinned to that node. The receiver pairs the
+  // per-group shard subsets of one block range by destination id, so a
+  // multi-group push requires explicit destinations (op 6); otherwise fall
+  // back to one legacy group.
+  std::vector<ShardGroup> groups =
+      ShardGroupsByNuma(block_delegate_->shards(), num_shards);
+  if (groups.size() > 1 && dst_minor_dim_indices.empty()) {
+    LOG_FIRST_N(WARNING, 1)
+        << "Push without explicit destination block ids cannot be split by "
+           "NUMA node; sending every shard on each stream.";
+    groups = ShardGroupsByNuma({}, num_shards);
+  }
+  std::vector<tsl::Future<std::vector<int>>> futures;
+  futures.reserve(groups.size());
+  for (const ShardGroup& group : groups) {
+    futures.push_back(AsyncPushShards(
+        peers, src_minor_dim_indices, dst_minor_dim_indices, parallelism,
+        major_order, uuid, major_dim_idx, wire_major_dim_idx, group.shards,
+        groups.size(), backend, AdapterFor(group.numa_node)));
+  }
+  // Every group returns the same destination ids; keep the first.
+  return tsl::JoinFutures(absl::MakeSpan(futures))
+      .Map<std::vector<int>>(
+          [](const std::vector<std::vector<int>>& ids) { return ids.front(); });
+}
+
+tsl::Future<std::vector<int>> BlockTransport::AsyncPushShards(
+    absl::Span<const PeerEndpoint> peers,
+    const std::vector<int>& src_minor_dim_indices,
+    const std::vector<int>& dst_minor_dim_indices, int parallelism,
+    MajorOrder major_order, uint64_t uuid, int major_dim_idx,
+    std::optional<int> wire_major_dim_idx, absl::Span<const int> shard_ids,
+    size_t num_groups, TransportBackend backend,
+    lib::TransportAdapter* adapter) {
+  auto [promise, future] = tsl::MakePromise<std::vector<int>>();
+  // The adapter's completion callback must be copyable, while tsl::Promise is
+  // move-only.
+  auto shared_promise =
+      std::make_shared<tsl::Promise<std::vector<int>>>(std::move(promise));
+  auto on_complete = [shared_promise](absl::StatusOr<std::vector<int>> res) {
     if (!res.ok()) {
       RecordTransferFailure(res.status(), metric_labels::kDirectionPush);
     }
-    raw_on_complete(std::move(res));
+    shared_promise->Set(std::move(res));
   };
-  size_t num_blocks = src_block_ids.size();
-  if (num_blocks == 0) {
+  size_t minor_dim_size = src_minor_dim_indices.size();
+  if (minor_dim_size == 0) {
     on_complete(absl::InvalidArgumentError("Block list cannot be empty"));
-    return;
+    return std::move(future);
   }
   if (peers.empty()) {
     on_complete(absl::InvalidArgumentError("Peer list cannot be empty"));
-    return;
+    return std::move(future);
   }
 
   int P = parallelism;
   if (P <= 0) {
     on_complete(absl::InvalidArgumentError("parallelism must be positive"));
-    return;
+    return std::move(future);
   }
-  if (static_cast<int>(num_blocks) < P) P = num_blocks;
+  if (static_cast<int>(minor_dim_size) < P) P = minor_dim_size;
+
+  // The receiver completes a block array once it has seen the stream count
+  // declared in the header, i.e. the streams of every shard group.
+  const size_t total_streams = static_cast<size_t>(P) * num_groups;
+  if (total_streams > std::numeric_limits<uint16_t>::max()) {
+    on_complete(absl::InvalidArgumentError(
+        absl::StrCat("push declares ", total_streams,
+                     " streams, exceeding the header limit")));
+    return std::move(future);
+  }
 
   // In multi-NIC setups, `peers` contains all NIC rail endpoints for the
   // destination host. Request chunk resolution is identical across NICs, so
-  // we pass `peers[0]` as the destination peer to build requests.
-  auto requests = BuildBlockRequests(peers[0], src_block_ids, dst_block_ids,
-                                     major_order, uuid, layer_idx, P);
+  // we pass `peers[0].data` as the destination peer to build requests.
+  auto requests = BuildBlockRequests(
+      peers[0].data, src_minor_dim_indices, dst_minor_dim_indices, major_order,
+      uuid, major_dim_idx, P, wire_major_dim_idx, shard_ids,
+      static_cast<int>(total_streams));
   if (!requests.ok()) {
     on_complete(requests.status());
-    return;
+    return std::move(future);
   }
 
-  transport_adapter_
-      ->Post(peers, *requests, src_block_ids, dst_block_ids,
-             std::move(on_complete))
+  absl::StatusOr<std::vector<std::string>> adapter_peers =
+      SelectAdapterPeers(backend, peers);
+  if (!adapter_peers.ok()) {
+    on_complete(adapter_peers.status());
+    return std::move(future);
+  }
+
+  // Post reports its own errors through `on_complete`, so the returned status
+  // carries no additional information.
+  adapter
+      ->Post(*adapter_peers, *requests, src_minor_dim_indices,
+             dst_minor_dim_indices, std::move(on_complete))
       .status()
       .IgnoreError();
+  return std::move(future);
 }
 
 absl::StatusOr<std::vector<int>> BlockTransport::SyncPull(
-    const std::vector<std::string>& peers,
+    const std::vector<PeerEndpoint>& peers,
     const std::vector<int>& src_block_ids,
     const std::vector<int>& local_block_ids,
     const std::vector<uint8_t*>& explicit_dst_ptrs, int parallelism,
@@ -763,8 +699,7 @@ absl::StatusOr<std::vector<int>> BlockTransport::SyncPull(
 }
 
 absl::StatusOr<std::vector<int>> BlockTransport::SyncPullInternal(
-    const std::vector<std::string>& peers,
-    const std::vector<int>& src_block_ids,
+    absl::Span<const PeerEndpoint> peers, const std::vector<int>& src_block_ids,
     const std::vector<int>& local_block_ids,
     const std::vector<uint8_t*>& explicit_dst_ptrs, int parallelism,
     MajorOrder major_order, BlockReceivedCallback on_block_received,
@@ -794,6 +729,20 @@ absl::StatusOr<std::vector<int>> BlockTransport::SyncPullInternal(
     return absl::InvalidArgumentError("explicit_dst_ptrs size mismatch");
   }
 
+  int P = parallelism;
+  if (P <= 0) {
+    return absl::InvalidArgumentError("parallelism must be positive");
+  }
+  if (static_cast<int>(local_blocks) < P) P = local_blocks;
+
+  // TODO(swasthi): Support `kBlockPull` over Peregrine.
+  const TransportBackend backend =
+      BackendForTransfer(lib::TransferOp::kBlockPull, peers);
+  ABSL_ASSIGN_OR_RETURN(lib::TransportAdapter* const adapter,
+                        AdapterForBackend(backend));
+  ABSL_ASSIGN_OR_RETURN(const std::vector<std::string> adapter_peers,
+                        SelectAdapterPeers(backend, peers));
+
   std::vector<int> allocated_ids;
   if (!local_block_ids.empty()) {
     if (local_block_ids.size() != local_blocks) {
@@ -801,145 +750,244 @@ absl::StatusOr<std::vector<int>> BlockTransport::SyncPullInternal(
     }
     allocated_ids = local_block_ids;
   } else {
-    ASSIGN_OR_RETURN(allocated_ids,
-                     block_delegate_->AllocateBlocks(local_blocks));
+    ABSL_ASSIGN_OR_RETURN(allocated_ids,
+                          block_delegate_->AllocateBlocks(local_blocks));
   }
 
-  int P = parallelism;
-  if (P <= 0) {
-    return absl::InvalidArgumentError("parallelism must be positive");
-  }
-  if (static_cast<int>(local_blocks) < P) P = local_blocks;
-
-  ASSIGN_OR_RETURN(
+  ABSL_ASSIGN_OR_RETURN(
       const auto requests,
       BuildBlockPullRequests(src_block_ids, allocated_ids, explicit_dst_ptrs,
                              major_order, uuid, P, on_block_received));
-
-  RETURN_IF_ERROR(transport_adapter_->Post(peers, requests).status());
+  ABSL_RETURN_IF_ERROR(adapter->Post(adapter_peers, requests).status());
   return allocated_ids;
 }
 
 lib::Request BlockTransport::BuildBlockRequest(
-    uint8_t socket_opcode, uint8_t* laddr, size_t len, uint32_t count_or_size,
-    int layer_idx, uint32_t request_id, uint64_t uuid, int parallelism,
-    MajorOrder major_order, uint32_t remote_id, uint32_t local_id,
-    int shard_idx, int stream_idx, BlockReceivedCallback on_block_received) {
+    lib::TransferOp op, uint8_t* laddr, uint8_t* raddr, size_t len,
+    uint32_t count_or_size, uint32_t request_id, uint64_t uuid,
+    uint64_t buffer_id, int parallelism, MajorOrder major_order,
+    uint32_t remote_id, uint32_t local_id, int stream_idx,
+    BlockReceivedCallback on_block_received, uint16_t shard_mask,
+    int total_streams, int32_t dst_block_id, int32_t src_block_id,
+    uint16_t chunk_idx) {
   return lib::Request{
-      .socket_opcode = socket_opcode,
+      .op = op,
       .laddr = laddr,
-      .raddr = nullptr,
+      .raddr = raddr,
       .len = len,
+      .buffer_id = buffer_id,
       .major_order = static_cast<uint8_t>(major_order),
-      .layer_idx = layer_idx,
       .parallelism = parallelism,
       .remote_id = remote_id,
       .local_id = local_id,
       .count_or_size = count_or_size,
       .uuid = uuid,
       .request_id = request_id,
-      .shard_idx = shard_idx,
       .stream_idx = stream_idx,
+      .shard_mask = shard_mask,
+      .total_streams = total_streams,
+      .dst_block_id = dst_block_id,
+      .src_block_id = src_block_id,
+      .chunk_idx = chunk_idx,
       .on_block_received = std::move(on_block_received),
   };
 }
 
 absl::StatusOr<std::vector<lib::Request>> BlockTransport::BuildBlockRequests(
-    absl::string_view peer, const std::vector<int>& src_block_ids,
-    const std::vector<int>& dst_block_ids, MajorOrder major_order,
-    uint64_t uuid, int layer_idx, int parallelism) {
-  const size_t num_blocks = src_block_ids.size();
-  const uint8_t socket_opcode =
-      static_cast<uint8_t>(dst_block_ids.empty() ? 1 : 6);
+    absl::string_view peer, const std::vector<int>& src_minor_dim_indices,
+    const std::vector<int>& dst_minor_dim_indices, MajorOrder major_order,
+    uint64_t uuid, int major_dim_idx, int parallelism,
+    std::optional<int> wire_major_dim_idx, absl::Span<const int> shard_ids,
+    int total_streams) {
+  const size_t minor_dim_size = src_minor_dim_indices.size();
+  const lib::TransferOp op = dst_minor_dim_indices.empty()
+                                 ? lib::TransferOp::kBlockPush
+                                 : lib::TransferOp::kBlockPushExplicit;
   const uint32_t remote_id = static_cast<uint32_t>(block_delegate_->node_id());
-  const uint32_t local_id =
-      layer_idx == -1 ? 0xFFFF'FFFF : static_cast<uint32_t>(layer_idx);
-  if (num_blocks == 0) {
+  // Chunks are read from the local block array `major_dim_idx`; the
+  // request header names the array the receiver writes into.
+  const int header_major_dim_idx = wire_major_dim_idx.value_or(major_dim_idx);
+  const uint32_t local_id = header_major_dim_idx == -1
+                                ? lib::kUnspecifiedLocalId
+                                : static_cast<uint32_t>(header_major_dim_idx);
+  if (minor_dim_size == 0) {
     return std::vector<lib::Request>{BuildBlockRequest(
-        socket_opcode, /*laddr=*/nullptr, /*len=*/0, /*count_or_size=*/0,
-        layer_idx, /*request_id=*/0, uuid, parallelism, major_order, remote_id,
-        local_id, /*shard_idx=*/0, /*stream_idx=*/0)};
+        op, /*laddr=*/nullptr, /*raddr=*/nullptr, /*len=*/0,
+        /*count_or_size=*/0, /*request_id=*/0, uuid, /*buffer_id=*/0,
+        parallelism, major_order, remote_id, local_id)};
+  }
+  if (parallelism <= 0 || static_cast<size_t>(parallelism) > minor_dim_size) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "parallelism ", parallelism, " must be in [1, ", minor_dim_size, "]"));
   }
 
-  std::vector<int> target_layers;
-  if (layer_idx == -1) {
-    target_layers.resize(block_delegate_->num_block_arrays());
-    std::iota(target_layers.begin(), target_layers.end(), 0);
+  // The wire shard mask stays 0 (legacy "every shard") unless this call
+  // covers a strict subset, which the receiver must be able to decode.
+  const size_t num_shards = block_delegate_->num_shards();
+  uint16_t shard_mask = 0;
+  if (shard_ids.size() != num_shards) {
+    if (shard_ids.empty()) {
+      return absl::InvalidArgumentError("shard_ids cannot be empty");
+    }
+    for (int sh : shard_ids) {
+      if (sh < 0 || static_cast<size_t>(sh) >= num_shards ||
+          sh >= kMaxShardMaskBits) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "shard ", sh, " cannot be addressed by a push shard mask (",
+            num_shards, " shards, mask limit ", kMaxShardMaskBits, ")"));
+      }
+      shard_mask |= static_cast<uint16_t>(1u << sh);
+    }
+  }
+
+  std::vector<int> target_major_dim_indices;
+  if (major_dim_idx == -1) {
+    target_major_dim_indices.resize(block_delegate_->num_block_arrays());
+    std::iota(target_major_dim_indices.begin(), target_major_dim_indices.end(),
+              0);
   } else {
-    target_layers = {layer_idx};
+    target_major_dim_indices = {major_dim_idx};
   }
-
-  const size_t base_blocks_per_stream = num_blocks / parallelism;
-  const size_t remainder = num_blocks % parallelism;
 
   std::vector<lib::Request> requests;
-  requests.reserve(target_layers.size() * block_delegate_->num_shards() *
-                   num_blocks);
+  requests.reserve(target_major_dim_indices.size() * shard_ids.size() *
+                   minor_dim_size);
 
-  for (int i = 0; i < parallelism; ++i) {
-    const size_t stream_block_count =
-        base_blocks_per_stream + (static_cast<size_t>(i) < remainder ? 1 : 0);
-    const size_t stream_block_offset =
-        i * base_blocks_per_stream + std::min<size_t>(i, remainder);
-    const uint32_t count_or_size = static_cast<uint32_t>(stream_block_count);
+  // One stream per `stream_idx`, over an even minor-dimension partition; the
+  // adapter derives the same partition from `stream_idx` and `parallelism`.
+  const size_t base_minor_per_stream = minor_dim_size / parallelism;
+  const size_t remainder = minor_dim_size % parallelism;
+  for (int stream_idx = 0; stream_idx < parallelism; ++stream_idx) {
+    const size_t minor_dim_count =
+        base_minor_per_stream +
+        (static_cast<size_t>(stream_idx) < remainder ? 1 : 0);
+    const size_t minor_dim_offset = stream_idx * base_minor_per_stream +
+                                    std::min<size_t>(stream_idx, remainder);
+    const uint32_t count_or_size = static_cast<uint32_t>(minor_dim_count);
     uint32_t request_id = 0;
+    ABSL_RETURN_IF_ERROR(ForEachPayload(
+        major_order, target_major_dim_indices, shard_ids, minor_dim_count,
+        [&](size_t l, size_t sh, size_t k) -> absl::Status {
+          ABSL_DCHECK_LT(minor_dim_offset + k, src_minor_dim_indices.size());
+          const int src_minor_dim_idx =
+              src_minor_dim_indices[minor_dim_offset + k];
 
-    absl::Status s = ForEachPayload(
-        major_order, target_layers, block_delegate_->num_shards(),
-        stream_block_count, [&](size_t l, size_t sh, size_t k) -> absl::Status {
-          ABSL_DCHECK_LT(stream_block_offset + k, src_block_ids.size());
-          const int src_id = src_block_ids[stream_block_offset + k];
-
-          const int64_t block_id_val = src_id;
-          const int64_t dst_id_val =
-              stream_block_offset + k < dst_block_ids.size()
-                  ? static_cast<int64_t>(dst_block_ids[stream_block_offset + k])
+          const int64_t block_id_val = src_minor_dim_idx;
+          const int64_t dst_minor_dim_idx =
+              minor_dim_offset + k < dst_minor_dim_indices.size()
+                  ? static_cast<int64_t>(
+                        dst_minor_dim_indices[minor_dim_offset + k])
                   : -1;
           std::vector<BlockChunk> chunks = block_delegate_->GetBlockChunks(
               l, sh, absl::MakeConstSpan(&block_id_val, 1),
               block_delegate_->block_bytes(l), uuid, -1, peer,
-              /*src_block_id=*/-1, /*dst_block_id=*/dst_id_val);
+              /*src_block_id=*/-1, /*dst_block_id=*/dst_minor_dim_idx);
           if (chunks.empty()) {
             return absl::NotFoundError(
-                absl::StrCat("No transfer chunks found for block ", src_id,
-                             " and uuid ", uuid));
+                absl::StrCat("No transfer chunks found for block ",
+                             src_minor_dim_idx, " and uuid ", uuid));
           }
-          RETURN_IF_ERROR(ValidateChunks(block_delegate_, l, sh, chunks));
+          ABSL_RETURN_IF_ERROR(
+              ValidateChunks(block_delegate_, l, sh, uuid, chunks));
 
-          const int shard_idx = static_cast<int>(sh);
-          for (const auto& chunk : chunks) {
+          // What the receiver needs to handle these chunks. Uses
+          // `wire_major_dim_idx` when set (the receiver's array index),
+          // otherwise the iterated layer `l` (not `major_dim_idx`,
+          // which is -1 for all-layer pushes).
+          const size_t effective_major_dim_idx =
+              wire_major_dim_idx.has_value()
+                  ? static_cast<size_t>(*wire_major_dim_idx)
+                  : l;
+          const uint64_t buffer_id =
+              (static_cast<uint64_t>(effective_major_dim_idx) << 32) |
+              static_cast<uint32_t>(sh);
+          for (size_t chunk_idx = 0; chunk_idx < chunks.size(); ++chunk_idx) {
+            const BlockChunk& chunk = chunks[chunk_idx];
             requests.push_back(BuildBlockRequest(
-                socket_opcode, chunk.ptr, chunk.size, count_or_size, layer_idx,
-                request_id, uuid, parallelism, major_order, remote_id, local_id,
-                shard_idx, /*stream_idx=*/i));
+                op, chunk.ptr, chunk.raddr, chunk.size, count_or_size,
+                request_id, uuid, buffer_id, parallelism, major_order,
+                remote_id, local_id, stream_idx,
+                /*on_block_received=*/nullptr, shard_mask, total_streams,
+                static_cast<int32_t>(dst_minor_dim_idx), src_minor_dim_idx,
+                static_cast<uint16_t>(chunk_idx)));
           }
           ++request_id;
           return absl::OkStatus();
-        });
-
-    if (!s.ok()) {
-      return s;
-    }
+        }));
   }
   return requests;
 }
 
+TransportBackend BlockTransport::BackendForTransfer(
+    lib::TransferOp op, absl::Span<const PeerEndpoint> peers) const {
+  if (config_.backend_for(op) != TransportBackend::kPeregrine) {
+    return TransportBackend::kSocket;
+  }
+  for (const PeerEndpoint& peer : peers) {
+    if (peer.peregrine.empty()) {
+      LOG_EVERY_N_SEC(WARNING, 60)
+          << "TPU_RAIDEN_ENABLE_PEREGRINE selects Peregrine for block op "
+          << static_cast<int>(op) << ", but peer " << peer.data
+          << " advertises no Peregrine endpoint; using the socket backend for "
+             "this transfer.";
+      return TransportBackend::kSocket;
+    }
+  }
+  return TransportBackend::kPeregrine;
+}
+
+absl::StatusOr<std::vector<std::string>> BlockTransport::SelectAdapterPeers(
+    TransportBackend backend, absl::Span<const PeerEndpoint> peers) const {
+  if (peers.empty()) {
+    return absl::InvalidArgumentError("Peer list cannot be empty");
+  }
+  if (backend == TransportBackend::kPeregrine) {
+    ABSL_DCHECK(!peers.front().peregrine.empty());
+    return std::vector<std::string>{peers.front().peregrine};
+  }
+  std::vector<std::string> data_peers;
+  data_peers.reserve(peers.size());
+  for (const PeerEndpoint& peer : peers) {
+    data_peers.push_back(peer.data);
+  }
+  return data_peers;
+}
+
+lib::TransportAdapter* BlockTransport::AdapterFor(int numa_node) {
+  auto it = numa_adapters_.find(numa_node);
+  return it != numa_adapters_.end() ? it->second.get()
+                                    : transport_adapter_.get();
+}
+
+absl::StatusOr<lib::TransportAdapter*> BlockTransport::AdapterForBackend(
+    TransportBackend backend) {
+  switch (backend) {
+    case TransportBackend::kSocket:
+      return transport_adapter_.get();
+    case TransportBackend::kPeregrine:
+      ABSL_DCHECK(peregrine_adapter_ != nullptr);
+      return peregrine_adapter_.get();
+  }
+  return absl::InternalError(
+      absl::StrCat("Unknown transport backend ", static_cast<int>(backend)));
+}
+
 absl::StatusOr<std::vector<lib::Request>>
 BlockTransport::BuildBlockPullRequests(
-    const std::vector<int>& src_block_ids,
-    const std::vector<int>& allocated_ids,
+    const std::vector<int>& src_minor_dim_indices,
+    const std::vector<int>& dst_minor_dim_indices,
     const std::vector<uint8_t*>& explicit_dst_ptrs, MajorOrder major_order,
     uint64_t uuid, int parallelism, BlockReceivedCallback on_block_received) {
   if (parallelism <= 0) {
     return absl::InvalidArgumentError("parallelism must be positive");
   }
 
-  const size_t num_blocks = src_block_ids.size();
-  if (num_blocks == 0) {
+  const size_t minor_dim_size = src_minor_dim_indices.size();
+  if (minor_dim_size == 0) {
     return std::vector<lib::Request>{};
   }
   const size_t SF = block_delegate_->shard_factor();
-  const size_t local_blocks = num_blocks / SF;
+  const size_t local_blocks = minor_dim_size / SF;
   const size_t base_blocks_per_stream = local_blocks / parallelism;
   const size_t remainder = local_blocks % parallelism;
 
@@ -953,8 +1001,9 @@ BlockTransport::BuildBlockPullRequests(
     const size_t remote_block_count = local_block_count * SF;
     const size_t remote_block_offset = local_block_offset * SF;
 
-    if (remote_block_offset > src_block_ids.size() ||
-        remote_block_count > src_block_ids.size() - remote_block_offset) {
+    if (remote_block_offset > src_minor_dim_indices.size() ||
+        remote_block_count >
+            src_minor_dim_indices.size() - remote_block_offset) {
       return absl::OutOfRangeError(
           "Remote block range exceeds source block list");
     }
@@ -970,14 +1019,18 @@ BlockTransport::BuildBlockPullRequests(
   if (local_block_count > 0) {
     size_t curr_local_start = 0;
     size_t curr_local_count = 1;
-    ABSL_DCHECK_LT(remote_block_offset, src_block_ids.size());
-    int curr_base_remote_id = src_block_ids[remote_block_offset];
+    ABSL_DCHECK_LT(remote_block_offset, src_minor_dim_indices.size());
+    int curr_base_remote_id = src_minor_dim_indices[remote_block_offset];
 
     for (size_t k = 1; k < local_block_count; ++k) {
-      ABSL_DCHECK_LT(remote_block_offset + k * SF - 1, src_block_ids.size());
-      int prev_last_remote = src_block_ids[remote_block_offset + k * SF - 1];
-      ABSL_DCHECK_LT(remote_block_offset + k * SF, src_block_ids.size());
-      int curr_first_remote = src_block_ids[remote_block_offset + k * SF];
+      ABSL_DCHECK_LT(remote_block_offset + k * SF - 1,
+                     src_minor_dim_indices.size());
+      int prev_last_remote =
+          src_minor_dim_indices[remote_block_offset + k * SF - 1];
+      ABSL_DCHECK_LT(remote_block_offset + k * SF,
+                     src_minor_dim_indices.size());
+      int curr_first_remote =
+          src_minor_dim_indices[remote_block_offset + k * SF];
 
       if (curr_first_remote == prev_last_remote + 1) {
         curr_local_count++;
@@ -1009,15 +1062,19 @@ BlockTransport::BuildBlockPullRequests(
     const uint32_t remote_id = static_cast<uint32_t>(remote_read_block_id);
     const uint32_t count_or_size = static_cast<uint32_t>(chunk.remote_count);
 
-    std::vector<int> target_layers(block_delegate_->num_block_arrays());
-    std::iota(target_layers.begin(), target_layers.end(), 0);
-    RETURN_IF_ERROR(ForEachPayload(
-        major_order, target_layers, block_delegate_->num_shards(),
-        chunk.local_count, [&](size_t l, size_t sh, size_t k) -> absl::Status {
+    std::vector<int> target_major_dim_indices(
+        block_delegate_->num_block_arrays());
+    std::iota(target_major_dim_indices.begin(), target_major_dim_indices.end(),
+              0);
+    const std::vector<int> all_shards =
+        AllShards(block_delegate_->num_shards());
+    ABSL_RETURN_IF_ERROR(ForEachPayload(
+        major_order, target_major_dim_indices, all_shards, chunk.local_count,
+        [&](size_t l, size_t sh, size_t k) -> absl::Status {
           ABSL_DCHECK_LT(local_block_offset + chunk.local_start_idx + k,
-                         allocated_ids.size());
-          const int dst_id =
-              allocated_ids[local_block_offset + chunk.local_start_idx + k];
+                         dst_minor_dim_indices.size());
+          const int dst_id = dst_minor_dim_indices[local_block_offset +
+                                                   chunk.local_start_idx + k];
           if (dst_id < 0) {
             return absl::InvalidArgumentError(
                 "Destination block id is negative");
@@ -1033,19 +1090,27 @@ BlockTransport::BuildBlockPullRequests(
                 absl::StrCat("No transfer chunks found for block ", dst_id,
                              " and uuid ", uuid));
           }
-          RETURN_IF_ERROR(ValidateChunks(block_delegate_, l, sh, block_chunks));
+          ABSL_RETURN_IF_ERROR(
+              ValidateChunks(block_delegate_, l, sh, uuid, block_chunks));
 
           uint8_t* default_base = nullptr;
           uint8_t* explicit_base = nullptr;
           if (!explicit_dst_ptrs.empty()) {
-            default_base = block_delegate_->GetBlockArrayHostPointer(l, sh);
+            ABSL_ASSIGN_OR_RETURN(
+                const absl::Span<const uint8_t> span,
+                block_delegate_->GetBlockArrayHostSpan(l, sh, uuid));
+            // Receive destination: the span views delegate-owned mutable
+            // storage.
+            default_base = const_cast<uint8_t*>(span.data());
             explicit_base =
                 explicit_dst_ptrs[l * block_delegate_->num_shards() + sh];
           }
 
-          const int layer_id = static_cast<int>(l);
-          const int shard_idx = static_cast<int>(sh);
           const uint32_t local_id = static_cast<uint32_t>(dst_id);
+          // What the source serving this pull needs to locate and bounds-check
+          // the data.
+          const uint64_t buffer_id =
+              (static_cast<uint64_t>(l) << 32) | static_cast<uint32_t>(sh);
 
           for (auto& bc : block_chunks) {
             if (!explicit_dst_ptrs.empty()) {
@@ -1054,9 +1119,10 @@ BlockTransport::BuildBlockPullRequests(
                            : nullptr;
             }
             requests.push_back(BuildBlockRequest(
-                /*socket_opcode=*/2, bc.ptr, bc.size, count_or_size, layer_id,
-                request_id, uuid, parallelism, major_order, remote_id, local_id,
-                shard_idx, /*stream_idx=*/i, on_block_received));
+                lib::TransferOp::kBlockPull, bc.ptr, /*raddr=*/nullptr, bc.size,
+                count_or_size, request_id, uuid, buffer_id, parallelism,
+                major_order, remote_id, local_id, /*stream_idx=*/i,
+                on_block_received));
           }
           ++request_id;
           return absl::OkStatus();
@@ -1069,15 +1135,17 @@ BlockTransport::BuildBlockPullRequests(
 
 void BlockTransport::ForgetPushProgress(uint64_t uuid) {
   raw_transport_.ForgetPushProgress(uuid);
-  absl::MutexLock lock(progress_mu_);
-  for (auto it = layer_progress_.begin(); it != layer_progress_.end();) {
-    if (it->first.first == uuid) {
-      // absl::flat_hash_map::erase(iterator) returns void.
-      auto erase_it = it++;
-      layer_progress_.erase(erase_it);
-    } else {
-      ++it;
+  std::shared_ptr<BlockTransportServerPushSession> session;
+  {
+    absl::MutexLock lock(server_sessions_mu_);
+    auto it = active_push_sessions_.find(uuid);
+    if (it != active_push_sessions_.end()) {
+      session = std::move(it->second);
+      active_push_sessions_.erase(it);
     }
+  }
+  if (session) {
+    session->Cancel();
   }
 }
 
@@ -1086,24 +1154,43 @@ absl::Status BlockTransport::PushBuffer(absl::string_view peer,
                                         size_t dst_offset_bytes,
                                         const uint8_t* data_ptr,
                                         size_t size_bytes, uint64_t uuid) {
-  ASSIGN_OR_RETURN(
-      const lib::Request req,
+  ABSL_ASSIGN_OR_RETURN(
+      const lib::BufferRequest req,
       lib::BuildBufferRequest(buffer_id, dst_shard_idx, dst_offset_bytes,
                               data_ptr, size_bytes, uuid, lib::kOpBufferPush));
-  absl::Status status = raw_transport_.ProcessSocketBufferPush(peer, req);
-  if (!status.ok()) {
-    RecordTransferFailure(status, metric_labels::kDirectionPush);
+  return raw_transport_.ProcessSocketBufferPush(peer, req);
+}
+
+absl::Status BlockTransport::PullBuffer(absl::string_view peer,
+                                        size_t buffer_id, size_t src_shard_idx,
+                                        size_t src_offset_bytes,
+                                        size_t dst_shard_idx,
+                                        size_t dst_offset_bytes,
+                                        size_t size_bytes) {
+  // The ChunkHeader wire format carries the pull size in a 32-bit field, so
+  // large ranges are issued as sequential slices of at most 1 GiB each.
+  // TODO(justinlu): The source offset is also a 32-bit wire field; ranges whose
+  // source offset reaches 4 GiB are rejected by RawBufferTransport.
+  constexpr size_t kMaxPullSliceBytes = 1ULL << 30;
+  size_t remaining = size_bytes;
+  size_t curr_src_offset = src_offset_bytes;
+  size_t curr_dst_offset = dst_offset_bytes;
+  while (remaining > 0) {
+    const size_t chunk_bytes = std::min(remaining, kMaxPullSliceBytes);
+    ABSL_RETURN_IF_ERROR(raw_transport_.PullBuffer(
+        peer, buffer_id, src_shard_idx, curr_src_offset, dst_shard_idx,
+        curr_dst_offset, chunk_bytes));
+    curr_src_offset += chunk_bytes;
+    curr_dst_offset += chunk_bytes;
+    remaining -= chunk_bytes;
   }
-  return status;
+  return absl::OkStatus();
 }
 
 absl::Status BlockTransport::PushBuffers(
-    const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid) {
-  absl::Status status = raw_transport_.PushBuffers(tasks, parallelism, uuid);
-  if (!status.ok()) {
-    RecordTransferFailure(status, metric_labels::kDirectionPush);
-  }
-  return status;
+    const std::vector<BufferPushTask>& tasks, int parallelism, uint64_t uuid,
+    const TransferSession* absl_nullable send_session) {
+  return raw_transport_.PushBuffers(tasks, parallelism, uuid, send_session);
 }
 
 }  // namespace transport

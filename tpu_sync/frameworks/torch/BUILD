@@ -19,31 +19,30 @@ load("//tpu_sync/core:header_only_cc_info.bzl", "header_only_cc_info")
 
 package(default_visibility = ["//visibility:public"])
 
-# Targets tagged "nobuilder" compile against a torch_tpu source checkout and
-# are built only by the external wheel build (build:oss in .bazelrc).
+config_setting(
+    name = "wheel_build",
+    values = {"define": "raiden_wheel_build=true"},
+)
+
+# Wrapper for the torch_tpu buffer API. The external wheel build (build.sh,
+# which passes --define raiden_wheel_build=true) compiles against it without
+# linking its objects and binds the symbols at import to the installed
+# torch_tpu wheel; every other build links it like a normal dependency.
 header_only_cc_info(
-    name = "torch_tpu_device_buffer_headers",
-    tags = ["nobuilder"],
+    name = "torch_tpu_tensor_buffer_headers",
+    header_only = select({
+        ":wheel_build": True,
+        "//conditions:default": False,
+    }),
     deps = [
-        "@torch_tpu//torch_tpu/csrc/eager:device_buffer",
+        "@torch_tpu//csrc/api:tensor_buffer",
     ],
 )
 
-header_only_cc_info(
-    name = "torch_tpu_tensor_to_buffer_headers",
-    tags = ["nobuilder"],
-    deps = [
-        "@torch_tpu//torch_tpu/csrc/eager:tensor_to_buffer",
-    ],
-)
-
-header_only_cc_info(
-    name = "torch_tpu_materialize_headers",
-    tags = ["nobuilder"],
-    deps = [
-        "@torch_tpu//torch_tpu/csrc/eager:materialize",
-    ],
-)
+_X86_MARCH_COPTS = select({
+    "@platforms//cpu:x86_64": ["-march=x86-64-v2"],
+    "//conditions:default": [],
+})
 
 cc_library(
     name = "weight_synchronizer_torch",
@@ -52,20 +51,31 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
     linkopts = ["-Wl,--allow-shlib-undefined"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
         # buildcleaner: keep
-        ":torch_tpu_device_buffer_headers",
-        ":torch_tpu_tensor_to_buffer_headers",
+        ":torch_tpu_tensor_buffer_headers",
+        ":torch_tpu_utils",
         ":torch_utils",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
         "@torch_tpu//shims/torch:aten_headers",
+        "@xla//xla:future",
+        "//tpu_sync/core:raiden_transfer_endpoint",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/weight_sync:weight_synchronizer_base",
     ],
 )
@@ -79,22 +89,25 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
-    tags = ["nobuilder"],
     deps = [
-        ":torch_tpu_device_buffer_headers",
-        ":torch_tpu_materialize_headers",
-        ":torch_tpu_tensor_to_buffer_headers",
-        "//tpu_sync/core:raw_transfer_core",
-        "//tpu_sync/core:xla_raw_transfer_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
         "@torch_tpu//shims/torch/torch/headeronly:torch_headeronly",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
+        "//tpu_sync/core:layout_utils",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/core:xla_compat",
+        "//tpu_sync/core:xla_raw_transfer_headers",
     ],
 )
 
@@ -105,19 +118,18 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
-    tags = ["nobuilder"],
     deps = [
-        ":torch_tpu_tensor_to_buffer_headers",
         ":torch_tpu_utils",
-        "//tpu_sync/core:raw_transfer_core",
-        "//tpu_sync/core:xla_raw_transfer_headers",
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/core:xla_raw_transfer_headers",
     ],
 )
 
@@ -130,7 +142,6 @@ cc_library(
     features = [
         "-use_header_modules",
     ],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
         "@nanobind",
@@ -165,20 +176,30 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
     linkopts = ["-Wl,--allow-shlib-undefined"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
-        ":torch_tpu_tensor_to_buffer_headers",
         ":torch_utils",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@torch_tpu//shims/torch:aten_headers",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
         "//tpu_sync/core:buffer_utils",
-        "//tpu_sync/core:kv_cache_manager_with_transfer",
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
         "//tpu_sync/core:kv_manager_holder",
+        "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:tpu_utils",
         "//tpu_sync/core:utils",
         "//tpu_sync/core:xla_raw_transfer_headers",
@@ -186,13 +207,7 @@ cc_library(
         "//tpu_sync/core/controller:worker_service_server",
         "//tpu_sync/kv_cache:kv_cache_listener",
         "//tpu_sync/transport:block_transport",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
-        "@torch_tpu//shims/torch:aten_headers",
+        "//tpu_sync/transport:peer_endpoint",
     ],
 )
 
@@ -202,33 +217,42 @@ nanobind_extension(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
     linkopts = ["-Wl,--allow-shlib-undefined"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
         ":kv_cache_manager_torch",
         ":pool_layout_nanobind",
         ":torch_nanobind_utils",
+        ":torch_raw_transfer_bindings",
         ":weight_synchronizer_torch",
         "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/fault_injection:fault_injection_bindings",
         "//tpu_sync/kv_cache:kv_cache_manager_base",
-        "//tpu_sync/kv_cache:kv_cache_store",
-        "//tpu_sync/kv_cache:kv_cache_store_wrapper",
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
         "//tpu_sync/kv_cache/reshard:reshard_client",
+        "//tpu_sync/kv_cache_offload:kv_cache_store",
+        "//tpu_sync/kv_cache_offload:kv_cache_store_backend_factory",
+        "//tpu_sync/kv_cache_offload:kv_cache_store_wrapper",
+        "//tpu_sync/kv_cache_offload/backends:backend",
         "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/solutions/mooncake:mooncake_provider",
+        "//tpu_sync/solutions/mooncake/torch:mooncake_provider_bindings",
         "//tpu_sync/telemetry/python:telemetry_binding",
+        "//tpu_sync/transport:peer_endpoint",
         "//tpu_sync/weight_sync:weight_synchronizer_base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@nanobind",
         "@torch_tpu//shims/torch:aten_headers",
+        "@xla//xla:future",
+        "@xla//xla/pjrt:status_casters",
     ],
 )
 
@@ -238,23 +262,25 @@ nanobind_extension(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = [
         "-use_header_modules",
     ],
     visibility = ["//visibility:public"],
     deps = [
         ":pool_layout_nanobind",
-        "//tpu_sync/core:kv_cache_manager_with_transfer",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/kv_cache:kv_cache_manager_base",
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:block_transport",
+        "//tpu_sync/transport:peer_endpoint",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@nanobind",
     ],
 )
@@ -266,19 +292,12 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
-        ":torch_tpu_device_buffer_headers",
-        ":torch_tpu_tensor_to_buffer_headers",
         ":torch_tpu_utils",
-        "//tpu_sync/core:host_memory_allocator",
-        "//tpu_sync/core:raw_transfer_core",
-        "//tpu_sync/core:utils",
-        "//tpu_sync/core:xla_raw_transfer_headers",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -286,6 +305,35 @@ cc_library(
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch/c10/core:base_headers",
         "@torch_tpu//shims/torch/torch/headeronly:torch_headeronly",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
+        "//tpu_sync/core:host_memory_allocator",
+        "//tpu_sync/core:raw_dma_pacer",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/core:utils",
+        "//tpu_sync/core:xla_raw_transfer_headers",
+    ],
+    alwayslink = 1,
+)
+
+cc_library(
+    name = "torch_raw_transfer_bindings",
+    srcs = ["torch_raw_transfer_bindings.cc"],
+    hdrs = ["torch_raw_transfer_bindings.h"],
+    copts = [
+        "-std=c++20",
+        "-fexceptions",
+    ] + _X86_MARCH_COPTS,
+    features = ["-use_header_modules"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":torch_nanobind_utils",
+        ":torch_raw_transfer_torch",
+        "//tpu_sync/core:raw_dma_pacer",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@nanobind",
+        "@torch_tpu//shims/torch:aten_headers",
     ],
     alwayslink = 1,
 )
@@ -298,15 +346,7 @@ nanobind_extension(
     tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
-        ":torch_nanobind_utils",
-        ":torch_raw_transfer_torch",
-        "//tpu_sync/core:host_memory_allocator",
-        "//tpu_sync/core:raw_transfer_core",
-        "//tpu_sync/core:utils",
-        "//tpu_sync/core:xla_raw_transfer_headers",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@torch_tpu//shims/torch:aten_headers",
+        ":torch_raw_transfer_bindings",
     ],
 )
 
@@ -317,19 +357,12 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
-        ":torch_tpu_device_buffer_headers",
-        ":torch_tpu_tensor_to_buffer_headers",
         ":torch_tpu_utils_mock",
-        "//tpu_sync/core:host_memory_allocator",
-        "//tpu_sync/core:raw_transfer_core",
-        "//tpu_sync/core:utils",
-        "//tpu_sync/core:xla_raw_transfer_headers",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
@@ -337,6 +370,13 @@ cc_library(
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch/c10/core:base_headers",
         "@torch_tpu//shims/torch/torch/headeronly:torch_headeronly",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
+        "//tpu_sync/core:host_memory_allocator",
+        "//tpu_sync/core:raw_dma_pacer",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/core:utils",
+        "//tpu_sync/core:xla_raw_transfer_headers",
     ],
 )
 
@@ -350,16 +390,15 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     deps = [
-        ":torch_tpu_device_buffer_headers",
-        "//tpu_sync/core:raw_transfer_core",
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
         "@xla//xla/pjrt:pjrt_client",
+        "//tpu_sync/core:raw_transfer_core",
     ],
 )
 
@@ -370,16 +409,15 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     deps = [
-        ":torch_tpu_tensor_to_buffer_headers",
         ":torch_tpu_utils_mock",
+        "@torch_tpu//shims/torch:aten_headers",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:xla_raw_transfer_headers",
-        "@torch_tpu//shims/torch:aten_headers",
     ],
 )
 
@@ -390,17 +428,27 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
-        ":torch_tpu_tensor_to_buffer_headers",
         ":torch_utils_mock",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@torch_tpu//shims/torch:aten_headers",
+        "@torch_tpu//shims/torch:torch_headers",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
         "//tpu_sync/core:buffer_utils",
-        "//tpu_sync/core:kv_cache_manager_with_transfer",
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
         "//tpu_sync/core:kv_manager_holder",
+        "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:tpu_utils",
         "//tpu_sync/core:utils",
         "//tpu_sync/core:xla_raw_transfer_headers",
@@ -408,13 +456,7 @@ cc_library(
         "//tpu_sync/core/controller:worker_service_server",
         "//tpu_sync/kv_cache:kv_cache_listener",
         "//tpu_sync/transport:block_transport",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/synchronization",
-        "@torch_tpu//shims/torch:aten_headers",
-        "@torch_tpu//shims/torch:torch_headers",
+        "//tpu_sync/transport:peer_endpoint",
     ],
 )
 
@@ -425,17 +467,73 @@ cc_library(
     copts = [
         "-std=c++20",
         "-fexceptions",
-        "-march=x86-64-v2",
-    ],
+    ] + _X86_MARCH_COPTS,
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     visibility = ["//visibility:public"],
     deps = [
-        ":torch_tpu_tensor_to_buffer_headers",
+        # buildcleaner: keep
+        ":torch_tpu_tensor_buffer_headers",
+        ":torch_tpu_utils_mock",
         ":torch_utils_mock",
-        "//tpu_sync/weight_sync:weight_synchronizer_base",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
+        "@xla//xla:future",
+        "//tpu_sync/core:raiden_transfer_endpoint",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/weight_sync:weight_synchronizer_base",
+    ],
+)
+
+cc_library(
+    name = "weight_synchronizer_torch_core_lib",
+    srcs = [
+        "weight_synchronizer.cc",
+    ],
+    hdrs = [
+        "weight_synchronizer.h",
+    ],
+    copts = [
+        "-std=c++20",
+        "-fexceptions",
+        "-frtti",
+    ],
+    defines = ["WITHOUT_PYTHON"],
+    features = [
+        "-use_header_modules",
+    ],
+    tags = ["nobuilder"],
+    deps = [
+        ":torch_utils_mock",
+        "//tpu_sync/core:numa_thread_pool",
+        "//tpu_sync/core:raiden_transfer_endpoint",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/core:tpu_utils",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "//tpu_sync/weight_sync:weight_synchronizer_base",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
+        "@torch_tpu//csrc/api:tensor_buffer",
+        "@xla//xla:future",
     ],
 )
 
@@ -447,15 +545,19 @@ cc_test(
         "-fexceptions",
     ],
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     deps = [
         ":kv_cache_manager_torch_mock",
         ":torch_tpu_utils_mock",
         "//tpu_sync/core/controller:controller_service",
         "//tpu_sync/core/controller:test_util",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
         "@torch_tpu//shims/torch",
+        "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
+        "@torch_tpu//shims/torch/c10/core:base_headers",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
         "@xla//xla/tsl/platform:statusor",
@@ -472,16 +574,19 @@ cc_test(
         "-fexceptions",
     ],
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     deps = [
         ":kv_cache_manager_torch_mock",
         ":torch_tpu_utils_mock",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/types:span",
         "@torch_tpu//shims/torch",
         "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
         "@torch_tpu//shims/torch/c10/core:base_headers",
+        "@xla//xla:literal",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
+        "@xla//xla/tsl/platform:status_matchers",
         "@xla//xla/tsl/platform:statusor",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
@@ -496,11 +601,13 @@ cc_test(
         "-fexceptions",
     ],
     features = ["-use_header_modules"],
-    tags = ["nobuilder"],
     deps = [
         ":torch_raw_transfer_torch_mock",
         ":torch_tpu_utils_mock",
+        "//tpu_sync/core:raw_dma_pacer",
+        "@com_google_absl//absl/status:status_matchers",
         "@torch_tpu//shims/torch",
+        "@torch_tpu//shims/torch:aten_headers",
         "@torch_tpu//shims/torch:torch_headers",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
@@ -510,13 +617,34 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "weight_synchronizer_core_test",
+    srcs = ["weight_synchronizer_core_test.cc"],
+    copts = [
+        "-std=c++20",
+        "-fexceptions",
+    ] + _X86_MARCH_COPTS,
+    features = ["-use_header_modules"],
+    deps = [
+        ":weight_synchronizer_torch_mock",
+        "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@torch_tpu//shims/torch",
+        "@torch_tpu//shims/torch:torch_headers",
+        "@xla//xla/tsl/platform:statusor",
+    ],
+)
+
 py_test(
     name = "kv_cache_manager_test_py",
     srcs = ["kv_cache_manager_test.py"],
     main = "kv_cache_manager_test.py",
     tags = [
         "cpu:8",
-        "nobuilder",
         "notap",
         "requires-accel-hbm",
         "requires-ghostlite:8",
@@ -528,9 +656,7 @@ py_test(
         "@com_google_absl_py//absl/testing:parameterized",
         "@pypi//numpy",
         "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
-        "@torch_tpu//torch_tpu/_internal/execution_mode",
-        "@torch_tpu//torch_tpu/_internal/sync",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
@@ -541,20 +667,16 @@ py_test(
     main = "torch_raw_transfer_perf_test.py",
     tags = [
         "cpu:8",
-        "nobuilder",
-        "notap",
         "requires-accel-hbm",
         "requires-ghostlite:8",
         "requires-net:external",
     ],
     deps = [
         ":_torch_raw_transfer",
-        "//pyglib/contrib/g3_multiprocessing",
+        "@com_google_absl_py//absl/flags",
         "@com_google_absl_py//absl/testing:absltest",
-        "@com_google_absl_py//absl/testing:parameterized",
-        "@pypi//numpy",
         "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
@@ -565,26 +687,48 @@ py_test(
     main = "torch_raw_transfer_perf_test.py",
     tags = [
         "cpu:8",
-        "nobuilder",
-        "notap",
         "requires-accel-hbm",
         "requires-ghostfish:4",
         "requires-net:external",
     ],
     deps = [
         ":_torch_raw_transfer",
+        "@com_google_absl_py//absl/flags",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@torch_tpu//shims/torch:pytorch",
+        "@torch_tpu//src/torch_tpu",
+    ],
+)
+
+py_test(
+    name = "weight_synchronization_perf_gl",
+    timeout = "long",
+    srcs = ["weight_synchronization_perf_test.py"],
+    main = "weight_synchronization_perf_test.py",
+    tags = [
+        "cpu:8",
+        "notap",
+        "requires-accel-hbm",
+        "requires-ghostlite:8",
+        "requires-net:external",
+    ],
+    deps = [
         "//pyglib/contrib/g3_multiprocessing",
+        "//tpu_sync/api/torch:weight_synchronizer_torch_py",
+        "//tpu_sync/rpc:raiden_controller",
+        "//tpu_sync/rpc:raiden_service_py_pb2",
+        "@com_google_absl_py//absl/flags",
+        "@com_google_absl_py//absl/logging",
         "@com_google_absl_py//absl/testing:absltest",
         "@com_google_absl_py//absl/testing:parameterized",
         "@pypi//numpy",
         "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
 test_suite(
     name = "torch_raw_transfer_perf_test",
-    tags = ["nobuilder"],
     tests = [
         ":torch_raw_transfer_perf_test_gf",
         ":torch_raw_transfer_perf_test_gl",
@@ -598,19 +742,15 @@ py_test(
     main = "torch_raw_transfer_test.py",
     tags = [
         "cpu:8",
-        "nobuilder",
-        "notap",
         "requires-accel-hbm",
         "requires-ghostlite:8",
         "requires-net:external",
     ],
     deps = [
-        ":_torch_raw_transfer",
+        "//tpu_sync/api/torch:raw_transfer",
         "@com_google_absl_py//absl/testing:absltest",
-        "@com_google_absl_py//absl/testing:parameterized",
-        "@pypi//numpy",
         "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
@@ -621,25 +761,20 @@ py_test(
     main = "torch_raw_transfer_test.py",
     tags = [
         "cpu:8",
-        "nobuilder",
-        "notap",
         "requires-accel-hbm",
         "requires-ghostfish:4",
         "requires-net:external",
     ],
     deps = [
-        ":_torch_raw_transfer",
+        "//tpu_sync/api/torch:raw_transfer",
         "@com_google_absl_py//absl/testing:absltest",
-        "@com_google_absl_py//absl/testing:parameterized",
-        "@pypi//numpy",
         "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
 test_suite(
     name = "torch_raw_transfer_test_py",
-    tags = ["nobuilder"],
     tests = [
         ":torch_raw_transfer_test_gf",
         ":torch_raw_transfer_test_gl",

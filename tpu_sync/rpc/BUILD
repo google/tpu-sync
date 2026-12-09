@@ -38,25 +38,10 @@ cc_proto_library(
     deps = [":raiden_service_proto"],
 )
 
-cc_grpc_library(
-    name = "raiden_service_cc_grpc",
-    srcs = [":raiden_service_proto"],
-    generate_mocks = True,
-    visibility = ["//visibility:public"],
-    deps = [":raiden_service_cc_proto"],
-)
-
 py_proto_library(
     name = "raiden_service_py_pb2",
     visibility = ["//visibility:public"],
     deps = [":raiden_service_proto"],
-)
-
-py_grpc_library(
-    name = "raiden_service_py_pb2_grpc",
-    srcs = [":raiden_service_proto"],
-    visibility = ["//visibility:public"],
-    deps = [":raiden_service_py_pb2"],
 )
 
 proto_library(
@@ -75,6 +60,44 @@ cc_proto_library(
     name = "controller_service_cc_proto",
     visibility = ["//visibility:public"],
     deps = [":controller_service_proto"],
+)
+
+proto_library(
+    name = "weight_transfer_common_proto",
+    srcs = ["weight_transfer_common.proto"],
+)
+
+cc_proto_library(
+    name = "weight_transfer_common_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_common_proto"],
+)
+
+py_proto_library(
+    name = "weight_transfer_common_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_common_proto"],
+)
+
+proto_library(
+    name = "weight_transfer_worker_service_proto",
+    srcs = ["weight_transfer_worker_service.proto"],
+    deps = [
+        ":raiden_service_proto",
+        ":weight_transfer_common_proto",
+    ],
+)
+
+cc_proto_library(
+    name = "weight_transfer_worker_service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_worker_service_proto"],
+)
+
+py_proto_library(
+    name = "weight_transfer_worker_service_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_worker_service_proto"],
 )
 
 cc_proto_library(
@@ -107,6 +130,7 @@ py_library(
         ":coordination_py_pb2",
         ":coordination_py_pb2_grpc",
         "@com_github_grpc_grpc//src/python/grpcio/grpc:grpcio",
+        "@pypi//typing_extensions",  # buildcleaner: keep
     ],
 )
 
@@ -117,24 +141,21 @@ py_library(
         ":controller_service_py_pb2",
         ":raiden_service_py_pb2",
         "//tpu_sync/api:common",
+        "//tpu_sync/common/control_pipe:control_pipe_client",
         "//tpu_sync/kv_cache:nd_slice_math",
+        "//tpu_sync/weight_sync/manager:broadcast_engine",
+        "//tpu_sync/weight_sync/manager:controller_rpc_service",
+        "//tpu_sync/weight_sync/manager:controller_types",
+        "//tpu_sync/weight_sync/manager:job_entity",
+        "//tpu_sync/weight_sync/manager:reshard_planner",
         "@com_google_absl_py//absl/logging",
-    ],
-)
-
-py_test(
-    name = "raiden_controller_test",
-    srcs = ["raiden_controller_test.py"],
-    deps = [
-        ":raiden_controller",
-        ":raiden_service_py_pb2",
-        "@com_google_absl_py//absl/testing:absltest",
     ],
 )
 
 py_test(
     name = "coordination_helper_test",
     srcs = ["coordination_helper_test.py"],
+    tags = ["no_oss"],
     deps = [
         ":coordination_helper",
         "@com_google_absl_py//absl/testing:absltest",
@@ -158,6 +179,7 @@ cc_library(
 cc_test(
     name = "coordination_client_test",
     srcs = ["coordination_client_test.cc"],
+    tags = ["no_oss"],
     deps = [
         ":coordination_cc_grpc",
         ":coordination_cc_proto",

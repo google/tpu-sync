@@ -16,26 +16,30 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "absl/log/log.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "c10/core/Device.h"
 #include "torch/headeronly/core/DeviceType.h"
-#include "torch_tpu/csrc/eager/device_buffer.h"
+#include "csrc/api/tensor_buffer.h"
 #include "xla/future.h"
 #include "xla/layout.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "tpu_sync/core/host_memory_allocator.h"
+#include "tpu_sync/core/raw_dma_pacer.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/utils.h"
 #include "tpu_sync/frameworks/torch/torch_tpu_utils.h"
@@ -45,6 +49,7 @@ namespace {
 
 using TensorList = std::vector<at::Tensor>;
 
+using ::tpu_raiden::torch::FoldedViews;
 using ::tpu_raiden::torch::UnpackTorchTensor;
 
 void DeleteHostBufferAllocation(void* ctx) {
@@ -148,6 +153,17 @@ T ValueOrThrow(absl::string_view context, absl::StatusOr<T> value_or) {
   return std::move(value_or).value();
 }
 
+// A rejected chunk spec is a caller error, so it is raised as
+// std::invalid_argument (ValueError in Python) rather than through
+// ValueOrThrow, which raises std::runtime_error.
+std::vector<tpu_raiden::RawCopyChunk> ChunksOrThrowInvalidArgument(
+    absl::StatusOr<std::vector<tpu_raiden::RawCopyChunk>> chunks_or) {
+  if (!chunks_or.ok()) {
+    throw std::invalid_argument(std::string(chunks_or.status().message()));
+  }
+  return std::move(chunks_or).value();
+}
+
 void ValidateCpuTensor(const at::Tensor& tensor, absl::string_view role) {
   if (!tensor.device().is_cpu()) {
     throw std::invalid_argument(absl::StrCat(role, " must be a CPU tensor"));
@@ -155,11 +171,48 @@ void ValidateCpuTensor(const at::Tensor& tensor, absl::string_view role) {
   if (!tensor.is_contiguous()) {
     throw std::invalid_argument(absl::StrCat(role, " must be contiguous"));
   }
+  // Raw DMA against pageable host memory silently degrades to staged copies
+  // inside libtpu, so surface unpinned buffers instead of quietly losing an
+  // order of magnitude of bandwidth. is_pinned() consults the active
+  // accelerator's pinned-memory hooks; a backend that cannot answer counts as
+  // unknown and stays quiet.
+  bool known_unpinned = false;
+  try {
+    known_unpinned = !tensor.is_pinned();
+  } catch (const std::exception&) {
+    // No accelerator hooks registered (e.g. torch_tpu not loaded).
+  }
+  if (known_unpinned) {
+    static const bool require_pinned = [] {
+      const char* v = std::getenv("TPU_RAIDEN_RAW_REQUIRE_PINNED_HOST");
+      return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (require_pinned) {
+      throw std::invalid_argument(absl::StrCat(
+          role,
+          " tensor is not pinned host memory and "
+          "TPU_RAIDEN_RAW_REQUIRE_PINNED_HOST is set; allocate it with "
+          "pin_memory=True or use RawHostBuffer."));
+    }
+    LOG_FIRST_N(WARNING, 4)
+        << role
+        << " tensor is not pinned host memory; the raw copy will fall back "
+           "to staged unpinned transfers. Allocate it with pin_memory=True "
+           "or use RawHostBuffer (set TPU_RAIDEN_RAW_REQUIRE_PINNED_HOST=1 "
+           "to make this an error).";
+  }
 }
 
+// The raw PJRT copy API does not chain on buffer readiness, so wait for the
+// producing computation to commit the buffer before issuing DMA against it.
 void AwaitReady(xla::PjRtBuffer* buffer, absl::string_view role) {
-  (void)buffer;
-  (void)role;
+  if (buffer == nullptr) {
+    return;
+  }
+  absl::Status status = buffer->GetReadyFuture().Await();
+  if (!status.ok()) {
+    ThrowStatus(absl::StrCat(role, " buffer failed to become ready"), status);
+  }
 }
 
 // Raw transfer addresses the device buffer as a flat array of equal-size
@@ -188,7 +241,6 @@ void ValidateMajorDimLayout(const RaidenBufferHandle& buffer,
                      "the "
                      "outermost, physically contiguous dimension."));
   }
-  const int64_t slice = GetMajorSliceByteSize(shape);
   // Fallback to buffer->GetOnDeviceSizeInBytes() if available, but for now we
   // might not have it easily without deprecated buffer pointer if it's not
   // cached in handle.
@@ -200,6 +252,7 @@ void ValidateMajorDimLayout(const RaidenBufferHandle& buffer,
                 absl::StrCat(role, " physical buffer size for layout check"),
                 buffer.buffer->GetOnDeviceSizeInBytes())
           : xla::ShapeUtil::ByteSizeOf(shape);  // Fallback
+  const int64_t slice = GetMajorSliceByteSize(shape, physical_size);
 
   if (slice <= 0 || physical_size % slice != 0) {
     throw std::invalid_argument(
@@ -208,6 +261,25 @@ void ValidateMajorDimLayout(const RaidenBufferHandle& buffer,
                      "major-dimension "
                      "slice size; the block-layout assumption does not hold."));
   }
+}
+
+// Everything a copy must keep alive until its last DMA piece completes: the
+// pacer may issue pieces after the caller has dropped the returned future.
+struct CopyKeepAlive {
+  std::vector<at::Tensor> tensors;
+  std::shared_ptr<torch_tpu::TensorBufferHandle> buffer_ref;
+};
+
+std::shared_ptr<CopyKeepAlive> MakeCopyKeepAlive(
+    const at::Tensor& a, const at::Tensor& b,
+    std::optional<torch_tpu::TensorBufferHandle>& ref) {
+  auto keep_alive = std::make_shared<CopyKeepAlive>();
+  keep_alive->tensors = {a, b};
+  if (ref) {
+    keep_alive->buffer_ref =
+        std::make_shared<torch_tpu::TensorBufferHandle>(std::move(*ref));
+  }
+  return keep_alive;
 }
 
 PjRtCopyFuture IssueD2HCopy(const RaidenBufferHandle& src_buffer,
@@ -225,26 +297,39 @@ PjRtCopyFuture IssueD2HCopy(const RaidenBufferHandle& src_buffer,
           ? ValueOrThrow("Failed to get source physical buffer size",
                          src_buffer.buffer->GetOnDeviceSizeInBytes())
           : xla::ShapeUtil::ByteSizeOf(src_buffer.shape);
-  const int64_t slice_byte_size = GetMajorSliceByteSize(src_buffer.shape);
+  const int64_t slice_byte_size =
+      GetMajorSliceByteSize(src_buffer.shape, physical_size);
 
   if (is_partial) {
     tpu_raiden::ValidatePartialAlignment(src_buffer.shape, slice_byte_size);
   }
 
   std::vector<tpu_raiden::RawCopyChunk> chunks =
-      tpu_raiden::ComputeAndValidateChunks(
+      ChunksOrThrowInvalidArgument(tpu_raiden::ComputeAndValidateChunks(
           slice_byte_size, physical_size, dst_size, is_partial,
           src_offsets_major_dim, dst_offsets_major_dim, copy_sizes_major_dim,
-          /*is_d2h=*/true);
+          /*is_d2h=*/true));
 
-  std::vector<xla::Future<>> futures;
-  futures.reserve(chunks.size());
+  // Raw DMA is paced so it cannot park ahead of the TensorCore's program
+  // launches for long; see raw_dma_pacer.h.
+  auto handle = std::make_shared<const RaidenBufferHandle>(src_buffer);
+  std::vector<RawDmaCopy> copies;
+  copies.reserve(chunks.size());
   for (const auto& chunk : chunks) {
-    futures.push_back(src_buffer.CopyRawDeviceToHost(
-        dst_data + chunk.dst_offset, chunk.src_offset, chunk.size_bytes));
+    uint8_t* dst = dst_data + chunk.dst_offset;
+    const int64_t src_offset = chunk.src_offset;
+    copies.push_back(
+        RawDmaCopy{[handle, dst, src_offset](int64_t offset, int64_t size) {
+                     return handle->CopyRawDeviceToHost(
+                         dst + offset, src_offset + offset, size);
+                   },
+                   chunk.size_bytes});
   }
+  RawDmaPacer* const pacer = ValueOrThrow(
+      "Invalid raw DMA pacing configuration", RawDmaPacer::Global());
+  xla::Future<> done = pacer->Submit(std::move(copies), user_hold);
   return PjRtCopyFuture(
-      xla::JoinFutures(absl::MakeSpan(futures)),
+      std::move(done),
       {BufferHolder{src_buffer.c_hold, src_buffer.common_hold,
                     /*ext_hold=*/nullptr, std::move(user_hold)}});
 }
@@ -264,26 +349,38 @@ PjRtCopyFuture IssueH2DCopy(const uint8_t* src_data, size_t src_size,
           ? ValueOrThrow("Failed to get destination physical buffer size",
                          dst_buffer.buffer->GetOnDeviceSizeInBytes())
           : xla::ShapeUtil::ByteSizeOf(dst_buffer.shape);
-  const int64_t slice_byte_size = GetMajorSliceByteSize(dst_buffer.shape);
+  const int64_t slice_byte_size =
+      GetMajorSliceByteSize(dst_buffer.shape, physical_size);
 
   if (is_partial) {
     tpu_raiden::ValidatePartialAlignment(dst_buffer.shape, slice_byte_size);
   }
 
   std::vector<tpu_raiden::RawCopyChunk> chunks =
-      tpu_raiden::ComputeAndValidateChunks(
+      ChunksOrThrowInvalidArgument(tpu_raiden::ComputeAndValidateChunks(
           slice_byte_size, physical_size, src_size, is_partial,
           src_offsets_major_dim, dst_offsets_major_dim, copy_sizes_major_dim,
-          /*is_d2h=*/false);
+          /*is_d2h=*/false));
 
-  std::vector<xla::Future<>> futures;
-  futures.reserve(chunks.size());
+  // See IssueD2HCopy: raw DMA goes through the process-wide pacer.
+  auto handle = std::make_shared<const RaidenBufferHandle>(dst_buffer);
+  std::vector<RawDmaCopy> copies;
+  copies.reserve(chunks.size());
   for (const auto& chunk : chunks) {
-    futures.push_back(dst_buffer.CopyRawHostToDevice(
-        src_data + chunk.src_offset, chunk.dst_offset, chunk.size_bytes));
+    const uint8_t* src = src_data + chunk.src_offset;
+    const int64_t dst_offset = chunk.dst_offset;
+    copies.push_back(
+        RawDmaCopy{[handle, src, dst_offset](int64_t offset, int64_t size) {
+                     return handle->CopyRawHostToDevice(
+                         src + offset, dst_offset + offset, size);
+                   },
+                   chunk.size_bytes});
   }
+  RawDmaPacer* const pacer = ValueOrThrow(
+      "Invalid raw DMA pacing configuration", RawDmaPacer::Global());
+  xla::Future<> done = pacer->Submit(std::move(copies), user_hold);
   return PjRtCopyFuture(
-      xla::JoinFutures(absl::MakeSpan(futures)),
+      std::move(done),
       {BufferHolder{dst_buffer.c_hold, dst_buffer.common_hold,
                     /*ext_hold=*/nullptr, std::move(user_hold)}});
 }
@@ -293,7 +390,8 @@ PjRtCopyFuture TransferD2HBatchAsync(
     const TensorList& src_arrs, const TensorList& dst_arrs,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim) {
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock) {
   if (src_arrs.size() != dst_arrs.size()) {
     throw std::invalid_argument("Lengths of src_arrs and dst_arrs must match");
   }
@@ -303,33 +401,46 @@ PjRtCopyFuture TransferD2HBatchAsync(
   futures.reserve(src_arrs.size());
   for (size_t i = 0; i < src_arrs.size(); ++i) {
     ValidateCpuTensor(dst_arrs[i], "Destination");
-    auto unpacked = UnpackTorchTensor(src_arrs[i]);
+    // Rejects folded views: the major-dimension offsets address the base
+    // buffer's leading dimension.
+    auto unpacked = UnpackTorchTensor(src_arrs[i], unsafe_skip_buffer_lock,
+                                      FoldedViews::kReject);
+    AwaitReady(unpacked.buffer.buffer, "Source");
     const RaidenBufferHandle& src_buffer = unpacked.buffer;
 
-    auto torch_holds = std::make_shared<std::vector<at::Tensor>>();
-    torch_holds->push_back(src_arrs[i]);
-    torch_holds->push_back(dst_arrs[i]);
-
-    auto fut = IssueD2HCopy(
+    // Keeps both tensors and the base storage buffer alive until the copy is
+    // done.
+    auto keep_alive = MakeCopyKeepAlive(src_arrs[i], dst_arrs[i], unpacked.ref);
+    futures.push_back(IssueD2HCopy(
         src_buffer, reinterpret_cast<uint8_t*>(dst_arrs[i].data_ptr()),
         dst_arrs[i].nbytes(), src_offsets_major_dim, dst_offsets_major_dim,
-        copy_sizes_major_dim, std::move(torch_holds));
-    // Keep the materialized (possibly view) buffer alive until the copy is
-    // done.
-    if (unpacked.ref) {
-      fut.AddKeepAlive(std::make_shared<torch_tpu::DeviceBufferRef>(
-          std::move(*unpacked.ref)));
-    }
-    futures.push_back(std::move(fut));
+        copy_sizes_major_dim, std::move(keep_alive)));
   }
   return JoinPjRtCopyFutures(absl::MakeSpan(futures));
+}
+
+int64_t MajorSliceBytes(const at::Tensor& tpu_tensor,
+                        bool unsafe_skip_buffer_lock) {
+  // Rejects folded views, like the transfers whose major-dimension units this
+  // reports: the slice below is one of the base buffer's leading dimension.
+  auto unpacked = UnpackTorchTensor(tpu_tensor, unsafe_skip_buffer_lock,
+                                    FoldedViews::kReject);
+  AwaitReady(unpacked.buffer.buffer, "Tensor");
+  const RaidenBufferHandle& buffer = unpacked.buffer;
+  ValidateMajorDimLayout(buffer, "Tensor");
+  const int64_t physical_size =
+      buffer.buffer ? ValueOrThrow("Failed to get physical buffer size",
+                                   buffer.buffer->GetOnDeviceSizeInBytes())
+                    : xla::ShapeUtil::ByteSizeOf(buffer.shape);
+  return GetMajorSliceByteSize(buffer.shape, physical_size);
 }
 
 PjRtCopyFuture TransferH2DBatchAsync(
     const TensorList& src_arrs, const TensorList& dst_arrs,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim) {
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock) {
   if (src_arrs.size() != dst_arrs.size()) {
     throw std::invalid_argument("Lengths of src_arrs and dst_arrs must match");
   }
@@ -339,24 +450,20 @@ PjRtCopyFuture TransferH2DBatchAsync(
   futures.reserve(src_arrs.size());
   for (size_t i = 0; i < src_arrs.size(); ++i) {
     ValidateCpuTensor(src_arrs[i], "Source");
-    auto unpacked = UnpackTorchTensor(dst_arrs[i]);
+    auto unpacked = UnpackTorchTensor(dst_arrs[i], unsafe_skip_buffer_lock,
+                                      FoldedViews::kReject);
+    // The destination buffer's ready future signals that it is safe to write
+    // into (allocation defined, no pending producer).
+    AwaitReady(unpacked.buffer.buffer, "Destination");
     const RaidenBufferHandle& dst_buffer = unpacked.buffer;
 
-    auto torch_holds = std::make_shared<std::vector<at::Tensor>>();
-    torch_holds->push_back(src_arrs[i]);
-    torch_holds->push_back(dst_arrs[i]);
-
-    auto fut = IssueH2DCopy(
+    // Keeps both tensors and the base storage buffer alive until the copy is
+    // done.
+    auto keep_alive = MakeCopyKeepAlive(src_arrs[i], dst_arrs[i], unpacked.ref);
+    futures.push_back(IssueH2DCopy(
         reinterpret_cast<const uint8_t*>(src_arrs[i].data_ptr()),
         src_arrs[i].nbytes(), dst_buffer, src_offsets_major_dim,
-        dst_offsets_major_dim, copy_sizes_major_dim, std::move(torch_holds));
-    // Keep the materialized (possibly view) buffer alive until the copy is
-    // done.
-    if (unpacked.ref) {
-      fut.AddKeepAlive(std::make_shared<torch_tpu::DeviceBufferRef>(
-          std::move(*unpacked.ref)));
-    }
-    futures.push_back(std::move(fut));
+        dst_offsets_major_dim, copy_sizes_major_dim, std::move(keep_alive)));
   }
   return JoinPjRtCopyFutures(absl::MakeSpan(futures));
 }
@@ -365,18 +472,22 @@ PjRtCopyFuture TransferD2HAsync(
     const at::Tensor& src_arr, const at::Tensor& dst_arr,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim) {
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock) {
   return TransferD2HBatchAsync({src_arr}, {dst_arr}, src_offsets_major_dim,
-                               dst_offsets_major_dim, copy_sizes_major_dim);
+                               dst_offsets_major_dim, copy_sizes_major_dim,
+                               unsafe_skip_buffer_lock);
 }
 
 PjRtCopyFuture TransferH2DAsync(
     const at::Tensor& src_arr, const at::Tensor& dst_arr,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim) {
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock) {
   return TransferH2DBatchAsync({src_arr}, {dst_arr}, src_offsets_major_dim,
-                               dst_offsets_major_dim, copy_sizes_major_dim);
+                               dst_offsets_major_dim, copy_sizes_major_dim,
+                               unsafe_skip_buffer_lock);
 }
 
 PreparedTorchRawTransfer::PreparedTorchRawTransfer(
@@ -386,7 +497,9 @@ PreparedTorchRawTransfer::PreparedTorchRawTransfer(
   if (!host_buffer_) {
     throw std::invalid_argument("host_buffer must not be None");
   }
-  auto unpacked = UnpackTorchTensor(tpu_tensor, unsafe_skip_buffer_lock);
+  auto unpacked = UnpackTorchTensor(tpu_tensor, unsafe_skip_buffer_lock,
+                                    FoldedViews::kReject);
+  AwaitReady(unpacked.buffer.buffer, "TPU tensor");
   buffer_ = std::move(unpacked.buffer);
   buffer_ref_ = std::move(unpacked.ref);  // keep the materialized buffer alive
   host_buffer_->EnsureBoundToDevice(buffer_.device);
@@ -409,21 +522,41 @@ std::shared_ptr<RawHostBuffer> PreparedTorchRawTransfer::HostBuffer() const {
 }
 
 PjRtCopyFuture PreparedTorchRawTransfer::D2HAsync() {
-  xla::Future<> copy_future = buffer_.CopyRawDeviceToHost(
-      host_buffer_->MutableData(), 0, physical_size_);
-  return PjRtCopyFuture(
-      std::move(copy_future),
-      {BufferHolder{buffer_.c_hold, buffer_.common_hold, /*ext_hold=*/nullptr,
-                    shared_from_this()}});
+  auto self = shared_from_this();
+  RawDmaPacer* const pacer = ValueOrThrow(
+      "Invalid raw DMA pacing configuration", RawDmaPacer::Global());
+  xla::Future<> copy_future =
+      pacer->Submit({RawDmaCopy{[self](int64_t offset, int64_t size) {
+                                  return self->buffer_.CopyRawDeviceToHost(
+                                      static_cast<uint8_t*>(
+                                          self->host_buffer_->MutableData()) +
+                                          offset,
+                                      offset, size);
+                                },
+                                static_cast<int64_t>(physical_size_)}},
+                    self);
+  return PjRtCopyFuture(std::move(copy_future),
+                        {BufferHolder{buffer_.c_hold, buffer_.common_hold,
+                                      /*ext_hold=*/nullptr, std::move(self)}});
 }
 
 PjRtCopyFuture PreparedTorchRawTransfer::H2DAsync() {
+  auto self = shared_from_this();
+  RawDmaPacer* const pacer = ValueOrThrow(
+      "Invalid raw DMA pacing configuration", RawDmaPacer::Global());
   xla::Future<> copy_future =
-      buffer_.CopyRawHostToDevice(host_buffer_->Data(), 0, physical_size_);
-  return PjRtCopyFuture(
-      std::move(copy_future),
-      {BufferHolder{buffer_.c_hold, buffer_.common_hold, /*ext_hold=*/nullptr,
-                    shared_from_this()}});
+      pacer->Submit({RawDmaCopy{[self](int64_t offset, int64_t size) {
+                                  return self->buffer_.CopyRawHostToDevice(
+                                      static_cast<const uint8_t*>(
+                                          self->host_buffer_->Data()) +
+                                          offset,
+                                      offset, size);
+                                },
+                                static_cast<int64_t>(physical_size_)}},
+                    self);
+  return PjRtCopyFuture(std::move(copy_future),
+                        {BufferHolder{buffer_.c_hold, buffer_.common_hold,
+                                      /*ext_hold=*/nullptr, std::move(self)}});
 }
 
 void PreparedTorchRawTransfer::D2H() {

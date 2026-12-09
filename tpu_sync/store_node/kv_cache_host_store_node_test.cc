@@ -23,7 +23,10 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/base/log_severity.h"
+#include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/time.h"
@@ -32,11 +35,12 @@
 #include "grpcpp/security/server_credentials.h"
 #include "grpcpp/server.h"
 #include "grpcpp/server_builder.h"
+#include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
 #include "tpu_sync/common/raiden_id.h"
-#include "tpu_sync/kv_cache/global_registry/global_registry.pb.h"
-#include "tpu_sync/kv_cache/global_registry/global_registry_client.h"
-#include "tpu_sync/kv_cache/global_registry/global_registry_server.h"
-#include "tpu_sync/kv_cache/global_registry/test_util.h"
+#include "tpu_sync/kv_cache_offload/global_registry/global_registry.pb.h"
+#include "tpu_sync/kv_cache_offload/global_registry/global_registry_client.h"
+#include "tpu_sync/kv_cache_offload/global_registry/global_registry_server.h"
+#include "tpu_sync/kv_cache_offload/global_registry/test_util.h"
 #include "tpu_sync/store_node/grs_kv_transfer_spec_source.h"
 #include "tpu_sync/store_node/kv_transfer_spec_source.h"
 
@@ -44,6 +48,7 @@ namespace tpu_raiden {
 namespace store_node {
 namespace {
 
+using ::testing::_;
 using ::testing::HasSubstr;
 using ::testing::UnorderedElementsAre;
 
@@ -77,6 +82,16 @@ KVTransferSpec TestSpec() {
                         /*num_kv_shards=*/1, /*num_workers=*/1};
 }
 
+// Two workers whose block arrays differ, as pipeline stages holding different
+// layers register: worker 0 has 256 bytes, worker 1 has 256 + 128.
+KVTransferSpec PerWorkerTestSpec() {
+  KVTransferSpec spec;
+  spec.worker_block_array_bytes = {{256}, {256, 128}};
+  spec.num_kv_shards = 1;
+  spec.num_workers = 2;
+  return spec;
+}
+
 KVCacheHostStoreNode::Options FastPollOptions() {
   KVCacheHostStoreNode::Options options;
   options.spec_poll_initial = absl::Milliseconds(1);
@@ -94,6 +109,22 @@ TEST(ValidateSpecTest, RejectsEmptyOrZeroQuantities) {
       ValidateSpec(KVTransferSpec{{256, 0}, 1, 1})));
   EXPECT_TRUE(absl::IsInvalidArgument(
       ValidateSpec(KVTransferSpec{{256, 256}, 1, 0})));
+}
+
+TEST(ValidateSpecTest, ChecksPerWorkerGeometry) {
+  ABSL_EXPECT_OK(ValidateSpec(PerWorkerTestSpec()));
+  KVTransferSpec both = PerWorkerTestSpec();
+  both.block_array_bytes = {256};
+  EXPECT_TRUE(absl::IsInvalidArgument(ValidateSpec(both)));
+  KVTransferSpec too_few = PerWorkerTestSpec();
+  too_few.worker_block_array_bytes.pop_back();
+  EXPECT_TRUE(absl::IsInvalidArgument(ValidateSpec(too_few)));
+  KVTransferSpec empty_worker = PerWorkerTestSpec();
+  empty_worker.worker_block_array_bytes[1].clear();
+  EXPECT_TRUE(absl::IsInvalidArgument(ValidateSpec(empty_worker)));
+  KVTransferSpec zero_bytes = PerWorkerTestSpec();
+  zero_bytes.worker_block_array_bytes[1][1] = 0;
+  EXPECT_TRUE(absl::IsInvalidArgument(ValidateSpec(zero_bytes)));
 }
 
 TEST(WaitForSpecTest, RetriesNotFoundUntilPublished) {
@@ -159,6 +190,41 @@ TEST(NumBlocksForBudgetTest, RejectsBudgetBelowOneBlock) {
       KVCacheHostStoreNode::NumBlocksForBudget(511, TestSpec());
   EXPECT_TRUE(absl::IsInvalidArgument(blocks.status()));
   EXPECT_THAT(blocks.status().message(), HasSubstr("single block"));
+}
+
+TEST(NumBlocksForBudgetTest, ChargesEachWorkerItsOwnArrays) {
+  // One block of PerWorkerTestSpec() is 256 + (256 + 128) = 640 bytes, not
+  // 2 workers x the widest worker's 384.
+  EXPECT_THAT(
+      KVCacheHostStoreNode::NumBlocksForBudget(640 * 4, PerWorkerTestSpec()),
+      ::absl_testing::IsOkAndHolds(4u));
+}
+
+TEST(NumBlocksForBudgetTest, RejectsBlockSizesThatOverflow) {
+  // The per-worker sum wraps to 0 in 64 bits.
+  KVTransferSpec per_worker;
+  per_worker.worker_block_array_bytes = {
+      {uint64_t{1} << 63}, {uint64_t{1} << 62, uint64_t{1} << 62}};
+  per_worker.num_kv_shards = 1;
+  per_worker.num_workers = 2;
+  EXPECT_THAT(KVCacheHostStoreNode::NumBlocksForBudget(1 << 20, per_worker),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("overflows")));
+
+  // The sum fits, but not times num_kv_shards.
+  KVTransferSpec shards = per_worker;
+  shards.worker_block_array_bytes = {{uint64_t{1} << 62}, {uint64_t{1} << 61}};
+  shards.num_kv_shards = 4;
+  EXPECT_THAT(KVCacheHostStoreNode::NumBlocksForBudget(1 << 20, shards),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("overflows")));
+
+  // A uniform spec multiplies by num_workers instead of looping over them.
+  KVTransferSpec uniform{/*block_array_bytes=*/{uint64_t{1} << 40},
+                         /*num_kv_shards=*/1, /*num_workers=*/1 << 30};
+  EXPECT_THAT(KVCacheHostStoreNode::NumBlocksForBudget(1 << 20, uniform),
+              ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr("overflows")));
 }
 
 TEST(NumBlocksForBudgetTest, ChargesEveryWorkersPool) {
@@ -293,6 +359,23 @@ TEST_F(KVCacheHostStoreNodeBootTest, MirrorsSpecWorkerTopology) {
             workers[1].raiden_transfer_endpoints[0].endpoint);
 }
 
+TEST_F(KVCacheHostStoreNodeBootTest, GivesEachWorkerItsOwnBlockArrays) {
+  StaticKVTransferSpecSource source(PerWorkerTestSpec());
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<KVCacheHostStoreNode> node,
+                       KVCacheHostStoreNode::Create(BootOptions(), &source));
+
+  // 8 * 512 bytes of budget at 640 bytes a block (padded, 768: 5 blocks).
+  EXPECT_EQ(node->num_host_blocks(), 6u);
+  ASSERT_EQ(node->managers().size(), 2u);
+  const auto* worker0 = node->managers()[0]->base();
+  const auto* worker1 = node->managers()[1]->base();
+  ASSERT_EQ(worker0->num_block_arrays(), 1u);
+  EXPECT_EQ(worker0->block_bytes(0), 256u);
+  ASSERT_EQ(worker1->num_block_arrays(), 2u);
+  EXPECT_EQ(worker1->block_bytes(0), 256u);
+  EXPECT_EQ(worker1->block_bytes(1), 128u);
+}
+
 TEST_F(KVCacheHostStoreNodeBootTest, BootsServesAndPublishesWithRegistry) {
   auto registry_server =
       kv_cache::global_registry::CreateTestGlobalRegistryServer();
@@ -337,13 +420,39 @@ TEST_F(KVCacheHostStoreNodeBootTest, BootsServesAndPublishesWithRegistry) {
             (*node)->store_server_address());
 }
 
+TEST_F(KVCacheHostStoreNodeBootTest,
+       BootsWithStoreMonitorDisabledAndWarnsEvictSweepDisabled) {
+  auto registry_server =
+      kv_cache::global_registry::CreateTestGlobalRegistryServer();
+
+  KVCacheHostStoreNode::Options options = BootOptions();
+  options.global_registry_address = registry_server->server_address;
+  options.kv_pool_group = "prefill_pool";
+  options.enable_store_monitor = false;
+  options.enable_evict_sweep = true;
+
+  absl::ScopedMockLog log;
+  EXPECT_CALL(
+      log, Log(absl::LogSeverity::kWarning, _,
+               HasSubstr("Evict sweep disabled: it runs on the store monitor")))
+      .Times(1);
+  log.StartCapturingLogs();
+
+  StaticKVTransferSpecSource source(TestSpec());
+  TF_ASSERT_OK_AND_ASSIGN(auto node,
+                          KVCacheHostStoreNode::Create(options, &source));
+  EXPECT_EQ(node->num_host_blocks(), 8u);
+  EXPECT_NE(node->store(), nullptr);
+}
+
 TEST_F(KVCacheHostStoreNodeBootTest, BootsFromGrsPublishedSpec) {
   auto service =
       std::make_unique<kv_cache::global_registry::GlobalRegistryServiceImpl>();
   grpc::ServerBuilder builder;
   int port = 0;
-  builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(),
-                           &port);
+  builder.AddListeningPort(
+      "localhost:0", kv_cache::global_registry::CreateTestServerCredentials(),
+      &port);
   builder.RegisterService(service.get());
   std::unique_ptr<grpc::Server> registry_server = builder.BuildAndStart();
   ASSERT_NE(registry_server, nullptr);
@@ -352,8 +461,9 @@ TEST_F(KVCacheHostStoreNodeBootTest, BootsFromGrsPublishedSpec) {
   // A serving host publishes the spec; the node then boots entirely from
   // the registry, no static spec anywhere.
   kv_cache::global_registry::GlobalRegistryClient registry_client(
-      grpc::CreateChannel(registry_address,
-                          grpc::InsecureChannelCredentials()));
+      grpc::CreateChannel(
+          registry_address,
+          kv_cache::global_registry::CreateTestClientCredentials()));
   kv_cache::global_registry::KVTransferSpec published;
   published.add_block_arrays()->set_block_bytes(256);
   published.add_block_arrays()->set_block_bytes(256);

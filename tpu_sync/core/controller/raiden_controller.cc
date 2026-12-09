@@ -35,6 +35,7 @@
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -49,12 +50,12 @@
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/support/status.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/trace.h"
 #include "tpu_sync/core/buffer.h"
 #include "tpu_sync/core/controller/controller_server.h"
 #include "tpu_sync/core/controller/worker_registry.h"
 #include "tpu_sync/core/controller/worker_service_client.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
-#include "tpu_sync/core/status_macros.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/proto/controller_service.grpc.pb.h"
 #include "tpu_sync/proto/controller_service.pb.h"
@@ -282,6 +283,7 @@ RaidenController::RaidenController(const ::tpu_sync::rpc::RaidenIdProto& unit,
       num_shards_(num_shards),
       shard_size_bytes_(shard_size_bytes),
       num_total_blocks_(num_blocks),
+      total_blocks_(num_blocks),
       preprovision_worker_buffers_(preprovision_worker_buffers),
       worker_registry_(std::make_shared<core::controller::WorkerRegistry>()),
       block_manager_(
@@ -416,8 +418,8 @@ RaidenController::Allocate(int num_blocks) {
         "that Physical/BufferProto mode is unavailable when the controller "
         "was built with preprovision_worker_buffers=false");
   }
-  ASSIGN_OR_RETURN(std::vector<int> block_ids,
-                   block_manager_->Allocate(num_blocks, /*lock=*/true));
+  ABSL_ASSIGN_OR_RETURN(std::vector<int> block_ids,
+                        block_manager_->Allocate(num_blocks, /*lock=*/true));
   std::vector<::tpu_sync::proto::BufferProto> result;
   result.reserve(num_blocks);
   for (int block_id : block_ids) {
@@ -428,8 +430,8 @@ RaidenController::Allocate(int num_blocks) {
 
 absl::StatusOr<std::vector<Buffer>> RaidenController::AllocateBuffers(
     int num_blocks) {
-  ASSIGN_OR_RETURN(std::vector<::tpu_sync::proto::BufferProto> protos,
-                   Allocate(num_blocks));
+  ABSL_ASSIGN_OR_RETURN(std::vector<::tpu_sync::proto::BufferProto> protos,
+                        Allocate(num_blocks));
   std::vector<Buffer> buffers;
   buffers.reserve(protos.size());
   for (const auto& proto : protos) {
@@ -471,6 +473,11 @@ absl::Status RaidenController::AllocateTargetBlockIds(
     absl::Span<const int> block_ids) {
   absl::MutexLock lock(mutex_);
   return block_manager_->AllocateTarget(block_ids);
+}
+
+int RaidenController::num_free_blocks() const {
+  absl::ReaderMutexLock lock(mutex_);
+  return block_manager_->num_free_blocks();
 }
 
 absl::Status RaidenController::DeallocateBuffers(
@@ -544,6 +551,10 @@ tsl::Future<> RaidenController::TransferBuffers(
     absl::Span<const Buffer> dst_buffers,
     absl::Span<const Buffer> staging_host_buffers,
     absl::Span<const int64_t> copy_sizes) {
+  RAIDEN_TRACE_FN("RaidenCtrl::TransferBuffers", [&]() {
+    return absl::StrCat("src_buffers=", src_buffers.size(),
+                        " dst_buffers=", dst_buffers.size());
+  });
   auto request_or = BuildTransferBuffersRequest(
       src_buffers, dst_buffers, staging_host_buffers, copy_sizes);
   if (!request_or.ok()) {
@@ -569,6 +580,10 @@ tsl::Future<> RaidenController::TransferBuffers(
     absl::Span<const Buffer> src_buffers, absl::Span<const Buffer> dst_buffers,
     absl::Span<const Buffer> staging_host_buffers,
     absl::Span<const int64_t> copy_sizes) {
+  RAIDEN_TRACE_FN("RaidenCtrl::TransferBuffers", [&]() {
+    return absl::StrCat("src_buffers=", src_buffers.size(),
+                        " dst_buffers=", dst_buffers.size());
+  });
   if (src_buffers.empty() || src_buffers.size() != dst_buffers.size()) {
     return tsl::Future<>(absl::InvalidArgumentError(
         "Source and destination buffers must have the same non-zero length"));
@@ -601,9 +616,7 @@ tsl::Future<> RaidenController::TransferBuffers(
   }
   bool is_remote = is_src_remote || is_dst_remote;
 
-  std::optional<std::vector<int>> auto_allocated_staging_ids;
-  std::vector<Buffer> local_staging_buffers;
-  absl::Span<const Buffer> request_staging = staging_host_buffers;
+  bool needs_auto_staging = false;
 
   if (is_remote) {
     bool src_is_hbm =
@@ -627,26 +640,17 @@ tsl::Future<> RaidenController::TransferBuffers(
     bool remote_host_staging_required =
         (is_src_remote && src_is_hbm) || (is_dst_remote && dst_is_hbm);
 
-    if (local_host_staging_required && request_staging.empty()) {
-      // 3a. Safeguard logic: Auto-allocating local staging blocks.
-      //     If local staging blocks are required but none were explicitly
-      //     provided, we can safely auto-allocate them from the controller's
-      //     pool because this controller manages the local resources.
-      auto host_blocks_or = this->AllocateBlockIds(src_buffers.size());
-      if (!host_blocks_or.ok()) {
-        return tsl::Future<>(host_blocks_or.status());
-      }
-      auto_allocated_staging_ids = *host_blocks_or;
-      local_staging_buffers.reserve(auto_allocated_staging_ids->size());
-      for (int id : *auto_allocated_staging_ids) {
-        local_staging_buffers.emplace_back(id, std::vector<BufferShard>{},
-                                           std::nullopt,
-                                           ::tpu_sync::rpc::MEMORY_TYPE_DRAM);
-      }
-      request_staging = local_staging_buffers;
-    }
+    // 3a. Safeguard logic: Auto-allocating local staging blocks.
+    //     If local staging blocks are required but none were explicitly
+    //     provided, we can safely auto-allocate them from the controller's
+    //     pool because this controller manages the local resources. The
+    //     allocation itself is deferred until every worker has been matched
+    //     (step 5), so that no validation failure below can leak the blocks.
+    needs_auto_staging =
+        local_host_staging_required && staging_host_buffers.empty();
 
-    if (remote_host_staging_required && request_staging.empty()) {
+    if (remote_host_staging_required && staging_host_buffers.empty() &&
+        !needs_auto_staging) {
       // 3b. Safeguard logic: Returning error for missing remote blocks.
       //     If remote staging blocks are required but none were provided, we
       //     must return an error. We cannot auto-allocate them from here
@@ -688,17 +692,26 @@ tsl::Future<> RaidenController::TransferBuffers(
     }
   }
 
-  std::vector<tsl::Future<>> worker_futures;
-  worker_futures.reserve(workers.size());
+  // 4. Match every worker to its peer and resolve its buffers before
+  //    allocating staging or dispatching anything. Returning an error after
+  //    some workers were dispatched would leave their copies running while
+  //    the caller, having seen the error, releases the blocks they use.
+  struct WorkerPlan {
+    size_t worker_index;
+    std::vector<Buffer> src;
+    std::vector<Buffer> dst;
+    std::vector<int64_t> copy_sizes;
+  };
+  std::vector<WorkerPlan> plans;
+  plans.reserve(workers.size());
 
   for (size_t w = 0; w < workers.size(); ++w) {
     if (!workers[w].worker_service_client) continue;
 
-    std::vector<Buffer> worker_src;
-    std::vector<Buffer> worker_dst;
-    std::vector<int64_t> worker_copy_sizes;
-    worker_src.reserve(src_buffers.size());
-    worker_dst.reserve(dst_buffers.size());
+    WorkerPlan plan;
+    plan.worker_index = w;
+    plan.src.reserve(src_buffers.size());
+    plan.dst.reserve(dst_buffers.size());
 
     // Every buffer/block is transferred by every worker (each worker owns a
     // shard of every block), so there is no per-block partitioning here.
@@ -719,7 +732,7 @@ tsl::Future<> RaidenController::TransferBuffers(
         src_buf.set_remote_descriptors(it->second->endpoints);
         src_buf.set_remote_worker_endpoints({});
       }
-      worker_src.push_back(std::move(src_buf));
+      plan.src.push_back(std::move(src_buf));
 
       Buffer dst_buf = dst_buffers[i];
       if (!dst_buf.remote_worker_endpoints().empty()) {
@@ -742,30 +755,67 @@ tsl::Future<> RaidenController::TransferBuffers(
         // remote_descriptors.
         dst_buf.set_remote_descriptors(workers[w].raiden_transfer_endpoints);
       }
-      worker_dst.push_back(std::move(dst_buf));
+      plan.dst.push_back(std::move(dst_buf));
 
       if (!copy_sizes.empty()) {
-        worker_copy_sizes.push_back(copy_sizes[i]);
+        plan.copy_sizes.push_back(copy_sizes[i]);
       }
     }
 
-    if (worker_src.empty()) continue;
-
-    // Every worker owns a shard of every block, so the (host) staging offsets
-    // are identical across workers.
-    auto req_or = BuildTransferBuffersRequest(
-        worker_src, worker_dst, request_staging, worker_copy_sizes);
-    if (!req_or.ok()) {
-      return tsl::Future<>(req_or.status());
-    }
-
-    worker_futures.push_back(
-        workers[w].worker_service_client->TransferBuffers(*req_or));
+    if (plan.src.empty()) continue;
+    plans.push_back(std::move(plan));
   }
 
-  if (worker_futures.empty()) {
+  if (plans.empty()) {
     return tsl::Future<>(absl::FailedPreconditionError(
         "No active WorkerServiceClient available for TransferBuffers"));
+  }
+
+  // 5. All workers are matched: now auto-allocate local staging if needed.
+  std::optional<std::vector<int>> auto_allocated_staging_ids;
+  std::vector<Buffer> local_staging_buffers;
+  absl::Span<const Buffer> request_staging = staging_host_buffers;
+  if (needs_auto_staging) {
+    auto host_blocks_or = this->AllocateBlockIds(src_buffers.size());
+    if (!host_blocks_or.ok()) {
+      return tsl::Future<>(host_blocks_or.status());
+    }
+    auto_allocated_staging_ids = *host_blocks_or;
+    local_staging_buffers.reserve(auto_allocated_staging_ids->size());
+    for (int id : *auto_allocated_staging_ids) {
+      local_staging_buffers.emplace_back(id, std::vector<BufferShard>{},
+                                         std::nullopt,
+                                         ::tpu_sync::rpc::MEMORY_TYPE_DRAM);
+    }
+    request_staging = local_staging_buffers;
+  }
+
+  // 6. Build every worker's request. Nothing has been dispatched yet, so on
+  //    failure the auto-allocated staging can be released immediately.
+  //    Every worker owns a shard of every block, so the (host) staging offsets
+  //    are identical across workers.
+  std::vector<::tpu_sync::proto::TransferBuffersRequest> requests;
+  requests.reserve(plans.size());
+  for (const WorkerPlan& plan : plans) {
+    auto req_or = BuildTransferBuffersRequest(plan.src, plan.dst,
+                                              request_staging, plan.copy_sizes);
+    if (!req_or.ok()) {
+      if (auto_allocated_staging_ids.has_value()) {
+        (void)this->DeallocateBlockIds(*auto_allocated_staging_ids);
+      }
+      return tsl::Future<>(req_or.status());
+    }
+    requests.push_back(std::move(req_or).value());
+  }
+
+  // 7. Dispatch. No early return is possible from here on, so the returned
+  //    future covers every dispatched job.
+  std::vector<tsl::Future<>> worker_futures;
+  worker_futures.reserve(plans.size());
+  for (size_t p = 0; p < plans.size(); ++p) {
+    worker_futures.push_back(
+        workers[plans[p].worker_index].worker_service_client->TransferBuffers(
+            requests[p]));
   }
 
   auto aggregate_future = tsl::JoinFutures(absl::MakeSpan(worker_futures));
@@ -783,6 +833,88 @@ tsl::Future<> RaidenController::TransferBuffers(
   return aggregate_future;
 }
 
+absl::StatusOr<::tpu_sync::proto::TransferBackendBuffersRequest>
+RaidenController::BuildTransferBackendBuffersRequest(
+    ::tpu_sync::proto::TransferDirection direction,
+    absl::Span<const std::string> block_hashes,
+    absl::Span<const int64_t> hbm_block_ids,
+    absl::Span<const int64_t> host_block_ids,
+    absl::Span<const ::tpu_sync::proto::BackendTransferSpec> backend_specs) {
+  if (block_hashes.empty()) {
+    return absl::InvalidArgumentError(
+        "block_hashes must specify at least one block hash");
+  }
+  if (hbm_block_ids.size() != block_hashes.size() ||
+      host_block_ids.size() != block_hashes.size()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "block_hashes (", block_hashes.size(), "), hbm_block_ids (",
+        hbm_block_ids.size(), ") and host_block_ids (", host_block_ids.size(),
+        ") must have the same non-zero length"));
+  }
+
+  ::tpu_sync::proto::TransferBackendBuffersRequest request;
+  request.set_direction(direction);
+  for (const auto& hash : block_hashes) {
+    request.add_block_hashes(hash);
+  }
+  for (int64_t id : hbm_block_ids) {
+    request.add_hbm_block_ids(id);
+  }
+  for (int64_t id : host_block_ids) {
+    request.add_host_block_ids(id);
+  }
+  for (const auto& spec : backend_specs) {
+    *request.add_backend_specs() = spec;
+  }
+  return request;
+}
+
+tsl::Future<> RaidenController::TransferBackendBuffers(
+    ::tpu_sync::proto::TransferDirection direction,
+    absl::Span<const std::string> block_hashes,
+    absl::Span<const int64_t> hbm_block_ids,
+    absl::Span<const int64_t> host_block_ids,
+    absl::Span<const ::tpu_sync::proto::BackendTransferSpec> backend_specs) {
+  RAIDEN_TRACE_FN("RaidenCtrl::TransferBackendBuffers", [&]() {
+    return absl::StrCat("blocks=", block_hashes.size(),
+                        " direction=", direction);
+  });
+  auto request_or = BuildTransferBackendBuffersRequest(
+      direction, block_hashes, hbm_block_ids, host_block_ids, backend_specs);
+  if (!request_or.ok()) {
+    return tsl::Future<>(request_or.status());
+  }
+
+  auto workers = worker_registry_->GetRegisteredWorkers();
+  if (workers.empty()) {
+    return tsl::Future<>(absl::FailedPreconditionError(
+        "No registered workers available for TransferBackendBuffers"));
+  }
+
+  std::sort(workers.begin(), workers.end(),
+            [](const core::controller::WorkerRegistration& a,
+               const core::controller::WorkerRegistration& b) {
+              return CompareWorkerIds(a.worker_id, b.worker_id);
+            });
+
+  // Every worker owns a shard of every block, so the request goes out
+  // unmodified to each of them; there is no per-worker partitioning here.
+  std::vector<tsl::Future<>> worker_futures;
+  worker_futures.reserve(workers.size());
+  for (const auto& worker : workers) {
+    if (!worker.worker_service_client) continue;
+    worker_futures.push_back(
+        worker.worker_service_client->TransferBackendBuffers(*request_or));
+  }
+
+  if (worker_futures.empty()) {
+    return tsl::Future<>(absl::FailedPreconditionError(
+        "No active WorkerServiceClient available for TransferBackendBuffers"));
+  }
+
+  return tsl::JoinFutures(absl::MakeSpan(worker_futures));
+}
+
 void RaidenController::SetReadRemoteHooks(
     core::controller::RaidenControllerServiceImpl::ValidateAndPinCallback
         validate_and_pin,
@@ -798,6 +930,7 @@ void RaidenController::SetReadRemoteHooks(
 // without capturing `this` -- controller teardown mid-read must not be a
 // use-after-free.
 struct RemoteReadState {
+  std::string src_controller_address;
   std::shared_ptr<::tpu_sync::proto::RaidenControllerService::Stub> stub;
   std::shared_ptr<tsl::Promise<>> promise;
   std::vector<int32_t> dst_host_block_ids;
@@ -823,6 +956,12 @@ tsl::Future<> RaidenController::ReadRemote(
     const std::vector<int32_t>& dst_host_block_ids,
     const std::vector<std::string>& block_hashes,
     const std::vector<int32_t>& dst_device_block_ids) {
+  const bool to_hbm = !dst_device_block_ids.empty();
+  RAIDEN_TRACE_FN("RaidenCtrl::ReadRemote", [&]() {
+    return absl::StrCat("src=", src_controller_address,
+                        " blocks=", src_host_block_ids.size(),
+                        " to_hbm=", to_hbm);
+  });
   CheckTimingTripleOnce();
 
   if (src_host_block_ids.size() != dst_host_block_ids.size()) {
@@ -843,7 +982,6 @@ tsl::Future<> RaidenController::ReadRemote(
   }
   // Reject a wrong-sized device list BEFORE acquiring, so a caller error never
   // pins anything at the source.
-  const bool to_hbm = !dst_device_block_ids.empty();
   if (to_hbm && dst_device_block_ids.size() != dst_host_block_ids.size()) {
     return tsl::Future<>(absl::InvalidArgumentError(
         absl::StrCat("dst_device_block_ids size ", dst_device_block_ids.size(),
@@ -896,6 +1034,7 @@ tsl::Future<> RaidenController::ReadRemote(
 
   auto [promise, future] = tsl::MakePromise<>();
   auto state = std::make_shared<RemoteReadState>();
+  state->src_controller_address = controller_address;
   state->stub = stub;
   state->promise = std::move(promise).ToShared();
   state->dst_host_block_ids = dst_host_block_ids;
@@ -1012,6 +1151,12 @@ void RaidenController::PullAndRelease(
     const std::vector<int32_t>& src_host_block_ids,
     const std::vector<RaidenWorkerEndpoints>& src_groups,
     const std::shared_ptr<RemoteReadState>& state, bool to_hbm) {
+  const std::string& src_controller_address =
+      state ? state->src_controller_address : "";
+  RAIDEN_TRACE_FN("RaidenCtrl::PullAndRelease", [&]() {
+    return absl::StrCat("src=", src_controller_address,
+                        " blocks=", src_host_block_ids.size());
+  });
   // Pull direction: the peer's endpoint groups ride on the SRC buffers, and
   // TransferBuffers pairs each local worker with the source group sharing its
   // node_id (hard failure if unmatched -- never a broadcast).

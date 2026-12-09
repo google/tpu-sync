@@ -31,88 +31,6 @@ cc_library(
 )
 
 cc_library(
-    name = "transport_adapter",
-    hdrs = ["transport_adapter.h"],
-    deps = [
-        "@com_google_absl//absl/functional:any_invocable",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_library(
-    name = "socket_transport_adapter",
-    srcs = ["socket_transport_adapter.cc"],
-    hdrs = ["socket_transport_adapter.h"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = ["-use_header_modules"],
-    deps = [
-        ":chunk",
-        ":chunk_serializer",
-        ":raw_buffer_transport",
-        ":transport_adapter",
-        "//tpu_sync/core:status_macros",
-        "//tpu_sync/telemetry:metrics_api",
-        "//tpu_sync/telemetry:metrics_backend",
-        "//tpu_sync/transport/peregrine/src/api:socket_util",
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/cleanup",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/log:absl_check",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:span",
-    ],
-)
-
-cc_test(
-    name = "socket_transport_adapter_test",
-    srcs = ["socket_transport_adapter_test.cc"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = ["-use_header_modules"],
-    deps = [
-        ":chunk",
-        ":chunk_serializer",
-        ":raw_buffer_transport",
-        ":socket_transport_adapter",
-        ":transport_adapter",
-        "//tpu_sync/transport/peregrine/src/api:socket_util",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/types:span",
-        "@com_google_googletest//:gtest",
-        "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "raw_buffer_transport_delegate",
-    hdrs = ["raw_buffer_transport_delegate.h"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = ["-use_header_modules"],
-    deps = [
-        "@com_github_grpc_grpc//:grpc++",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-cc_library(
     name = "chunk_serializer",
     srcs = ["chunk_serializer.cc"],
     hdrs = ["chunk_serializer.h"],
@@ -126,6 +44,41 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
+    ],
+)
+
+flatbuffer_cc_library(
+    name = "metadata_cc_fbs",
+    srcs = ["metadata.fbs"],
+)
+
+cc_library(
+    name = "metadata",
+    srcs = ["metadata.cc"],
+    hdrs = ["metadata.h"],
+    deps = [
+        ":metadata_cc_fbs",
+        ":transport_adapter",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@peregrine//peregrine/src/api:transport_types",
+    ],
+)
+
+cc_test(
+    name = "metadata_test",
+    srcs = ["metadata_test.cc"],
+    deps = [
+        ":metadata",
+        ":transport_adapter",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
@@ -144,6 +97,177 @@ cc_test(
 )
 
 cc_library(
+    name = "transport_metrics_exporter",
+    srcs = ["metrics/transport_metrics_exporter.cc"],
+    hdrs = ["metrics/transport_metrics_exporter.h"],
+    deps = [
+        "//tpu_sync/telemetry:metrics_api",
+        "//tpu_sync/telemetry:metrics_backend",
+        "@com_google_absl//absl/strings:string_view",
+        "@peregrine//peregrine/src/api:transport_metrics",
+    ],
+)
+
+cc_test(
+    name = "transport_metrics_exporter_test",
+    srcs = ["metrics/transport_metrics_exporter_test.cc"],
+    deps = [
+        ":transport_metrics_exporter",
+        "//tpu_sync/telemetry:metrics_backend",
+        "//tpu_sync/telemetry:mock_metrics_backend",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@peregrine//peregrine/src/api:transport_metrics",
+    ],
+)
+
+cc_library(
+    name = "transport_adapter",
+    hdrs = ["adapter/transport_adapter.h"],
+    deps = [
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api:transport_types",
+    ],
+)
+
+cc_library(
+    name = "peregrine_transport_adapter",
+    srcs = ["adapter/peregrine_transport_adapter.cc"],
+    hdrs = ["adapter/peregrine_transport_adapter.h"],
+    deps = [
+        ":metadata",
+        ":transport_adapter",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api:transport",
+        "@peregrine//peregrine/src/api:transport_metrics",
+        "@peregrine//peregrine/src/api:transport_types",
+        "@peregrine//peregrine/src/api:transport_util",
+    ],
+)
+
+cc_test(
+    name = "peregrine_transport_adapter_test",
+    srcs = ["adapter/peregrine_transport_adapter_test.cc"],
+    deps = [
+        ":peregrine_transport_adapter",
+        ":transport_adapter",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "socket_transport_adapter",
+    srcs = ["adapter/socket_transport_adapter.cc"],
+    hdrs = ["adapter/socket_transport_adapter.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":chunk",
+        ":chunk_serializer",
+        ":raw_buffer_transport",
+        ":transport_adapter",
+        "//tpu_sync/core:tpu_utils",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/telemetry:label_util",
+        "//tpu_sync/telemetry:metrics_api",
+        "//tpu_sync/telemetry:metrics_backend",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:absl_check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api/v1:ip_util",
+        "@peregrine//peregrine/src/api/v1:socket_util",
+    ],
+)
+
+cc_test(
+    name = "socket_transport_adapter_test",
+    srcs = ["adapter/socket_transport_adapter_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":chunk",
+        ":chunk_serializer",
+        ":raw_buffer_transport",
+        ":socket_transport_adapter",
+        ":transport_adapter",
+        "//tpu_sync/telemetry:metrics_backend",
+        "//tpu_sync/telemetry:mock_metrics_backend",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+        "@peregrine//peregrine/src/api/v1:socket_util",
+    ],
+)
+
+cc_library(
+    name = "raw_buffer_transport_delegate",
+    hdrs = ["raw_buffer_transport_delegate.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        "//tpu_sync/transport:transfer_session",
+        "@com_github_grpc_grpc//:grpc++",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_library(
     name = "raw_buffer_transport",
     srcs = ["raw_buffer_transport.cc"],
     hdrs = ["raw_buffer_transport.h"],
@@ -156,14 +280,18 @@ cc_library(
         ":chunk",
         ":chunk_serializer",
         ":raw_buffer_transport_delegate",
-        ":transport_adapter",
+        "//tpu_sync/common:detached_thread_group",
         "//tpu_sync/core:numa_thread_pool",
-        "//tpu_sync/core:status_macros",
+        "//tpu_sync/core:tpu_utils",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/telemetry:label_util",
+        "//tpu_sync/telemetry:metrics_api",
+        "//tpu_sync/telemetry:metrics_backend",
         "//tpu_sync/transport:buffer_push_task",
-        "//tpu_sync/transport/lib/conn:pool",
-        "//tpu_sync/transport/lib/socket:tcp_psp_helper",
-        "//tpu_sync/transport/peregrine/src/api:socket_util",
+        "//tpu_sync/transport:transfer_session",
+        "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -171,12 +299,21 @@ cc_library(
         "@com_google_absl//absl/functional:any_invocable",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/log:vlog_is_on",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "@peregrine//peregrine/src/api/v1:conn_pool",
+        "@peregrine//peregrine/src/api/v1:histogram",
+        "@peregrine//peregrine/src/api/v1:ip_util",
+        "@peregrine//peregrine/src/api/v1:psp",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
+        "@peregrine//peregrine/src/api/v1:socket_util",
     ],
 )
 
@@ -188,59 +325,44 @@ cc_test(
         "-fexceptions",
     ],
     features = ["-use_header_modules"],
+    local_defines = ["ABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS"],
     deps = [
-        ":peregrine_control_service",
+        ":chunk",
+        ":chunk_serializer",
         ":raw_buffer_transport",
         ":raw_buffer_transport_delegate",
+        "//tpu_sync/fault_injection:hooks",
+        "//tpu_sync/telemetry:metrics_api",
+        "//tpu_sync/telemetry:metrics_backend",
         "//tpu_sync/transport:buffer_push_task",
-        "//tpu_sync/transport/lib/conn:pool",
-        "//tpu_sync/transport/lib/socket:psp_syscall_mock",
-        "//tpu_sync/transport/lib/socket:tcp_psp_helper",
-        "//tpu_sync/transport/peregrine/src/util",
+        "//tpu_sync/transport:transfer_session",
+        "//tpu_sync/transport/lib/psp:peregrine_control_service",
+        "//tpu_sync/transport/lib/psp:psp_syscall_mock",
         "@com_github_grpc_grpc//:grpc++",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:log_severity",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/flags:flag",
+        "@com_google_absl//absl/flags:reflection",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/log:scoped_mock_log",
+        "@com_google_absl//absl/random",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
-    ],
-)
-
-cc_library(
-    name = "peregrine_control_service",
-    hdrs = ["peregrine_control_service.h"],
-    deps = [
-        ":raw_buffer_transport",
-        ":raw_buffer_transport_delegate",
-        "//tpu_sync/transport/peregrine/src/internal/control:service_cc_grpc",
-        "//tpu_sync/transport/peregrine/src/internal/control:service_cc_proto",
-        "@com_github_grpc_grpc//:grpc++",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-    ],
-)
-
-cc_test(
-    name = "peregrine_control_service_test",
-    srcs = ["peregrine_control_service_test.cc"],
-    copts = [
-        "-fno-strict-aliasing",
-        "-fexceptions",
-    ],
-    features = ["-use_header_modules"],
-    deps = [
-        ":peregrine_control_service",
-        ":raw_buffer_transport",
-        ":raw_buffer_transport_delegate",
-        "//tpu_sync/transport/peregrine/src/internal/control:service_cc_grpc",
-        "//tpu_sync/transport/peregrine/src/internal/control:service_cc_proto",
-        "@com_github_grpc_grpc//:grpc++",
-        "@com_google_googletest//:gtest",
-        "@com_google_googletest//:gtest_main",
+        "@peregrine//peregrine/src/api/v1:conn_util",
+        "@peregrine//peregrine/src/api/v1:psp",
+        "@peregrine//peregrine/src/api/v1:rate_limiter",
+        "@peregrine//peregrine/src/api/v1:socket_util",
+        "@xla//xla/tsl/concurrency:future",
     ],
 )

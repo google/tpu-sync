@@ -21,15 +21,24 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
+#include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 
 namespace tpu_raiden {
@@ -49,15 +58,16 @@ enum class Route {
 
 class RoutingKVCacheManager final : public KVCacheManagerBase {
  public:
-  RoutingKVCacheManager()
+  explicit RoutingKVCacheManager(
+      std::optional<int> host_blocks_to_allocate = std::nullopt)
       : KVCacheManagerBase(/*num_layers=*/1, /*num_shards=*/1,
                            /*slice_byte_size=*/64,
                            /*local_port=*/std::nullopt,
-                           /*host_blocks_to_allocate=*/std::nullopt) {}
+                           host_blocks_to_allocate) {}
 
   absl::Status PoolReshardPush(const StartTransferRequest& request,
                                absl::Span<const int64_t> src_block_ids,
-                               int parallelism) override {
+                               int parallelism) {
     request_ = request;
     local_block_ids_.assign(src_block_ids.begin(), src_block_ids.end());
     recorded_parallelism_ = parallelism;
@@ -67,7 +77,7 @@ class RoutingKVCacheManager final : public KVCacheManagerBase {
 
   absl::Status PoolReshardRegisterRecv(
       const StartTransferRequest& request,
-      absl::Span<const int64_t> chip_block_ids) override {
+      absl::Span<const int64_t> chip_block_ids) {
     request_ = request;
     local_block_ids_.assign(chip_block_ids.begin(), chip_block_ids.end());
     route_.store(Route::kPoolReshardRegisterRecv, std::memory_order_release);
@@ -76,13 +86,28 @@ class RoutingKVCacheManager final : public KVCacheManagerBase {
 
   absl::Status RegisterActivePlan(uint64_t uuid,
                                   const StartTransferRequest& request,
-                                  bool is_sender) override {
+                                  bool is_sender) {
     request_ = request;
     registered_uuid_ = uuid;
     registered_is_sender_ = is_sender;
     route_.store(Route::kRegisterActivePlan, std::memory_order_release);
     return absl::OkStatus();
   }
+
+  // KVCacheListener drains pending work on shutdown; this stub has none.
+  absl::Status WaitForPendingWork() { return absl::OkStatus(); }
+
+  bool CancelPoolReshardRecv(uint64_t uuid) {
+    cancelled_uuid_ = uuid;
+    return cancel_settled_;
+  }
+  bool CancelPoolReshardSend(uint64_t uuid) {
+    cancelled_send_uuid_ = uuid;
+    return true;
+  }
+  void set_cancel_settled(bool settled) { cancel_settled_ = settled; }
+  uint64_t cancelled_uuid() const { return cancelled_uuid_; }
+  uint64_t cancelled_send_uuid() const { return cancelled_send_uuid_; }
 
   Route route() const { return route_.load(std::memory_order_acquire); }
   const StartTransferRequest& request() const { return request_; }
@@ -100,6 +125,9 @@ class RoutingKVCacheManager final : public KVCacheManagerBase {
   int recorded_parallelism_ = 0;
   uint64_t registered_uuid_ = 0;
   bool registered_is_sender_ = true;
+  bool cancel_settled_ = true;
+  uint64_t cancelled_uuid_ = 0;
+  uint64_t cancelled_send_uuid_ = 0;
 };
 
 bool WriteAll(int fd, const void* data, size_t size) {
@@ -211,6 +239,73 @@ TEST(KVCacheListenerTest, PoolReceiverRoutesToPoolReshardRegisterRecv) {
   EXPECT_EQ(manager.local_block_ids(), (std::vector<int64_t>{5, 3}));
 }
 
+TEST(KVCacheListenerTest, CancelTransferCancelsTheReceive) {
+  RoutingKVCacheManager manager;
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+
+  ControlRequest request;
+  request.set_command(ControlRequest::COMMAND_CANCEL_TRANSFER);
+  request.mutable_cancel_transfer_request()->set_uuid(1234);
+
+  ControlResponse response = SendRequest(listener.listener_port(), request);
+  EXPECT_TRUE(response.success()) << response.message();
+  EXPECT_TRUE(response.cancel_settled());
+  EXPECT_EQ(manager.cancelled_uuid(), 1234u);
+  EXPECT_EQ(manager.route(), Route::kNone);
+
+  // A push or copy is still in flight.
+  manager.set_cancel_settled(false);
+  response = SendRequest(listener.listener_port(), request);
+  EXPECT_TRUE(response.success()) << response.message();
+  EXPECT_FALSE(response.cancel_settled());
+}
+
+TEST(KVCacheListenerTest, CancelTransferForASenderCancelsTheSend) {
+  RoutingKVCacheManager manager;
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+
+  ControlRequest request;
+  request.set_command(ControlRequest::COMMAND_CANCEL_TRANSFER);
+  request.mutable_cancel_transfer_request()->set_uuid(1235);
+  request.mutable_cancel_transfer_request()->set_is_sender(true);
+
+  ControlResponse response = SendRequest(listener.listener_port(), request);
+  EXPECT_TRUE(response.success()) << response.message();
+  EXPECT_TRUE(response.cancel_settled());
+  EXPECT_EQ(manager.cancelled_send_uuid(), 1235u);
+  EXPECT_EQ(manager.cancelled_uuid(), 0u);
+}
+
+TEST(KVCacheListenerTest, PoolReceiverArmReplyCarriesHostBaseAddrs) {
+  RoutingKVCacheManager manager(/*host_blocks_to_allocate=*/1);
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+  absl::StatusOr<tpu_sync::rpc::PoolHostAddrsProto> expected =
+      manager.PoolHostBaseAddrs(/*uuid=*/1234, 0);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ(expected->host_base_addrs_size(), 1);
+
+  ControlRequest request;
+  StartTransferRequest* plan = AddPoolPlan(&request, /*is_sender=*/false);
+  plan->add_transfer_pool_indices(7);  // Unknown pool: left out of the reply.
+  plan->mutable_pool_groups(0)->add_dst_device_block_ids(5);
+
+  ControlResponse response = SendRequest(listener.listener_port(), request);
+
+  EXPECT_TRUE(response.success()) << response.message();
+  ASSERT_TRUE(response.receiver_pool_addrs().contains(0));
+  const auto& addrs = response.receiver_pool_addrs().at(0).host_base_addrs();
+  EXPECT_EQ(std::vector<uint64_t>(addrs.begin(), addrs.end()),
+            std::vector<uint64_t>(expected->host_base_addrs().begin(),
+                                  expected->host_base_addrs().end()));
+  const PoolSpec* pool = manager.pool(0);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(response.receiver_pool_addrs().at(0).block_stride_bytes(),
+            pool->block_stride_bytes);
+  EXPECT_EQ(response.receiver_pool_addrs().at(0).num_blocks(),
+            pool->num_blocks);
+  EXPECT_FALSE(response.receiver_pool_addrs().contains(7));
+}
+
 TEST(KVCacheListenerTest, PartiallyPopulatedPoolPlanStillRoutesToPoolPath) {
   // The fork predicate is fail-closed: a plan carrying only one of the pool
   // fields must reach the pool executor (whose validation rejects it), never
@@ -229,6 +324,24 @@ TEST(KVCacheListenerTest, PartiallyPopulatedPoolPlanStillRoutesToPoolPath) {
 
   EXPECT_TRUE(response.success()) << response.message();
   EXPECT_EQ(manager.route(), Route::kPoolReshardRegisterRecv);
+}
+
+TEST(KVCacheListenerTest, PoollessSenderIsRejected) {
+  RoutingKVCacheManager manager;
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+
+  ControlRequest request;
+  request.set_command(ControlRequest::COMMAND_START_TRANSFER);
+  StartTransferRequest* plan = request.mutable_start_transfer_request();
+  plan->set_uuid(4321);
+  plan->set_is_sender(true);
+  auto* schedule = &(*plan->mutable_shard_push_schedules())[0];
+  schedule->add_entries()->set_src_block_id(1);
+
+  ControlResponse response = SendRequest(listener.listener_port(), request);
+
+  EXPECT_FALSE(response.success());
+  EXPECT_EQ(manager.route(), Route::kNone);
 }
 
 TEST(KVCacheListenerTest, PoollessReceiverPreservesRegisterActivePlan) {
@@ -250,6 +363,135 @@ TEST(KVCacheListenerTest, PoollessReceiverPreservesRegisterActivePlan) {
   EXPECT_EQ(manager.route(), Route::kRegisterActivePlan);
   EXPECT_EQ(manager.registered_uuid(), 5678);
   EXPECT_FALSE(manager.registered_is_sender());
+}
+
+TEST(KVCacheListenerTest, PlannedReceiverArmReplyCarriesLayerHostAddrs) {
+  RoutingKVCacheManager manager(/*host_blocks_to_allocate=*/1);
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+  std::vector<tpu_sync::rpc::PoolHostAddrsProto> expected =
+      manager.LayerHostAddrs(/*uuid=*/5678);
+  ASSERT_EQ(expected.size(), 1u);
+
+  ControlRequest request;
+  request.set_command(ControlRequest::COMMAND_START_TRANSFER);
+  StartTransferRequest* plan = request.mutable_start_transfer_request();
+  plan->set_uuid(5678);
+  plan->set_is_sender(false);
+
+  ControlResponse response = SendRequest(listener.listener_port(), request);
+
+  EXPECT_TRUE(response.success()) << response.message();
+  EXPECT_EQ(manager.route(), Route::kRegisterActivePlan);
+  ASSERT_EQ(response.receiver_pool_addrs().size(), 1);
+  const auto& addrs = response.receiver_pool_addrs().at(0);
+  EXPECT_EQ(std::vector<uint64_t>(addrs.host_base_addrs().begin(),
+                                  addrs.host_base_addrs().end()),
+            std::vector<uint64_t>(expected[0].host_base_addrs().begin(),
+                                  expected[0].host_base_addrs().end()));
+  EXPECT_EQ(addrs.block_stride_bytes(), expected[0].block_stride_bytes());
+  EXPECT_EQ(addrs.num_blocks(), expected[0].num_blocks());
+}
+
+TEST(KVCacheListenerTest, GrpcBackendRoutesPoolSenderAndShutdown) {
+  setenv("TPU_RAIDEN_CONTROL_PLANE_BACKEND", "grpc", 1);
+  auto env_cleanup =
+      absl::MakeCleanup([] { unsetenv("TPU_RAIDEN_CONTROL_PLANE_BACKEND"); });
+  RoutingKVCacheManager manager;
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+  EXPECT_EQ(listener.backend_type(), ControlPipeBackendType::kGrpc);
+
+  ControlPipeConfig cfg;
+  cfg.backend_type = ControlPipeBackendType::kGrpc;
+  std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(cfg);
+  const std::string endpoint =
+      absl::StrCat("127.0.0.1:", listener.listener_port());
+
+  ControlRequest request;
+  StartTransferRequest* plan = AddPoolPlan(&request, /*is_sender=*/true);
+  plan->set_parallelism(2);
+  auto* schedule = &(*plan->mutable_shard_push_schedules())[0];
+  schedule->add_entries()->set_src_block_id(11);
+  schedule->add_entries()->set_src_block_id(4);
+
+  absl::StatusOr<ControlResponse> response =
+      client->Call<ControlRequest, ControlResponse>(endpoint, request,
+                                                    absl::Seconds(10));
+  ASSERT_TRUE(response.ok()) << response.status();
+  EXPECT_TRUE(response->success()) << response->message();
+  EXPECT_EQ(manager.route(), Route::kPoolReshardPush);
+  EXPECT_EQ(manager.local_block_ids(), (std::vector<int64_t>{4, 11}));
+  EXPECT_EQ(manager.parallelism(), 2);
+
+  ControlRequest shutdown_req;
+  shutdown_req.set_command(ControlRequest::COMMAND_SHUTDOWN);
+  absl::StatusOr<ControlResponse> shutdown_resp =
+      client->Call<ControlRequest, ControlResponse>(endpoint, shutdown_req,
+                                                    absl::Seconds(10));
+  ASSERT_TRUE(shutdown_resp.ok()) << shutdown_resp.status();
+  EXPECT_TRUE(shutdown_resp->success());
+  EXPECT_FALSE(listener.is_active());
+}
+
+TEST(KVCacheListenerTest, StartTransferRejectedAfterShutdown) {
+  RoutingKVCacheManager manager;
+  KVCacheListener listener(&manager, /*listener_port=*/0);
+
+  ControlRequest shutdown_req;
+  shutdown_req.set_command(ControlRequest::COMMAND_SHUTDOWN);
+  ControlResponse shutdown_resp =
+      SendRequest(listener.listener_port(), shutdown_req);
+  EXPECT_TRUE(shutdown_resp.success()) << shutdown_resp.message();
+  EXPECT_FALSE(listener.is_active());
+
+  // The server keeps accepting until destruction, but no new engine work may
+  // start once shutdown has begun draining.
+  ControlRequest request;
+  StartTransferRequest* plan = AddPoolPlan(&request, /*is_sender=*/true);
+  (*plan->mutable_shard_push_schedules())[0].add_entries()->set_src_block_id(1);
+  ControlResponse response = SendRequest(listener.listener_port(), request);
+
+  EXPECT_FALSE(response.success());
+  EXPECT_EQ(response.message(), "KVCacheListener is stopping");
+  EXPECT_EQ(manager.route(), Route::kNone);
+}
+
+TEST(KVCacheListenerTest, GrpcBackendReceiverArmReplyCarriesHostBaseAddrs) {
+  RoutingKVCacheManager manager(/*host_blocks_to_allocate=*/1);
+  KVCacheListener listener(&manager, /*listener_port=*/0,
+                           ControlPipeBackendType::kGrpc);
+  ASSERT_EQ(listener.backend_type(), ControlPipeBackendType::kGrpc);
+  absl::StatusOr<tpu_sync::rpc::PoolHostAddrsProto> expected =
+      manager.PoolHostBaseAddrs(/*uuid=*/1234, 0);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ(expected->host_base_addrs_size(), 1);
+
+  ControlPipeConfig cfg;
+  cfg.backend_type = ControlPipeBackendType::kGrpc;
+  std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(cfg);
+  const std::string endpoint =
+      absl::StrCat("127.0.0.1:", listener.listener_port());
+
+  ControlRequest request;
+  StartTransferRequest* plan = AddPoolPlan(&request, /*is_sender=*/false);
+  plan->mutable_pool_groups(0)->add_dst_device_block_ids(5);
+
+  absl::StatusOr<ControlResponse> response =
+      client->Call<ControlRequest, ControlResponse>(endpoint, request,
+                                                    absl::Seconds(10));
+  ASSERT_TRUE(response.ok()) << response.status();
+  EXPECT_TRUE(response->success()) << response->message();
+  EXPECT_EQ(manager.route(), Route::kPoolReshardRegisterRecv);
+  ASSERT_TRUE(response->receiver_pool_addrs().contains(0));
+  const auto& addrs = response->receiver_pool_addrs().at(0).host_base_addrs();
+  EXPECT_EQ(std::vector<uint64_t>(addrs.begin(), addrs.end()),
+            std::vector<uint64_t>(expected->host_base_addrs().begin(),
+                                  expected->host_base_addrs().end()));
+  const PoolSpec* pool = manager.pool(0);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(response->receiver_pool_addrs().at(0).block_stride_bytes(),
+            pool->block_stride_bytes);
+  EXPECT_EQ(response->receiver_pool_addrs().at(0).num_blocks(),
+            pool->num_blocks);
 }
 
 }  // namespace

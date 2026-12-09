@@ -14,7 +14,10 @@
 
 #include "tpu_sync/kv_cache/reshard/reshard_client.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -22,10 +25,14 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/cord.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/raiden_id.h"
-#include "tpu_sync/kv_cache/reshard/framed_rpc.h"
+#include "tpu_sync/kv_cache/reshard/reshard_control_pipe.h"
 #include "tpu_sync/rpc/controller_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 
@@ -37,6 +44,22 @@ namespace {
 
 // Facade parity: connect_socket(address, timeout=300.0) per call.
 constexpr absl::Duration kCallTimeout = absl::Seconds(300);
+// StartTransfer and cancellation target a producer that already served the
+// request. Define a retry budget for these calls.
+constexpr absl::Duration kDefaultDataPathConnectRetryBudget = absl::Seconds(10);
+
+absl::Duration DataPathConnectRetryBudget() {
+  static const absl::Duration budget = [] {
+    const char* env = std::getenv("TPU_RAIDEN_CONTROL_CONNECT_RETRY_S");
+    double seconds = 0;
+    if (env == nullptr || !absl::SimpleAtod(env, &seconds)) {
+      return kDefaultDataPathConnectRetryBudget;
+    }
+    if (seconds <= 0) return absl::ZeroDuration();
+    return std::min(absl::Seconds(seconds), kCallTimeout);
+  }();
+  return budget;
+}
 
 tpu_sync::rpc::RaidenIdProto RaidenIdProtoOf(const RaidenId& unit) {
   tpu_sync::rpc::RaidenIdProto proto;
@@ -47,15 +70,22 @@ tpu_sync::rpc::RaidenIdProto RaidenIdProtoOf(const RaidenId& unit) {
   return proto;
 }
 
+constexpr absl::string_view kTransferReleasedPayloadUrl =
+    "tpu_raiden.reshard.transfer_released";
+
 }  // namespace
 
-ReshardClient::ReshardClient(std::string address, FramedTransport* transport)
+bool IsTransferReleased(const absl::Status& status) {
+  return status.GetPayload(kTransferReleasedPayloadUrl).has_value();
+}
+
+ReshardClient::ReshardClient(std::string address, ControlPipeClient* client)
     : address_(std::move(address)) {
-  if (transport == nullptr) {
-    owned_transport_ = std::make_unique<SocketFramedTransport>();
-    transport_ = owned_transport_.get();
+  if (client == nullptr) {
+    owned_client_ = CreateReshardControlPipeClient();
+    client_ = owned_client_.get();
   } else {
-    transport_ = transport;
+    client_ = client;
   }
 }
 
@@ -67,6 +97,9 @@ tpu_sync::rpc::ControlRequest ReshardClient::BuildRegisterWorkUnit(
       req.mutable_register_work_unit_request();
   *reg->mutable_unit() = RaidenIdProtoOf(args.unit);
   for (const std::string& shard : args.shards) reg->add_shards(shard);
+  for (const std::string& ep : args.peregrine_endpoints) {
+    reg->add_peregrine_endpoints(ep);
+  }
   // Python assigns "" when None; proto3 implicit presence drops it either
   // way, so unconditional set_ matches the wire exactly.
   reg->set_control_plane_rpc_address(args.control_plane_rpc_address);
@@ -234,6 +267,10 @@ tpu_sync::rpc::ControllerRequest ReshardClient::BuildStartTransfer(
   for (int64_t skip : args.dst_skip_bytes) {
     coord->add_dst_skip_bytes(skip);
   }
+  // `if dst_window_blocks:` — truthy; empty (unbounded) is absent.
+  for (int64_t window : args.dst_window_blocks) {
+    coord->add_dst_window_blocks(window);
+  }
   return req;
 }
 
@@ -245,6 +282,20 @@ tpu_sync::rpc::ControllerRequest ReshardClient::BuildGetTransferStatus(
   auto* status = req.mutable_get_transfer_status_request();
   status->set_req_id(req_id);
   status->set_uuid(uuid);
+  return req;
+}
+
+tpu_sync::rpc::ControllerRequest ReshardClient::BuildGetRequestBlockStatus(
+    const std::vector<std::pair<std::string, int64_t>>& keys) {
+  tpu_sync::rpc::ControllerRequest req;
+  req.set_command(
+      tpu_sync::rpc::ControllerRequest::COMMAND_GET_REQUEST_BLOCK_STATUS);
+  auto* status = req.mutable_get_request_block_status_request();
+  for (const auto& [req_id, uuid] : keys) {
+    auto* key = status->add_keys();
+    key->set_req_id(req_id);
+    key->set_uuid(uuid);
+  }
   return req;
 }
 
@@ -261,35 +312,36 @@ tpu_sync::rpc::ControlRequest ReshardClient::BuildShutdown() {
 }
 
 absl::StatusOr<tpu_sync::rpc::ControllerResponse> ReshardClient::CallController(
-    const tpu_sync::rpc::ControllerRequest& request) {
-  absl::StatusOr<std::string> body =
-      transport_->Call(address_, request.SerializeAsString(), kCallTimeout);
-  if (!body.ok()) return body.status();
-  tpu_sync::rpc::ControllerResponse response;
-  if (!response.ParseFromString(*body)) {
-    return absl::InternalError("Failed to parse ControllerResponse");
-  }
-  if (!response.success()) {
+    const tpu_sync::rpc::ControllerRequest& request,
+    absl::Duration connect_retry_budget) {
+  absl::StatusOr<tpu_sync::rpc::ControllerResponse> response =
+      CallReshardControlPipe<tpu_sync::rpc::ControllerRequest,
+                             tpu_sync::rpc::ControllerResponse>(
+          client_, address_, request, kCallTimeout, connect_retry_budget);
+  if (!response.ok()) return response.status();
+  if (!response->success()) {
     // Verbatim facade text: the connector's bounded retry substring-matches
     // the embedded server message.
-    return absl::InternalError(absl::StrCat(
-        "Remote Controller Server execution failed: ", response.message()));
+    absl::Status failed = absl::InternalError(absl::StrCat(
+        "Remote Controller Server execution failed: ", response->message()));
+    if (response->transfer_released()) {
+      failed.SetPayload(kTransferReleasedPayloadUrl, absl::Cord());
+    }
+    return failed;
   }
   return response;
 }
 
 absl::StatusOr<tpu_sync::rpc::ControlResponse> ReshardClient::CallRaiden(
     const tpu_sync::rpc::ControlRequest& request) {
-  absl::StatusOr<std::string> body =
-      transport_->Call(address_, request.SerializeAsString(), kCallTimeout);
-  if (!body.ok()) return body.status();
-  tpu_sync::rpc::ControlResponse response;
-  if (!response.ParseFromString(*body)) {
-    return absl::InternalError("Failed to parse ControlResponse");
-  }
-  if (!response.success()) {
+  absl::StatusOr<tpu_sync::rpc::ControlResponse> response =
+      CallReshardControlPipe<tpu_sync::rpc::ControlRequest,
+                             tpu_sync::rpc::ControlResponse>(
+          client_, address_, request, kCallTimeout);
+  if (!response.ok()) return response.status();
+  if (!response->success()) {
     return absl::InternalError(absl::StrCat(
-        "Remote Controller Server execution failed: ", response.message()));
+        "Remote Controller Server execution failed: ", response->message()));
   }
   return response;
 }
@@ -323,7 +375,8 @@ absl::Status ReshardClient::CompleteRequestBlocks(const std::string& req_id,
 absl::StatusOr<bool> ReshardClient::CancelRequestBlocksIfUnclaimed(
     const std::string& req_id, int64_t uuid) {
   absl::StatusOr<tpu_sync::rpc::ControllerResponse> response =
-      CallController(BuildCancelRequestBlocksIfUnclaimed(req_id, uuid));
+      CallController(BuildCancelRequestBlocksIfUnclaimed(req_id, uuid),
+                     DataPathConnectRetryBudget());
   if (!response.ok()) return response.status();
   if (response->response_data() == "true") return true;
   if (response->response_data() == "false") return false;
@@ -334,7 +387,9 @@ absl::StatusOr<bool> ReshardClient::CancelRequestBlocksIfUnclaimed(
 
 absl::StatusOr<bool> ReshardClient::StartTransfer(
     const StartTransferArgs& args) {
-  absl::Status status = CallController(BuildStartTransfer(args)).status();
+  absl::Status status =
+      CallController(BuildStartTransfer(args), DataPathConnectRetryBudget())
+          .status();
   if (!status.ok()) return status;
   return true;
 }
@@ -346,6 +401,23 @@ absl::StatusOr<int32_t> ReshardClient::GetTransferStatus(
   if (!response.ok()) return response.status();
   return static_cast<int32_t>(
       response->get_transfer_status_response().status());
+}
+
+absl::StatusOr<std::vector<int32_t>> ReshardClient::GetRequestBlockStatus(
+    const std::vector<std::pair<std::string, int64_t>>& keys) {
+  absl::StatusOr<tpu_sync::rpc::ControllerResponse> response =
+      CallController(BuildGetRequestBlockStatus(keys));
+  if (!response.ok()) return response.status();
+  const auto& body = response->get_request_block_status_response();
+  if (static_cast<size_t>(body.statuses_size()) != keys.size()) {
+    return absl::InternalError(
+        absl::StrCat("Remote Controller Server returned ", body.statuses_size(),
+                     " request block statuses for ", keys.size(), " keys"));
+  }
+  std::vector<int32_t> statuses;
+  statuses.reserve(keys.size());
+  for (int status : body.statuses()) statuses.push_back(status);
+  return statuses;
 }
 
 absl::StatusOr<std::vector<std::string>> ReshardClient::GetMetadata() {

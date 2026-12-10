@@ -6769,6 +6769,30 @@ class WeightSynchronizerBaseTestPeer {
     }
     return ready->Wait();
   }
+  static absl::Status WaitForTileReady(WeightSynchronizerBase& ws,
+                                       size_t layer_idx) {
+    std::shared_ptr<WeightSynchronizerBase::LayerTileReady> ready;
+    {
+      absl::MutexLock l(ws.tile_ready_mu_);
+      if (layer_idx < ws.layer_tile_ready_.size()) {
+        ready = ws.layer_tile_ready_[layer_idx];
+      }
+    }
+    if (ready == nullptr) {
+      return absl::FailedPreconditionError("layer tile ready not armed");
+    }
+    return ready->Wait();
+  }
+  static bool IsTransferCompleted(const WeightSynchronizerBase& ws,
+                                  uint64_t uuid) {
+    absl::MutexLock l(ws.completed_transfers_mu_);
+    return ws.completed_transfers_.contains(uuid);
+  }
+  static bool HasPendingH2dState(const WeightSynchronizerBase& ws,
+                                 uint64_t uuid) {
+    absl::MutexLock l(ws.pending_h2d_mu_);
+    return ws.pending_h2d_states_.contains(uuid);
+  }
 };
 
 namespace {
@@ -8725,6 +8749,495 @@ TEST_F(WeightSynchronizerTest, ReceiverMetricsDeltaAutoH2dFalse) {
   EXPECT_GT(m_after.last_h2d_work_ms, 0.0);
   EXPECT_GE(m_after.last_h2d_work_ms, m_after.last_h2d_active_ms);
   EXPECT_GE(m_after.last_h2d_span_ms, m_after.last_h2d_active_ms);
+}
+
+struct TiledSingleLayerSync {
+  static constexpr size_t kNumFloats = 64;  // 8x8 F32 with Tile({4, 4})
+  static constexpr size_t kNumBytes = kNumFloats * sizeof(float);
+
+  std::unique_ptr<xla::PjRtClient> client;
+  std::unique_ptr<xla::PjRtBuffer> pjrt_buffer;
+  raiden::RaidenBufferHandle handle;
+  std::unique_ptr<WeightSynchronizerBase> ws;
+
+  std::vector<float> ReadDeviceRaw() const {
+    const size_t bytes = handle.GetOnDeviceSizeInBytes();
+    std::vector<float> dev_raw(bytes / sizeof(float), -1.0f);
+    ABSL_EXPECT_OK(
+        handle.CopyRawDeviceToHost(dev_raw.data(), 0, bytes).Await());
+    return dev_raw;
+  }
+};
+
+absl::StatusOr<TiledSingleLayerSync> CreateTiledSingleLayerSync(
+    std::vector<int64_t> dims = {8, 8},
+    std::optional<std::vector<const uint8_t*>> external_host_ptrs =
+        std::nullopt) {
+  TiledSingleLayerSync out;
+  ABSL_ASSIGN_OR_RETURN(out.client,
+                        xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
+  ABSL_ASSIGN_OR_RETURN(
+      xla::PjRtMemorySpace * memory_space,
+      out.client->addressable_devices()[0]->default_memory_space());
+  const xla::Shape shape =
+      xla::ShapeUtil::MakeShape(xla::PrimitiveType::F32, dims);
+  std::vector<float> zeros(xla::ShapeUtil::ElementsIn(shape), 0.0f);
+  ABSL_ASSIGN_OR_RETURN(out.pjrt_buffer,
+                        out.client->BufferFromHostBuffer(
+                            zeros.data(), xla::PrimitiveType::F32, dims,
+                            /*byte_strides=*/std::nullopt,
+                            xla::PjRtClient::HostBufferSemantics::
+                                kImmutableUntilTransferCompletes,
+                            /*on_done_with_host_buffer=*/nullptr, memory_space,
+                            /*device_layout=*/nullptr));
+  ABSL_ASSIGN_OR_RETURN(
+      out.handle, raiden::RaidenBufferHandle::Acquire(out.pjrt_buffer.get()));
+  out.handle.shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::PrimitiveType::F32, dims, {1, 0}, {xla::Tile({4, 4})});
+  std::vector<std::vector<raiden::RaidenBufferHandle>> buffers = {{out.handle}};
+  ABSL_ASSIGN_OR_RETURN(
+      out.ws,
+      WeightSynchronizerBase::Create(
+          buffers, /*local_port=*/0, std::move(external_host_ptrs),
+          /*unsafe_skip_buffer_lock=*/false, /*parallelism=*/1,
+          /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
+          /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/false));
+  return out;
+}
+
+struct HookWindowSnapshot {
+  float host_at_4_at_start = -1.0f;
+  float host_at_16_at_start = -1.0f;
+  float dev_at_4_at_start = -1.0f;
+  float dev_at_16_at_start = -1.0f;
+  size_t last_tiled_bytes_at_start = 0;
+  size_t total_tiled_bytes_at_start = 0;
+  absl::Status end_status = absl::InternalError("end hook not called");
+  float dev_at_4_at_end = -1.0f;
+  float dev_at_16_at_end = -1.0f;
+  size_t last_tiled_bytes_at_end = 0;
+  size_t total_tiled_bytes_at_end = 0;
+};
+
+void RegisterHookRecorder(const TiledSingleLayerSync& fixture,
+                          const float* host,
+                          std::vector<HookWindowSnapshot>& snapshots,
+                          absl::Notification* start_hook_entered = nullptr) {
+  fixture.ws->RegisterH2dStartHook([&, host, start_hook_entered]() {
+    HookWindowSnapshot snap;
+    snap.host_at_4_at_start = host[4];
+    snap.host_at_16_at_start = host[16];
+    const std::vector<float> dev = fixture.ReadDeviceRaw();
+    snap.dev_at_4_at_start = dev[4];
+    snap.dev_at_16_at_start = dev[16];
+    const WeightSyncMetrics m = fixture.ws->GetMetrics();
+    snap.last_tiled_bytes_at_start = m.last_tiled_bytes;
+    snap.total_tiled_bytes_at_start = m.total_tiled_bytes;
+    snapshots.push_back(std::move(snap));
+    if (start_hook_entered != nullptr) {
+      start_hook_entered->Notify();
+    }
+  });
+  fixture.ws->RegisterH2dEndHook([&](const absl::Status& status) {
+    ASSERT_FALSE(snapshots.empty());
+    HookWindowSnapshot& snap = snapshots.back();
+    snap.end_status = status;
+    const std::vector<float> dev = fixture.ReadDeviceRaw();
+    snap.dev_at_4_at_end = dev[4];
+    snap.dev_at_16_at_end = dev[16];
+    const WeightSyncMetrics m = fixture.ws->GetMetrics();
+    snap.last_tiled_bytes_at_end = m.last_tiled_bytes;
+    snap.total_tiled_bytes_at_end = m.total_tiled_bytes;
+  });
+}
+
+void ExpectHookWindow(const HookWindowSnapshot& snap, float expected_tiled_4,
+                      float expected_tiled_16, float expected_dev_start_4,
+                      float expected_dev_start_16, size_t expected_last_bytes,
+                      size_t expected_total_bytes) {
+  EXPECT_EQ(snap.host_at_4_at_start, expected_tiled_4);
+  EXPECT_EQ(snap.host_at_16_at_start, expected_tiled_16);
+  EXPECT_EQ(snap.dev_at_4_at_start, expected_dev_start_4);
+  EXPECT_EQ(snap.dev_at_16_at_start, expected_dev_start_16);
+  EXPECT_EQ(snap.last_tiled_bytes_at_start, expected_last_bytes);
+  EXPECT_EQ(snap.total_tiled_bytes_at_start, expected_total_bytes);
+  ABSL_EXPECT_OK(snap.end_status);
+  EXPECT_EQ(snap.dev_at_4_at_end, expected_tiled_4);
+  EXPECT_EQ(snap.dev_at_16_at_end, expected_tiled_16);
+  EXPECT_EQ(snap.last_tiled_bytes_at_end, expected_last_bytes);
+  EXPECT_EQ(snap.total_tiled_bytes_at_end, expected_total_bytes);
+}
+
+void FillLogicalFloats(float* host, float base = 0.0f) {
+  for (size_t i = 0; i < TiledSingleLayerSync::kNumFloats; ++i) {
+    host[i] = base + static_cast<float>(i);
+  }
+}
+
+absl::Status ArmLayer0(WeightSynchronizerBase& ws, uint64_t uuid,
+                       tpu_sync::rpc::HostTilingMode mode) {
+  tpu_sync::rpc::StartTransferRequest req;
+  req.set_host_tiling_mode(mode);
+  ws.StoreSkipTiling(uuid, req);
+  return ws.RegisterExpectedLayerChunks(uuid, {{0, 1}});
+}
+
+void ExpectTwoTiledHookRounds(
+    const std::vector<HookWindowSnapshot>& snapshots) {
+  ASSERT_EQ(snapshots.size(), 2u);
+  {
+    SCOPED_TRACE("round 1");
+    ExpectHookWindow(snapshots[0], /*expected_tiled_4=*/8.0f,
+                     /*expected_tiled_16=*/4.0f, /*expected_dev_start_4=*/0.0f,
+                     /*expected_dev_start_16=*/0.0f,
+                     TiledSingleLayerSync::kNumBytes,
+                     TiledSingleLayerSync::kNumBytes);
+  }
+  {
+    SCOPED_TRACE("round 2");
+    ExpectHookWindow(snapshots[1], /*expected_tiled_4=*/108.0f,
+                     /*expected_tiled_16=*/104.0f,
+                     /*expected_dev_start_4=*/8.0f,
+                     /*expected_dev_start_16=*/4.0f,
+                     TiledSingleLayerSync::kNumBytes,
+                     2 * TiledSingleLayerSync::kNumBytes);
+  }
+}
+
+TEST_F(WeightSynchronizerTest, HookedH2dOnArrivalTilesBeforeStartHook) {
+  absl::Notification start_hook_entered;
+  std::vector<HookWindowSnapshot> snapshots;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  FillLogicalFloats(host);
+  RegisterHookRecorder(fixture, host, snapshots, &start_hook_entered);
+
+  constexpr uint64_t kUuid = 1001;
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, kUuid,
+                           tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL));
+
+  // Start OnDataReceived before OnLayerDataReceived has run: hooks must not
+  // fire until on-arrival tiling has completed.
+  absl::Status on_data_status;
+  std::thread recv_thread(
+      [&]() { on_data_status = fixture.ws->OnDataReceived(kUuid); });
+  absl::Cleanup join_recv = [&]() {
+    if (recv_thread.joinable()) {
+      fixture.ws->DrainPendingH2d();
+      recv_thread.join();
+    }
+  };
+  EXPECT_FALSE(start_hook_entered.WaitForNotificationWithTimeout(
+      absl::Milliseconds(100)));
+
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid));
+  recv_thread.join();
+  std::move(join_recv).Cancel();
+
+  ABSL_ASSERT_OK(on_data_status);
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(kUuid));
+  ASSERT_EQ(snapshots.size(), 1u);
+  ExpectHookWindow(snapshots[0], /*expected_tiled_4=*/8.0f,
+                   /*expected_tiled_16=*/4.0f, /*expected_dev_start_4=*/0.0f,
+                   /*expected_dev_start_16=*/0.0f,
+                   TiledSingleLayerSync::kNumBytes,
+                   TiledSingleLayerSync::kNumBytes);
+}
+
+TEST_F(WeightSynchronizerTest, HookedH2dDeferredTilesBeforeStartHook) {
+  std::vector<HookWindowSnapshot> snapshots;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  FillLogicalFloats(host);
+  RegisterHookRecorder(fixture, host, snapshots);
+
+  constexpr uint64_t kUuid = 1002;
+  ABSL_ASSERT_OK(
+      ArmLayer0(*fixture.ws, kUuid, tpu_sync::rpc::HOST_TILING_MODE_DEFERRED));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid));
+  ABSL_ASSERT_OK(fixture.ws->OnDataReceived(kUuid));
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(kUuid));
+
+  ASSERT_EQ(snapshots.size(), 1u);
+  ExpectHookWindow(snapshots[0], /*expected_tiled_4=*/8.0f,
+                   /*expected_tiled_16=*/4.0f, /*expected_dev_start_4=*/0.0f,
+                   /*expected_dev_start_16=*/0.0f,
+                   TiledSingleLayerSync::kNumBytes,
+                   TiledSingleLayerSync::kNumBytes);
+}
+
+TEST_F(WeightSynchronizerTest, HookedH2dPreTiledCopiesVerbatimWithoutRetiling) {
+  std::vector<HookWindowSnapshot> snapshots;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  std::vector<float> logical(TiledSingleLayerSync::kNumFloats);
+  FillLogicalFloats(logical.data());
+  ABSL_ASSERT_OK(tpu_raiden::weight_sync::TileBuffer(
+      reinterpret_cast<const uint8_t*>(logical.data()), host_buf.data(),
+      fixture.handle.shape, fixture.handle.shape.layout()));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  RegisterHookRecorder(fixture, host, snapshots);
+
+  constexpr uint64_t kUuid = 1003;
+  ABSL_ASSERT_OK(
+      ArmLayer0(*fixture.ws, kUuid, tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid));
+  ABSL_ASSERT_OK(fixture.ws->OnDataReceived(kUuid));
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(kUuid));
+
+  ASSERT_EQ(snapshots.size(), 1u);
+  ExpectHookWindow(snapshots[0], /*expected_tiled_4=*/8.0f,
+                   /*expected_tiled_16=*/4.0f, /*expected_dev_start_4=*/0.0f,
+                   /*expected_dev_start_16=*/0.0f,
+                   /*expected_last_bytes=*/0u, /*expected_total_bytes=*/0u);
+  EXPECT_EQ(fixture.ReadDeviceRaw(),
+            std::vector<float>(host, host + TiledSingleLayerSync::kNumFloats));
+}
+
+TEST_F(WeightSynchronizerTest,
+       HookedH2dOnBlockShardsReceivedRetilesConsecutiveRoundsBeforeStartHook) {
+  std::vector<HookWindowSnapshot> snapshots;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  RegisterHookRecorder(fixture, host, snapshots);
+
+  FillLogicalFloats(host, /*base=*/0.0f);
+  ABSL_ASSERT_OK(fixture.ws->OnBlockShardsReceived(
+      /*block_ids=*/{0}, /*shard_ids=*/{0}, /*uuid=*/2001));
+
+  FillLogicalFloats(host, /*base=*/100.0f);
+  ABSL_ASSERT_OK(fixture.ws->OnBlockShardsReceived(
+      /*block_ids=*/{0}, /*shard_ids=*/{0}, /*uuid=*/2002));
+
+  ExpectTwoTiledHookRounds(snapshots);
+}
+
+TEST_F(WeightSynchronizerTest,
+       HookedH2dRegisterExpectedChunksOnlyRetilesConsecutiveRounds) {
+  std::vector<HookWindowSnapshot> snapshots;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  RegisterHookRecorder(fixture, host, snapshots);
+
+  FillLogicalFloats(host, /*base=*/0.0f);
+  ABSL_ASSERT_OK(fixture.ws->RegisterExpectedChunks(/*uuid=*/2101, 1));
+  ABSL_ASSERT_OK(fixture.ws->OnDataReceived(/*uuid=*/2101));
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(/*uuid=*/2101));
+
+  FillLogicalFloats(host, /*base=*/100.0f);
+  ABSL_ASSERT_OK(fixture.ws->RegisterExpectedChunks(/*uuid=*/2102, 1));
+  ABSL_ASSERT_OK(fixture.ws->OnDataReceived(/*uuid=*/2102));
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(/*uuid=*/2102));
+
+  ExpectTwoTiledHookRounds(snapshots);
+}
+
+TEST_F(WeightSynchronizerTest,
+       HookedH2dFailureBeforeDeviceCopyDoesNotInvokeHooks) {
+  int start_hook_calls = 0;
+  int end_hook_calls = 0;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  fixture.ws->RegisterH2dStartHook([&]() { ++start_hook_calls; });
+  fixture.ws->RegisterH2dEndHook(
+      [&](const absl::Status&) { ++end_hook_calls; });
+
+  // (a1) DEFERRED mode with weights unbound before OnDataReceived: pre-hook
+  // check fails with FailedPrecondition without invoking either hook.
+  FillLogicalFloats(host);
+  fixture.ws->UnbindWeights();
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, /*uuid=*/3001,
+                           tpu_sync::rpc::HOST_TILING_MODE_DEFERRED));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, 3001));
+  EXPECT_THAT(fixture.ws->OnDataReceived(3001),
+              StatusIs(StatusCode::kFailedPrecondition, HasSubstr("unbound")));
+  EXPECT_EQ(start_hook_calls, 0);
+  EXPECT_EQ(end_hook_calls, 0);
+  EXPECT_FALSE(Peer::IsTransferCompleted(*fixture.ws, 3001));
+  EXPECT_FALSE(Peer::HasPendingH2dState(*fixture.ws, 3001));
+
+  // (a2) ON_ARRIVAL mode where tiling succeeded while bound, then weights were
+  // unbound before OnDataReceived: pre-hook check fails without invoking hooks.
+  ABSL_ASSERT_OK(fixture.ws->BindWeights({{fixture.handle}}));
+  FillLogicalFloats(host);
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, /*uuid=*/3002,
+                           tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, 3002));
+  ABSL_ASSERT_OK(Peer::WaitForTileReady(*fixture.ws, /*layer_idx=*/0));
+  fixture.ws->UnbindWeights();
+  EXPECT_THAT(fixture.ws->OnDataReceived(3002),
+              StatusIs(StatusCode::kFailedPrecondition, HasSubstr("unbound")));
+  EXPECT_EQ(start_hook_calls, 0);
+  EXPECT_EQ(end_hook_calls, 0);
+  EXPECT_FALSE(Peer::IsTransferCompleted(*fixture.ws, 3002));
+  EXPECT_FALSE(Peer::HasPendingH2dState(*fixture.ws, 3002));
+
+  // (b) ON_ARRIVAL TileLayer failure (weights unbound while armed before
+  // OnLayerDataReceived runs): OnDataReceived surfaces TileLayer's error before
+  // HookedH2d is ever entered.
+  ABSL_ASSERT_OK(fixture.ws->BindWeights({{fixture.handle}}));
+  FillLogicalFloats(host);
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, /*uuid=*/3003,
+                           tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL));
+  fixture.ws->UnbindWeights();
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, 3003));
+  EXPECT_THAT(
+      fixture.ws->OnDataReceived(3003),
+      StatusIs(StatusCode::kFailedPrecondition, HasSubstr("TileLayer")));
+  EXPECT_EQ(start_hook_calls, 0);
+  EXPECT_EQ(end_hook_calls, 0);
+  EXPECT_FALSE(Peer::IsTransferCompleted(*fixture.ws, 3003));
+  EXPECT_FALSE(Peer::HasPendingH2dState(*fixture.ws, 3003));
+
+  // Positive check: once weights are rebound, the next transfer succeeds,
+  // invokes both hooks, updates device weights, and records completion.
+  ABSL_ASSERT_OK(fixture.ws->BindWeights({{fixture.handle}}));
+  FillLogicalFloats(host);
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, /*uuid=*/3004,
+                           tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, 3004));
+  ABSL_ASSERT_OK(fixture.ws->OnDataReceived(3004));
+  EXPECT_EQ(start_hook_calls, 1);
+  EXPECT_EQ(end_hook_calls, 1);
+  EXPECT_TRUE(Peer::IsTransferCompleted(*fixture.ws, 3004));
+  ABSL_EXPECT_OK(fixture.ws->WaitForTransferCompletion(3004));
+  const std::vector<float> dev = fixture.ReadDeviceRaw();
+  EXPECT_EQ(dev[4], 8.0f);
+  EXPECT_EQ(dev[16], 4.0f);
+}
+
+TEST_F(WeightSynchronizerTest,
+       HookedH2dDeviceBufferResolverFailureDoesNotInvokeHooks) {
+  int start_hook_calls = 0;
+  int end_hook_calls = 0;
+  bool fail_resolver = true;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  fixture.ws->RegisterH2dStartHook([&]() { ++start_hook_calls; });
+  fixture.ws->RegisterH2dEndHook(
+      [&](const absl::Status&) { ++end_hook_calls; });
+  fixture.ws->SetDeviceBufferResolver(
+      [&]() -> absl::StatusOr<
+                std::vector<std::vector<raiden::RaidenBufferHandle>>> {
+        if (fail_resolver) {
+          return absl::UnavailableError("simulated resolver failure");
+        }
+        return std::vector<std::vector<raiden::RaidenBufferHandle>>{
+            {fixture.handle}};
+      });
+
+  auto run_deferred = [&](uint64_t uuid) -> absl::Status {
+    FillLogicalFloats(host);
+    ABSL_RETURN_IF_ERROR(
+        ArmLayer0(*fixture.ws, uuid, tpu_sync::rpc::HOST_TILING_MODE_DEFERRED));
+    ABSL_RETURN_IF_ERROR(
+        fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, uuid));
+    return fixture.ws->OnDataReceived(uuid);
+  };
+
+  EXPECT_THAT(run_deferred(/*uuid=*/3101),
+              StatusIs(StatusCode::kUnavailable,
+                       HasSubstr("simulated resolver failure")));
+  EXPECT_EQ(start_hook_calls, 0);
+  EXPECT_EQ(end_hook_calls, 0);
+  EXPECT_FALSE(Peer::IsTransferCompleted(*fixture.ws, 3101));
+  EXPECT_FALSE(Peer::HasPendingH2dState(*fixture.ws, 3101));
+  EXPECT_EQ(fixture.ReadDeviceRaw()[4], 0.0f);
+
+  fail_resolver = false;
+  ABSL_ASSERT_OK(run_deferred(/*uuid=*/3102));
+  EXPECT_EQ(start_hook_calls, 1);
+  EXPECT_EQ(end_hook_calls, 1);
+  EXPECT_TRUE(Peer::IsTransferCompleted(*fixture.ws, 3102));
+  const std::vector<float> dev = fixture.ReadDeviceRaw();
+  EXPECT_EQ(dev[4], 8.0f);
+  EXPECT_EQ(dev[16], 4.0f);
+}
+
+TEST_F(WeightSynchronizerTest, TileLayerRejectsTiledSizeExceedingHostBuffer) {
+  int start_hook_calls = 0;
+  int end_hook_calls = 0;
+  // Logical 5x5 F32 = 100 bytes; Tile({4, 4}) pads to 8x8 F32 = 256 bytes,
+  // exceeding the 100-byte host staging buffer (scratchpad flag is 0).
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync({5, 5}));
+  fixture.ws->RegisterH2dStartHook([&]() { ++start_hook_calls; });
+  fixture.ws->RegisterH2dEndHook(
+      [&](const absl::Status&) { ++end_hook_calls; });
+
+  constexpr uint64_t kUuid = 4001;
+  ABSL_ASSERT_OK(
+      ArmLayer0(*fixture.ws, kUuid, tpu_sync::rpc::HOST_TILING_MODE_DEFERRED));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid));
+  EXPECT_THAT(fixture.ws->OnDataReceived(kUuid),
+              StatusIs(StatusCode::kInternal,
+                       AllOf(HasSubstr("layer 0"), HasSubstr("shard 0"),
+                             HasSubstr("256"), HasSubstr("100"))));
+  EXPECT_EQ(start_hook_calls, 0);
+  EXPECT_EQ(end_hook_calls, 0);
+  EXPECT_FALSE(Peer::IsTransferCompleted(*fixture.ws, kUuid));
+  EXPECT_EQ(fixture.ws->GetMetrics().total_tiled_bytes, 0u);
+
+  EXPECT_THAT(fixture.ws->TileLayer(/*layer_idx=*/0),
+              StatusIs(StatusCode::kInternal,
+                       AllOf(HasSubstr("layer 0"), HasSubstr("shard 0"),
+                             HasSubstr("256"), HasSubstr("100"))));
+  EXPECT_EQ(fixture.ws->GetMetrics().total_tiled_bytes, 0u);
+}
+
+TEST_F(WeightSynchronizerTest, TileLayerAndH2dRejectNullHostBuffer) {
+  int start_hook_calls = 0;
+  int end_hook_calls = 0;
+  TF_ASSERT_OK_AND_ASSIGN(
+      TiledSingleLayerSync fixture,
+      CreateTiledSingleLayerSync({8, 8}, std::vector<const uint8_t*>{nullptr}));
+  fixture.ws->RegisterH2dStartHook([&]() { ++start_hook_calls; });
+  fixture.ws->RegisterH2dEndHook(
+      [&](const absl::Status&) { ++end_hook_calls; });
+
+  constexpr uint64_t kUuid = 4002;
+  ABSL_ASSERT_OK(
+      ArmLayer0(*fixture.ws, kUuid, tpu_sync::rpc::HOST_TILING_MODE_DEFERRED));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid));
+  EXPECT_THAT(fixture.ws->OnDataReceived(kUuid),
+              StatusIs(StatusCode::kInternal,
+                       AllOf(HasSubstr("layer 0"), HasSubstr("shard 0"),
+                             HasSubstr("null"))));
+  EXPECT_EQ(start_hook_calls, 0);
+  EXPECT_EQ(end_hook_calls, 0);
+  EXPECT_FALSE(Peer::IsTransferCompleted(*fixture.ws, kUuid));
+  EXPECT_EQ(fixture.ws->GetMetrics().total_tiled_bytes, 0u);
+
+  EXPECT_THAT(fixture.ws->TileLayer(/*layer_idx=*/0),
+              StatusIs(StatusCode::kInternal,
+                       AllOf(HasSubstr("layer 0"), HasSubstr("shard 0"),
+                             HasSubstr("null"))));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_fut, fixture.ws->H2d());
+  EXPECT_THAT(h2d_fut.Await(),
+              StatusIs(StatusCode::kInternal,
+                       AllOf(HasSubstr("layer 0"), HasSubstr("shard 0"),
+                             HasSubstr("null"))));
+  EXPECT_EQ(fixture.ws->GetMetrics().total_tiled_bytes, 0u);
 }
 }  // namespace
 }  // namespace weight_sync

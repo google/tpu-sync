@@ -586,16 +586,23 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // complete once it has landed in host staging; nothing is written to device
   // until an explicit H2d(). Registering either hook changes that: once a whole
   // transfer (OnDataReceived) or every shard of a block push
-  // (OnBlockShardsReceived) has landed, the synchronizer calls the start hook,
-  // copies all layers to device and waits for the copy, calls the end hook with
-  // the copy status, and only then records the transfer as complete, so
-  // WaitForTransferCompletion() returning means device weights are updated.
-  // Hooked H2Ds are serialized across concurrently completing transfers.
+  // (OnBlockShardsReceived) has landed, the synchronizer finishes all host
+  // tiling in place first, then calls the start hook, copies all layers to
+  // device and waits for the copy, calls the end hook with the copy status, and
+  // only then records the transfer as complete, so WaitForTransferCompletion()
+  // returning means device weights are updated. Hooked H2Ds are serialized
+  // across concurrently completing transfers.
   //
-  // The start hook must return only once it is safe to overwrite device
-  // weights (e.g. no model execution in flight); the end hook is always called
-  // if the start hook was, including on failure. Hooks have no effect with
-  // auto_h2d=true and must be registered before any transfer starts.
+  // Because host tiling completes before the start hook runs, the hooks bracket
+  // only the device H2D copy. Pre-hook failures (such as unbound weights, a
+  // device buffer resolver error, or a host tiling error) return immediately
+  // without invoking either hook.
+  //
+  // The start hook may block to quiesce device access (e.g. pause serving) and
+  // must return only once overwriting device weights is safe; the end hook is
+  // always called if the start hook was, including on failure. Hooks run under
+  // `h2d_hook_mu_` (no re-entering hooks or H2d()), are ignored with
+  // auto_h2d=true, and must be registered before any transfer starts.
   void RegisterH2dStartHook(absl::AnyInvocable<void()> hook)
       ABSL_LOCKS_EXCLUDED(h2d_hook_mu_);
   void RegisterH2dEndHook(absl::AnyInvocable<void(const absl::Status&)> hook)
@@ -813,8 +820,6 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Makes WaitForTransferCompletion(uuid) return `status`.
   void RecordTransferFailure(uint64_t uuid, const absl::Status& status)
       ABSL_LOCKS_EXCLUDED(completed_transfers_mu_);
-  // True if receiver `uuid` was armed with chunks for a patch layer.
-  bool IsDeltaRound(uint64_t uuid) ABSL_LOCKS_EXCLUDED(pending_h2d_mu_);
   // Completes a host-only (auto_h2d=false) DELTA round whose layers
   // `received_layers` are all in host staging: validates every segment of every
   // received patch layer against the generation its weight layer's staging
@@ -844,9 +849,17 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Returns the on-device bytes of all shards of `layer_idx`, i.e. what one
   // D2H or H2D of the layer copies.
   size_t LayerDeviceBytes(size_t layer_idx) const;
-  // Runs the start hook, copies all layers of `uuid` to device and waits,
-  // then runs the end hook with the copy status, which is returned. Holds
-  // `h2d_hook_mu_` throughout so hooked H2Ds never overlap.
+  // Prepares host staging buffers for a hooked device copy by refreshing device
+  // buffers, waiting for any in-flight explicit D2H and on-arrival tiling, and
+  // tiling any remaining logical-layout weight layers in place so the
+  // subsequent H2d() performs only the raw device copy.
+  absl::Status PrepareHostBuffersForHookedH2d(uint64_t uuid)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(h2d_hook_mu_);
+  // Finishes host tiling via PrepareHostBuffersForHookedH2d(), then runs the
+  // start hook, copies all layers of `uuid` to device and waits, and runs the
+  // end hook with the copy status, which is returned. Pre-hook failures return
+  // without invoking either hook. Holds `h2d_hook_mu_` throughout so hooked
+  // H2Ds never overlap.
   absl::Status HookedH2d(uint64_t uuid) ABSL_LOCKS_EXCLUDED(h2d_hook_mu_);
 
   // Returns InvalidArgument unless `layer_buffers` has the bound number of
@@ -874,7 +887,14 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // listener and transport server (waiting for in-flight callbacks) before any
   // member is destroyed, so a running HookedH2d() always finishes first.
   mutable absl::Mutex h2d_hook_mu_;
+  // Called synchronously inside HookedH2d() (under `h2d_hook_mu_`, only when
+  // `auto_h2d_` is false) after the full transfer lands and all host tiling
+  // completes, right before the raw device H2D copy. Clients may block here to
+  // quiesce device access (e.g. pause serving and drain in-flight runs) before
+  // weights are overwritten; must not re-enter hooks or call H2d().
   absl::AnyInvocable<void()> h2d_start_hook_ ABSL_GUARDED_BY(h2d_hook_mu_);
+  // Called under `h2d_hook_mu_` with the H2D status once the copy finishes
+  // (always invoked if `h2d_start_hook_` ran, including on failure).
   absl::AnyInvocable<void(const absl::Status&)> h2d_end_hook_
       ABSL_GUARDED_BY(h2d_hook_mu_);
   std::vector<int64_t> global_shard_indices_;
@@ -1455,9 +1475,14 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
 
   // Runs H2d() after argument validation and (when `staged` is non-null)
   // read-pin acquisition. When `staged` is non-null, awaits copy completion
-  // before returning so the caller's pin stays held across the copy.
+  // before returning so the caller's pin stays held across the copy. When
+  // `host_buffers_pre_tiled` is true (used by HookedH2d() after
+  // PrepareHostBuffersForHookedH2d()), skips WaitForAllExplicitD2h() and
+  // PrepareH2dTiling() and issues raw host-to-device copies for every weight
+  // layer.
   absl::StatusOr<raiden::PjRtCopyFuture> H2dImpl(
-      uint64_t effective_uuid, const StagedVersion* absl_nullable staged);
+      uint64_t effective_uuid, const StagedVersion* absl_nullable staged,
+      bool host_buffers_pre_tiled = false);
 
   // If `e` is inactive and its session is settled, schedules push-progress
   // cleanup in `retired` and removes `e.uuid` from live tracking.

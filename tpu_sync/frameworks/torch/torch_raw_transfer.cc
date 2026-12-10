@@ -575,4 +575,73 @@ void PreparedTorchRawTransfer::H2D() {
   }
 }
 
+PinnedHostView::PinnedHostView(const at::Tensor& tpu_tensor) {
+  auto unpacked = UnpackTorchTensor(
+      tpu_tensor, /*unsafe_skip_buffer_lock=*/true, FoldedViews::kReject);
+  AwaitReady(unpacked.buffer.buffer, "Pinned-host tensor");
+
+  xla::PjRtMemorySpace* memory_space =
+      unpacked.buffer.buffer != nullptr ? unpacked.buffer.buffer->memory_space()
+                                        : nullptr;
+  const absl::string_view kind =
+      memory_space != nullptr ? memory_space->kind() : absl::string_view();
+  if (kind != "pinned_host" && kind != "PINNED_HOST") {
+    throw std::invalid_argument(absl::StrCat(
+        "PinnedHostView requires a pinned_host tensor, got '",
+        kind.empty() ? "<null>" : kind, "'"));
+  }
+
+  size_bytes_ = unpacked.buffer.GetOnDeviceSizeInBytes();
+  void* host_ptr = unpacked.buffer.GetHostPointer();
+  if (host_ptr == nullptr && size_bytes_ > 0) {
+    throw std::invalid_argument(
+        "Raw buffer has no host-accessible pointer (not pinned_host)");
+  }
+
+  if (unpacked.buffer.shape.has_layout()) {
+    const xla::Layout& xla_layout = unpacked.buffer.shape.layout();
+    layout_ = xla_layout.ToString();
+    minor_to_major_.assign(xla_layout.minor_to_major().begin(),
+                           xla_layout.minor_to_major().end());
+    tiles_.reserve(xla_layout.tiles().size());
+    for (const xla::Tile& tile : xla_layout.tiles()) {
+      tiles_.emplace_back(tile.dimensions().begin(), tile.dimensions().end());
+    }
+  }
+
+  data_ptr_ = reinterpret_cast<uintptr_t>(host_ptr);
+  buffer_ref_ = std::move(unpacked.ref);
+  buffer_ = std::move(unpacked.buffer);
+}
+
+uintptr_t PinnedHostView::DataPtr() const { return data_ptr_; }
+
+size_t PinnedHostView::SizeBytes() const { return size_bytes_; }
+
+const std::string& PinnedHostView::Layout() const { return layout_; }
+
+const std::vector<int64_t>& PinnedHostView::MinorToMajor() const {
+  return minor_to_major_;
+}
+
+const std::vector<std::vector<int64_t>>& PinnedHostView::Tiles() const {
+  return tiles_;
+}
+
+bool PinnedHostView::IsClosed() const { return closed_; }
+
+void PinnedHostView::Close() {
+  if (closed_) {
+    return;
+  }
+  buffer_ = RaidenBufferHandle{};
+  buffer_ref_.reset();
+  data_ptr_ = 0;
+  size_bytes_ = 0;
+  layout_.clear();
+  minor_to_major_.clear();
+  tiles_.clear();
+  closed_ = true;
+}
+
 }  // namespace raiden

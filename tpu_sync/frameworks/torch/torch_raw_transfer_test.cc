@@ -16,6 +16,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "ATen/ops/equal.h"
@@ -260,6 +262,162 @@ TEST_F(TorchRawTransferTest, PacedPreparedTransferIsByteExact) {
   }
   EXPECT_LE(pacer->stats().peak_inflight_bytes,
             ScopedTinyDmaWindow::kWindowBytes);
+}
+
+xla::PjRtMemorySpace* FindPinnedHostMemorySpace(xla::PjRtDevice* device) {
+  if (auto mem = device->memory_space_by_kind("pinned_host"); mem.ok()) {
+    return mem.value();
+  }
+  for (xla::PjRtMemorySpace* ms : device->memory_spaces()) {
+    if (ms->kind() == "pinned_host" || ms->kind() == "PINNED_HOST") return ms;
+  }
+  return nullptr;
+}
+
+TEST_F(TorchRawTransferTest, PinnedHostView1DAnd2DRoundTrip) {
+  xla::PjRtMemorySpace* pinned_host = FindPinnedHostMemorySpace(device_);
+  ASSERT_NE(pinned_host, nullptr);
+
+  auto verify_shape = [&](std::vector<int64_t> dims,
+                          std::vector<int64_t> expected_minor_to_major) {
+    int64_t count = 1;
+    for (int64_t d : dims) count *= d;
+    std::vector<int32_t> initial(count);
+    for (int64_t i = 0; i < count; ++i) initial[i] = static_cast<int32_t>(i + 1);
+    TF_ASSERT_OK_AND_ASSIGN(
+        auto pjrt_buffer,
+        client_->BufferFromHostBuffer(
+            initial.data(), xla::S32, dims, /*byte_strides=*/std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            /*on_done_with_host_buffer=*/nullptr, pinned_host,
+            /*device_layout=*/nullptr));
+
+    at::Tensor tensor = ::torch::zeros(dims, ::torch::kInt32);
+    RegisterMockTensor(tensor, pjrt_buffer.get());
+
+    PinnedHostView view(tensor);
+    EXPECT_FALSE(view.IsClosed());
+    EXPECT_NE(view.DataPtr(), 0u);
+    EXPECT_EQ(view.SizeBytes(), static_cast<size_t>(count) * sizeof(int32_t));
+    EXPECT_FALSE(view.Layout().empty());
+    EXPECT_EQ(view.MinorToMajor(), expected_minor_to_major);
+
+    auto* words = reinterpret_cast<int32_t*>(view.DataPtr());
+    for (int64_t i = 0; i < count; ++i) {
+      ASSERT_EQ(words[i], static_cast<int32_t>(i + 1));
+      words[i] = static_cast<int32_t>(0x1000 + i);
+    }
+
+    std::vector<int32_t> readback(count);
+    ABSL_ASSERT_OK(
+        pjrt_buffer->CopyRawToHost(readback.data(), 0, count * sizeof(int32_t))
+            .Await());
+    for (int64_t i = 0; i < count; ++i) {
+      EXPECT_EQ(readback[i], static_cast<int32_t>(0x1000 + i));
+    }
+
+    view.Close();
+    view.Close();
+    EXPECT_TRUE(view.IsClosed());
+    EXPECT_EQ(view.DataPtr(), 0u);
+    EXPECT_EQ(view.SizeBytes(), 0u);
+    EXPECT_TRUE(view.Layout().empty());
+    EXPECT_TRUE(view.MinorToMajor().empty());
+    EXPECT_TRUE(view.Tiles().empty());
+  };
+
+  verify_shape({256}, {0});
+  verify_shape({16, 64}, {1, 0});
+}
+
+TEST_F(TorchRawTransferTest, RaidenBufferHandleCApiGetHostPointer) {
+  struct MockError {
+    std::string msg;
+  };
+  static int destroyed_buffers = 0;
+  static int destroyed_errors = 0;
+  static void* returned_ptr = nullptr;
+  static bool return_error = false;
+  destroyed_buffers = 0;
+  destroyed_errors = 0;
+
+  PJRT_Api api{};
+  api.struct_size = PJRT_Api_STRUCT_SIZE;
+  api.PJRT_Error_Message = +[](PJRT_Error_Message_Args* a) {
+    auto* err = reinterpret_cast<const MockError*>(a->error);
+    a->message = err->msg.data();
+    a->message_size = err->msg.size();
+  };
+  api.PJRT_Error_Destroy = +[](PJRT_Error_Destroy_Args* a) {
+    delete reinterpret_cast<MockError*>(a->error);
+    ++destroyed_errors;
+  };
+
+  auto mock_get = +[](PJRT_RawBuffer_GetHostPointer_Args* a) -> PJRT_Error* {
+    if (return_error) {
+      return reinterpret_cast<PJRT_Error*>(new MockError{"mock err"});
+    }
+    a->host_pointer = returned_ptr;
+    return nullptr;
+  };
+
+  int32_t backing = 42;
+  auto* raw_buf = reinterpret_cast<PJRT_RawBuffer*>(&backing);
+  auto make_handle = [&](PJRT_RawBuffer_Extension* ext) {
+    RaidenBufferHandle h;
+    h.c_raw_buffer = raw_buf;
+    h.c_hold = std::make_shared<RawBufferHolder>(&api, ext, raw_buf);
+    return h;
+  };
+
+  PJRT_RawBuffer_Extension ext{};
+  ext.base.struct_size = PJRT_RawBuffer_Extension_STRUCT_SIZE;
+  ext.PJRT_RawBuffer_Destroy = +[](PJRT_RawBuffer_Destroy_Args*) -> PJRT_Error* {
+    ++destroyed_buffers;
+    return nullptr;
+  };
+  ext.PJRT_RawBuffer_GetHostPointer = mock_get;
+
+  returned_ptr = &backing;
+  return_error = false;
+  EXPECT_EQ(make_handle(&ext).GetHostPointer(), &backing);
+
+  returned_ptr = nullptr;
+  EXPECT_EQ(make_handle(&ext).GetHostPointer(), nullptr);
+
+  return_error = true;
+  EXPECT_THROW((void)make_handle(&ext).GetHostPointer(), std::runtime_error);
+  EXPECT_EQ(destroyed_errors, 1);
+
+  ext.PJRT_RawBuffer_GetHostPointer = nullptr;
+  EXPECT_THROW((void)make_handle(&ext).GetHostPointer(), std::runtime_error);
+
+  ext.PJRT_RawBuffer_GetHostPointer = mock_get;
+  ext.base.struct_size = PJRT_RawBuffer_Extension_STRUCT_SIZE - sizeof(void*);
+  EXPECT_THROW((void)make_handle(&ext).GetHostPointer(), std::runtime_error);
+  EXPECT_EQ(destroyed_buffers, 5);
+}
+
+TEST_F(TorchRawTransferTest, PinnedHostViewRejectsInvalidInputs) {
+  TF_ASSERT_OK_AND_ASSIGN(xla::PjRtMemorySpace * device_space,
+                          device_->default_memory_space());
+  std::vector<float> initial(64, 1.0f);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto pjrt_buffer,
+      client_->BufferFromHostBuffer(
+          initial.data(), xla::F32, {64}, /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::
+              kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, device_space,
+          /*device_layout=*/nullptr));
+
+  at::Tensor non_pinned = ::torch::zeros({64}, ::torch::kFloat32);
+  RegisterMockTensor(non_pinned, pjrt_buffer.get());
+  EXPECT_THROW((void)PinnedHostView(non_pinned), std::invalid_argument);
+
+  at::Tensor unregistered = ::torch::zeros({16}, ::torch::kInt32);
+  EXPECT_THROW((void)PinnedHostView(unregistered), std::runtime_error);
 }
 
 }  // namespace

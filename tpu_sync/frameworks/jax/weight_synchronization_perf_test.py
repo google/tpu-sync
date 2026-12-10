@@ -15,7 +15,10 @@
 """End-to-end performance and profiling test for JAX Weight Synchronizer with 2D Resharding."""
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
+import gc
+import math
 import os
 import time
 from typing import List, Tuple
@@ -50,6 +53,16 @@ flags.DEFINE_integer(
 flags.DEFINE_integer(
     "group_size", 1, "Number of weights to group per transfer request."
 )
+
+
+def _host_l2_norm_f64(arr: np.ndarray, chunk_size: int = 1024 * 1024) -> float:
+  """Computes L2 norm in float64 using bounded chunks to avoid float32 drift."""
+  flat = arr.ravel()
+  sq_sum = 0.0
+  for start in range(0, flat.size, chunk_size):
+    chunk = flat[start : start + chunk_size].astype(np.float64)
+    sq_sum += float(np.dot(chunk, chunk))
+  return math.sqrt(sq_sum)
 
 
 @dataclass
@@ -300,13 +313,17 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
     src_shardings = []
     dst_shardings = []
     names = []
-    expected_numpy = []
 
     total_elements = 0
     total_bytes = 0
 
     # 1. Allocate and initialize synthetic weights on source and destination
-    # sub-slices
+    # sub-slices. Cache jit functions by (shape, pspec) to avoid compiling
+    # hundreds of redundant executables across repeated decoder layers.
+    src_replicated_sharding = jax.sharding.NamedSharding(self.src_mesh, P())
+    normal_init_fns = {}
+    zeros_init_fns = {}
+    pre_sync_digests = []
     for shape, pspec, name in specs:
       names.append(name)
       s_shd = jax.sharding.NamedSharding(self.src_mesh, pspec)
@@ -314,29 +331,57 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       src_shardings.append(s_shd)
       dst_shardings.append(d_shd)
 
+      cache_key = (shape, pspec)
+      if cache_key not in normal_init_fns:
+
+        def _init_src_and_digest(k, s=shape):
+          arr = jax.random.normal(k, shape=s, dtype=jnp.float32)
+          return (
+              arr,
+              jnp.sum(arr),
+              jnp.linalg.norm(arr),
+              jnp.min(arr),
+              jnp.max(arr),
+          )
+
+        normal_init_fns[cache_key] = jax.jit(
+            _init_src_and_digest,
+            out_shardings=(
+                s_shd,
+                src_replicated_sharding,
+                src_replicated_sharding,
+                src_replicated_sharding,
+                src_replicated_sharding,
+            ),
+        )
+        zeros_init_fns[cache_key] = jax.jit(
+            lambda s=shape: jnp.zeros(s, dtype=jnp.float32),
+            out_shardings=d_shd,
+        )
+
       key, subkey = jax.random.split(key)
-      # Allocate source array with random values
-      src_arr = jax.jit(
-          lambda k: jax.random.normal(k, shape=shape, dtype=jnp.float32),
-          out_shardings=s_shd,
-      )(subkey)
-      src_arr.block_until_ready()
+      # Allocate source array with random values and capture pre-sync digest
+      src_arr, pre_sum, pre_l2, pre_min, pre_max = normal_init_fns[cache_key](
+          subkey
+      )
+      jax.block_until_ready((src_arr, pre_sum, pre_l2, pre_min, pre_max))
       src_arrays.append(src_arr)
+      pre_sync_digests.append(
+          (float(pre_sum), float(pre_l2), float(pre_min), float(pre_max))
+      )
 
       # Allocate destination array with zeros
-      dst_arr = jax.jit(
-          lambda: jnp.zeros(shape, dtype=jnp.float32),
-          out_shardings=d_shd,
-      )()
+      dst_arr = zeros_init_fns[cache_key]()
       dst_arr.block_until_ready()
       dst_arrays.append(dst_arr)
-
-      # Record reference numpy values for exact numerical parity verification
-      expected_numpy.append(np.asarray(jax.device_get(src_arr)))
 
       num_elem = int(np.prod(shape))
       total_elements += num_elem
       total_bytes += num_elem * 4
+
+    del normal_init_fns
+    jax.clear_caches()
+    gc.collect()
 
     total_size_mb = total_bytes / 1e6
     total_size_gb = total_bytes / 1e9
@@ -382,99 +427,73 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
         port=0,
         worker_rpc_client=controller_network_client,
     )
-    controller_server = raiden_controller.RaidenControllerServer(controller)
-    controller_server.start()
-    controller_port = controller_server.port
-    logging.info("Controller running on port %d", controller_port)
+    with contextlib.ExitStack() as stack:
+      controller_server = raiden_controller.RaidenControllerServer(controller)
+      controller_server.start()
+      stack.callback(controller_server.stop)
+      controller_port = controller_server.port
+      logging.info("Controller running on port %d", controller_port)
 
-    ws_source = weight_synchronizer.WeightSynchronizer(
-        jax_arrays=src_arrays,
-        local_port=0,
-        listener_port=0,
-        unsafe_skip_buffer_lock=False,
-        bind_ip="127.0.0.1",
-    )
-    ws_dest = weight_synchronizer.WeightSynchronizer(
-        jax_arrays=dst_arrays,
-        local_port=0,
-        listener_port=0,
-        unsafe_skip_buffer_lock=False,
-        bind_ip="127.0.0.1",
-    )
+      ws_source = weight_synchronizer.WeightSynchronizer(
+          jax_arrays=src_arrays,
+          local_port=0,
+          listener_port=0,
+          unsafe_skip_buffer_lock=False,
+          bind_ip="127.0.0.1",
+      )
+      stack.callback(ws_source.shutdown)
+      ws_dest = weight_synchronizer.WeightSynchronizer(
+          jax_arrays=dst_arrays,
+          local_port=0,
+          listener_port=0,
+          unsafe_skip_buffer_lock=False,
+          bind_ip="127.0.0.1",
+      )
+      stack.callback(ws_dest.shutdown)
 
-    src_unit = raiden_controller.RaidenId("trainer", "0", "weights")
-    dst_unit = raiden_controller.RaidenId("sampler", "0", "weights")
+      src_unit = raiden_controller.RaidenId("trainer", "0", "weights")
+      dst_unit = raiden_controller.RaidenId("sampler", "0", "weights")
 
-    src_variable_protos = self._build_variable_protos(
-        src_arrays, src_shardings, names
-    )
-    dst_variable_protos = self._build_variable_protos(
-        dst_arrays, dst_shardings, names
-    )
+      src_variable_protos = self._build_variable_protos(
+          src_arrays, src_shardings, names
+      )
+      dst_variable_protos = self._build_variable_protos(
+          dst_arrays, dst_shardings, names
+      )
 
-    ctrl_client = raiden_controller.RaidenControllerClientFacade(
-        f"127.0.0.1:{controller_port}",
-        name_resolver=None,
-    )
-    ctrl_client.register_work_unit(
-        src_unit,
-        [f"127.0.0.1:{ws_source.local_port}"] * len(self.src_devices),
-        f"127.0.0.1:{ws_source.listener_port}",
-        mesh_shape=[self.src_mesh.shape["fsdp"], self.src_mesh.shape["tp"]],
-        variables=src_variable_protos,
-        mesh_axes=list(self.src_mesh.axis_names),
-    )
-    ctrl_client.register_work_unit(
-        dst_unit,
-        [f"127.0.0.1:{ws_dest.local_port}"] * len(self.dst_devices),
-        f"127.0.0.1:{ws_dest.listener_port}",
-        mesh_shape=[self.dst_mesh.shape["fsdp"], self.dst_mesh.shape["tp"]],
-        variables=dst_variable_protos,
-        mesh_axes=list(self.dst_mesh.axis_names),
-    )
+      ctrl_client = raiden_controller.RaidenControllerClientFacade(
+          f"127.0.0.1:{controller_port}",
+          name_resolver=None,
+      )
+      ctrl_client.register_work_unit(
+          src_unit,
+          [f"127.0.0.1:{ws_source.local_port}"] * len(self.src_devices),
+          f"127.0.0.1:{ws_source.listener_port}",
+          mesh_shape=[self.src_mesh.shape["fsdp"], self.src_mesh.shape["tp"]],
+          variables=src_variable_protos,
+          mesh_axes=list(self.src_mesh.axis_names),
+      )
+      ctrl_client.register_work_unit(
+          dst_unit,
+          [f"127.0.0.1:{ws_dest.local_port}"] * len(self.dst_devices),
+          f"127.0.0.1:{ws_dest.listener_port}",
+          mesh_shape=[self.dst_mesh.shape["fsdp"], self.dst_mesh.shape["tp"]],
+          variables=dst_variable_protos,
+          mesh_axes=list(self.dst_mesh.axis_names),
+      )
 
-    # 4. Multi-iteration Timed Benchmark Run
-    num_iters = FLAGS.benchmark_iterations
-    d2h_latencies = []
-    h2h_latencies = []
-    h2d_latencies = []
-    e2e_latencies = []
+      # 4. Multi-iteration Timed Benchmark Run
+      num_iters = FLAGS.benchmark_iterations
+      d2h_latencies = []
+      h2h_latencies = []
+      h2d_latencies = []
+      e2e_latencies = []
 
-    logging.info("Executing %d benchmark iterations...", num_iters)
+      logging.info("Executing %d benchmark iterations...", num_iters)
 
-    # Warmup transfer to initialize connections and transfer metadata
-    logging.info("Executing warmup transfer...")
-    ws_source.d2h()
-    future = controller.start_transfer(
-        src_units=[src_unit],
-        dst_units=[dst_unit],
-        dst_mem_type=raiden_controller.RaidenMemoryType.DRAM,
-        use_block_chunks=True,
-        is_sender=True,
-        expected_block_count=0,
-        uuid=999,
-        req_id="warmup",
-        group_size=FLAGS.group_size,
-    )
-    loop = asyncio.new_event_loop()
-    try:
-      loop.run_until_complete(future.wait())
-    finally:
-      loop.close()
-    ws_dest.h2d()
-
-    for it in range(num_iters):
-      logging.info("--- Benchmark Iteration %d/%d ---", it + 1, num_iters)
-
-      # Stage 2: Device-to-Host (D2H) Staging
-      t0 = time.perf_counter()
+      # Warmup transfer to initialize connections and transfer metadata
+      logging.info("Executing warmup transfer...")
       ws_source.d2h()
-      t1 = time.perf_counter()
-      d2h_elapsed = t1 - t0
-      d2h_latencies.append(d2h_elapsed)
-
-      # Stage 3: Host-to-Host (H2H) P2P Loopback Transfer
-      t2 = time.perf_counter()
       future = controller.start_transfer(
           src_units=[src_unit],
           dst_units=[dst_unit],
@@ -482,8 +501,8 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
           use_block_chunks=True,
           is_sender=True,
           expected_block_count=0,
-          uuid=1000 + it,
-          req_id=f"bench_iter_{it}",
+          uuid=999,
+          req_id="warmup",
           group_size=FLAGS.group_size,
       )
       loop = asyncio.new_event_loop()
@@ -491,41 +510,112 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
         loop.run_until_complete(future.wait())
       finally:
         loop.close()
-      t3 = time.perf_counter()
-      h2h_elapsed = t3 - t2
-      h2h_latencies.append(h2h_elapsed)
-
-      # Stage 4: Host-to-Device (H2D) Ingestion
-      t4 = time.perf_counter()
       ws_dest.h2d()
-      t5 = time.perf_counter()
-      h2d_elapsed = t5 - t4
-      h2d_latencies.append(h2d_elapsed)
 
-      logging.info(
-          "Iter %d: D2H = %.3f ms (%.2f GB/s), H2H = %.3f ms (%.2f GB/s), H2D ="
-          " %.3f ms (%.2f GB/s)",
-          it + 1,
-          d2h_elapsed * 1000.0,
-          total_size_gb / max(d2h_elapsed, 1e-9),
-          h2h_elapsed * 1000.0,
-          total_size_gb / max(h2h_elapsed, 1e-9),
-          h2d_elapsed * 1000.0,
-          total_size_gb / max(h2d_elapsed, 1e-9),
-      )
+      for it in range(num_iters):
+        logging.info("--- Benchmark Iteration %d/%d ---", it + 1, num_iters)
 
-      e2e_elapsed = d2h_elapsed + h2h_elapsed + h2d_elapsed
-      e2e_latencies.append(e2e_elapsed)
+        # Stage 2: Device-to-Host (D2H) Staging
+        t0 = time.perf_counter()
+        ws_source.d2h()
+        t1 = time.perf_counter()
+        d2h_elapsed = t1 - t0
+        d2h_latencies.append(d2h_elapsed)
+
+        # Stage 3: Host-to-Host (H2H) P2P Loopback Transfer
+        t2 = time.perf_counter()
+        future = controller.start_transfer(
+            src_units=[src_unit],
+            dst_units=[dst_unit],
+            dst_mem_type=raiden_controller.RaidenMemoryType.DRAM,
+            use_block_chunks=True,
+            is_sender=True,
+            expected_block_count=0,
+            uuid=1000 + it,
+            req_id=f"bench_iter_{it}",
+            group_size=FLAGS.group_size,
+        )
+        loop = asyncio.new_event_loop()
+        try:
+          loop.run_until_complete(future.wait())
+        finally:
+          loop.close()
+        t3 = time.perf_counter()
+        h2h_elapsed = t3 - t2
+        h2h_latencies.append(h2h_elapsed)
+
+        # Stage 4: Host-to-Device (H2D) Ingestion
+        t4 = time.perf_counter()
+        ws_dest.h2d()
+        t5 = time.perf_counter()
+        h2d_elapsed = t5 - t4
+        h2d_latencies.append(h2d_elapsed)
+
+        logging.info(
+            "Iter %d: D2H = %.3f ms (%.2f GB/s), H2H = %.3f ms (%.2f GB/s), H2D"
+            " = %.3f ms (%.2f GB/s)",
+            it + 1,
+            d2h_elapsed * 1000.0,
+            total_size_gb / max(d2h_elapsed, 1e-9),
+            h2h_elapsed * 1000.0,
+            total_size_gb / max(h2h_elapsed, 1e-9),
+            h2d_elapsed * 1000.0,
+            total_size_gb / max(h2d_elapsed, 1e-9),
+        )
+
+        e2e_elapsed = d2h_elapsed + h2h_elapsed + h2d_elapsed
+        e2e_latencies.append(e2e_elapsed)
+
+    # Full-model synchronizers and controller were shut down by ExitStack above;
+    # drop local references before Stage 5 verification and Stage 6 profiling so
+    # host parity and single-layer buffers do not stack on full-model staging.
+    del ws_source, ws_dest
+    gc.collect()
 
     # 5. End-to-End Numerical Parity Verification
+    # Stream one tensor at a time from source and destination devices so a full
+    # host copy of all reference weights does not remain resident during Stages
+    # 2-6, and verify each source tensor against its Stage 1 pre-sync digest so
+    # post-transfer source corruption/zeroing cannot pass parity.
     logging.info(
         "Verifying 100% numerical parity between Source and Destination"
         " tensors..."
     )
-    for idx, (name, dst_arr, exp_np) in enumerate(
-        zip(names, dst_arrays, expected_numpy)
+    for idx, (name, src_arr, dst_arr, pre_digest) in enumerate(
+        zip(names, src_arrays, dst_arrays, pre_sync_digests)
     ):
+      pre_sum, pre_l2, pre_min, pre_max = pre_digest
+      self.assertGreater(
+          pre_l2,
+          1e-7,
+          f"Pre-sync source tensor {name} unexpectedly had near-zero L2 norm!",
+      )
+      exp_np = np.asarray(jax.device_get(src_arr))
       actual_np = np.asarray(jax.device_get(dst_arr))
+      np.testing.assert_allclose(
+          _host_l2_norm_f64(exp_np),
+          pre_l2,
+          rtol=1e-4,
+          atol=1e-4,
+          err_msg=f"Source tensor {name} L2 norm changed after sync!",
+      )
+      np.testing.assert_allclose(
+          float(np.sum(exp_np, dtype=np.float64)),
+          pre_sum,
+          rtol=1e-3,
+          atol=max(1e-3, 1e-3 * pre_l2),
+          err_msg=f"Source tensor {name} sum changed after sync!",
+      )
+      self.assertEqual(
+          float(np.min(exp_np)),
+          pre_min,
+          f"Source tensor {name} min changed after sync!",
+      )
+      self.assertEqual(
+          float(np.max(exp_np)),
+          pre_max,
+          f"Source tensor {name} max changed after sync!",
+      )
       max_abs_diff = np.max(np.abs(actual_np - exp_np))
       if idx % 5 == 0:
         logging.info(
@@ -545,17 +635,21 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
               " resharding!"
           ),
       )
+      del exp_np, actual_np
 
     logging.info(
         f"[SUCCESS] 100% numerical parity verified across all {total_weights}"
         " tensors after 2D resharding."
     )
 
+    del dst_arrays
+    gc.collect()
+
     # 6. Measure Individual DMA Latencies & Timeline Interleaving
     logging.info("Profiling individual layer DMA calls & temporal timeline...")
     dma_events: List[DmaEventRecord] = []
 
-    for name, s_arr, d_shd in zip(names, src_arrays, dst_shardings):
+    for (_, pspec, name), s_arr in zip(specs, src_arrays):
       single_bytes = int(np.prod(s_arr.shape)) * s_arr.dtype.itemsize
       # Single-tensor D2H (zero-copy physical DMA)
       ws_single_src = weight_synchronizer.WeightSynchronizer(
@@ -565,14 +659,18 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
           unsafe_skip_buffer_lock=False,
           bind_ip="127.0.0.1",
       )
-      ws_single_src.test_only_set_skip_tiling(True)
-      # Warmup
-      ws_single_src.d2h()
-      t_d2h_s = time.perf_counter()
-      ws_single_src.d2h()
-      t_d2h_e = time.perf_counter()
-      d2h_dur_ms = (t_d2h_e - t_d2h_s) * 1000.0
-      d2h_bw = (single_bytes / 1e9) / max(t_d2h_e - t_d2h_s, 1e-9)
+      try:
+        ws_single_src.test_only_set_skip_tiling(True)
+        # Warmup
+        ws_single_src.d2h()
+        t_d2h_s = time.perf_counter()
+        ws_single_src.d2h()
+        t_d2h_e = time.perf_counter()
+        d2h_dur_ms = (t_d2h_e - t_d2h_s) * 1000.0
+        d2h_bw = (single_bytes / 1e9) / max(t_d2h_e - t_d2h_s, 1e-9)
+      finally:
+        ws_single_src.shutdown()
+      del ws_single_src
 
       dma_events.append(
           DmaEventRecord(
@@ -588,10 +686,7 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
       )
 
       # Single-tensor H2D (zero-copy physical DMA)
-      scratch_d_arr = jax.jit(
-          lambda: jnp.zeros(s_arr.shape, dtype=s_arr.dtype),
-          out_shardings=d_shd,
-      )()
+      scratch_d_arr = zeros_init_fns[(s_arr.shape, pspec)]()
       scratch_d_arr.block_until_ready()
 
       ws_single_dst = weight_synchronizer.WeightSynchronizer(
@@ -601,14 +696,18 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
           unsafe_skip_buffer_lock=False,
           bind_ip="127.0.0.1",
       )
-      ws_single_dst.test_only_set_skip_tiling(True)
-      # Warmup
-      ws_single_dst.h2d()
-      t_h2d_s = time.perf_counter()
-      ws_single_dst.h2d()
-      t_h2d_e = time.perf_counter()
-      h2d_dur_ms = (t_h2d_e - t_h2d_s) * 1000.0
-      h2d_bw = (single_bytes / 1e9) / max(t_h2d_e - t_h2d_s, 1e-9)
+      try:
+        ws_single_dst.test_only_set_skip_tiling(True)
+        # Warmup
+        ws_single_dst.h2d()
+        t_h2d_s = time.perf_counter()
+        ws_single_dst.h2d()
+        t_h2d_e = time.perf_counter()
+        h2d_dur_ms = (t_h2d_e - t_h2d_s) * 1000.0
+        h2d_bw = (single_bytes / 1e9) / max(t_h2d_e - t_h2d_s, 1e-9)
+      finally:
+        ws_single_dst.shutdown()
+      del ws_single_dst, scratch_d_arr
 
       dma_events.append(
           DmaEventRecord(
@@ -694,9 +793,6 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
 
     # 10. Print DMA Timeline Visualization along Time Axis
     self._print_dma_timeline_visualization(dma_events)
-
-    # 9. Clean Shutdown
-    controller_server.stop()
 
 
 if __name__ == "__main__":

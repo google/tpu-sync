@@ -15,6 +15,8 @@
 """Distributed multi-process perf test for PyTorch weight synchronization."""
 
 import asyncio
+from collections.abc import Mapping, Sequence
+import gc
 import os
 import pathlib
 import socket
@@ -342,11 +344,12 @@ def get_qwen3_5_35b_specs(
 
 def generate_local_shard(
     global_shape: tuple[int, ...],
-    spec_axes: list[str],
-    mesh_shape_dict: dict[str, int],
+    spec_axes: Sequence[str],
+    mesh_shape_dict: Mapping[str, int],
     rank: int,
     layer_idx: int,
     dtype: Any = np.float32,
+    dim0_slice: tuple[int, int] | None = None,
 ) -> np.ndarray:
   """Generates local shard directly from coordinates without global arrays.
 
@@ -361,9 +364,11 @@ def generate_local_shard(
     rank: Mesh rank index of this worker.
     layer_idx: Unique index of the tensor/layer.
     dtype: Numpy dtype for the array.
+    dim0_slice: Optional `(start, end)` slice along axis 0 of the local shard to
+      bound peak host memory during chunked verification.
 
   Returns:
-    Numpy ndarray containing the local tensor shard.
+    Numpy ndarray containing the local tensor shard (or its dim-0 slice).
   """
   fsdp_size = mesh_shape_dict.get("fsdp", 1)
   tp_size = mesh_shape_dict.get("tp", 1)
@@ -386,6 +391,22 @@ def generate_local_shard(
     else:
       ranges.append((0, dim_size))
       local_dims.append(dim_size)
+
+  if dim0_slice is not None:
+    if not ranges:
+      raise ValueError(
+          f"dim0_slice={dim0_slice} is invalid for 0-D tensor"
+          f" (global_shape={global_shape})"
+      )
+    sl_start, sl_end = dim0_slice
+    if not (0 <= sl_start <= sl_end <= local_dims[0]):
+      raise ValueError(
+          f"dim0_slice={dim0_slice} out of bounds for dim 0 size"
+          f" {local_dims[0]} (global_shape={global_shape})"
+      )
+    base_start = ranges[0][0]
+    ranges[0] = (base_start + sl_start, base_start + sl_end)
+    local_dims[0] = sl_end - sl_start
 
   val = (layer_idx % 50 + 1) * 0.01
   if len(local_dims) == 1:
@@ -514,15 +535,134 @@ def _allocate_worker_tensors(
           layer_idx=idx,
           dtype=np.float32,
       )
-      t = torch.from_numpy(np.ascontiguousarray(shard)).to(
+      t = torch.from_numpy(np.asarray(shard, order="C")).to(
           device=device, dtype=dtype
       )
+      del shard
     else:
       sharding_shape = [mesh_shape_dict.get(axis, 1) for axis in spec_axes]
       local_shape = tuple(g // s for g, s in zip(global_shape, sharding_shape))
       t = torch.zeros(local_shape, dtype=dtype, device=device)
     tensors.append(t)
+  gc.collect()
   return tensors
+
+
+_PARITY_CHUNK_ELEMENTS = 16 * 1024 * 1024
+
+
+def _expected_local_shape(
+    global_shape: tuple[int, ...],
+    spec_axes: Sequence[str],
+    mesh_shape_dict: Mapping[str, int],
+) -> tuple[int, ...]:
+  """Computes the expected local shard shape for a tensor spec."""
+  return tuple(
+      dim_size
+      // (mesh_shape_dict.get(axis, 1) if axis in ("fsdp", "tp") else 1)
+      for dim_size, axis in zip(global_shape, spec_axes, strict=True)
+  )
+
+
+def _verify_rank_parity(
+    rank: int,
+    local_rank: int,
+    specs: Sequence[tuple[tuple[int, ...], Sequence[str], str]],
+    dst_mesh_dict: Mapping[str, int],
+    local_tensors: Sequence[torch.Tensor],
+    phase: str,
+) -> None:
+  """Verifies one destination rank's tensors in bounded memory chunks."""
+  if len(local_tensors) != len(specs):
+    raise AssertionError(
+        f"[Rank {rank}] {phase} tensor count mismatch:"
+        f" actual={len(local_tensors)}, expected={len(specs)}"
+    )
+  for idx, (global_shape, spec_axes, name) in enumerate(specs):
+    expected_shape = _expected_local_shape(
+        global_shape=global_shape,
+        spec_axes=spec_axes,
+        mesh_shape_dict=dst_mesh_dict,
+    )
+    local_tensor = local_tensors[idx]
+    if tuple(local_tensor.shape) != expected_shape:
+      raise AssertionError(
+          f"[Rank {rank}] {phase} shape mismatch at tensor {idx}"
+          f" ({name}): actual={tuple(local_tensor.shape)},"
+          f" expected={expected_shape}"
+      )
+    local_cpu = local_tensor.cpu()
+    if local_cpu.ndim == 0 or local_cpu.shape[0] == 0:
+      dim0_slices: Sequence[tuple[int, int] | None] = (None,)
+    else:
+      dim0 = expected_shape[0]
+      elems_per_row = max(1, local_cpu.numel() // dim0)
+      rows_per_chunk = max(1, _PARITY_CHUNK_ELEMENTS // elems_per_row)
+      dim0_slices = [
+          (start, min(start + rows_per_chunk, dim0))
+          for start in range(0, dim0, rows_per_chunk)
+      ]
+    for dim0_slice in dim0_slices:
+      expected_shard = generate_local_shard(
+          global_shape=global_shape,
+          spec_axes=spec_axes,
+          mesh_shape_dict=dst_mesh_dict,
+          rank=local_rank,
+          layer_idx=idx,
+          dtype=np.float32,
+          dim0_slice=dim0_slice,
+      )
+      actual_slice = (
+          local_cpu
+          if dim0_slice is None
+          else local_cpu[dim0_slice[0] : dim0_slice[1]]
+      )
+      expected_cpu = torch.from_numpy(np.asarray(expected_shard, order="C")).to(
+          dtype=actual_slice.dtype
+      )
+      del expected_shard
+      if not torch.equal(actual_slice, expected_cpu):
+        if actual_slice.shape != expected_cpu.shape:
+          raise AssertionError(
+              f"[Rank {rank}] {phase} shape mismatch at tensor {idx}"
+              f" ({name}): actual={actual_slice.shape},"
+              f" expected={expected_cpu.shape}"
+          )
+        if actual_slice.numel() > 0:
+          diff = torch.abs(actual_slice.float() - expected_cpu.float())
+          max_diff = torch.max(diff).item()
+          del diff
+          if not (max_diff <= 1e-2):
+            raise AssertionError(
+                f"[Rank {rank}] {phase} parity failed at tensor {idx}"
+                f" ({name}): max_diff={max_diff}"
+            )
+      del actual_slice, expected_cpu
+    del local_cpu
+  gc.collect()
+
+
+def _verify_destination_parity(
+    rank: int,
+    local_rank: int,
+    dst_ranks: Sequence[int],
+    specs: Sequence[tuple[tuple[int, ...], Sequence[str], str]],
+    dst_mesh_dict: Mapping[str, int],
+    local_tensors: Sequence[torch.Tensor],
+    phase: str,
+) -> None:
+  """Verifies destination tensor parity one rank and chunk at a time."""
+  for target_rank in dst_ranks:
+    if rank == target_rank:
+      _verify_rank_parity(
+          rank=rank,
+          local_rank=local_rank,
+          specs=specs,
+          dst_mesh_dict=dst_mesh_dict,
+          local_tensors=local_tensors,
+          phase=phase,
+      )
+    dist.barrier()
 
 
 def _compute_skip_tiling_map(
@@ -582,14 +722,15 @@ def _run_distributed_worker(
     dtype_str: str,
 ) -> None:
   """Main SPMD worker function executed in each TPU subprocess."""
-  del world_size
   dist.init_process_group(backend="tpu_dist")
   device = torch.device("tpu")
   torch_dtype, item_size = _resolve_torch_dtype(dtype_str)
 
-  is_source = rank < 4
+  num_source_ranks = 4
+  is_source = rank < num_source_ranks
   role = "source" if is_source else "destination"
-  local_rank = rank if is_source else rank - 4
+  local_rank = rank if is_source else rank - num_source_ranks
+  dst_ranks = range(num_source_ranks, world_size)
 
   src_mesh_dict = {"fsdp": 4, "tp": 1}
   dst_mesh_dict = {"fsdp": 1, "tp": 4}
@@ -737,31 +878,15 @@ def _run_distributed_worker(
     dist.barrier()
 
     # Numerical parity verification after warmup
-    if not is_source:
-      dst_specs = specs
-      for idx, (global_shape, spec_axes, name) in enumerate(dst_specs):
-        expected_shard = generate_local_shard(
-            global_shape=global_shape,
-            spec_axes=spec_axes,
-            mesh_shape_dict=dst_mesh_dict,
-            rank=local_rank,
-            layer_idx=idx,
-            dtype=np.float32,
-        )
-        local_cpu = local_tensors[idx].cpu()
-        expected_cpu = torch.from_numpy(
-            np.ascontiguousarray(expected_shard)
-        ).to(dtype=local_cpu.dtype)
-        if not torch.equal(local_cpu, expected_cpu):
-          diff = torch.abs(local_cpu.float() - expected_cpu.float())
-          max_diff = torch.max(diff).item()
-          if max_diff > 1e-2:
-            raise AssertionError(
-                f"[Rank {rank}] Warmup parity failed at tensor {idx} ({name}):"
-                f" max_diff={max_diff}"
-            )
-
-    dist.barrier()
+    _verify_destination_parity(
+        rank=rank,
+        local_rank=local_rank,
+        dst_ranks=dst_ranks,
+        specs=specs,
+        dst_mesh_dict=dst_mesh_dict,
+        local_tensors=local_tensors,
+        phase="Warmup",
+    )
     if rank == 0:
       msg = "Warmup numerical parity check passed!"
       print(msg, flush=True)
@@ -833,32 +958,22 @@ def _run_distributed_worker(
         print(msg, flush=True)
         logging.info(msg)
 
-    # Post-benchmark parity verification
-    if not is_source:
-      dst_specs = specs
-      for idx, (global_shape, spec_axes, name) in enumerate(dst_specs):
-        expected_shard = generate_local_shard(
-            global_shape=global_shape,
-            spec_axes=spec_axes,
-            mesh_shape_dict=dst_mesh_dict,
-            rank=local_rank,
-            layer_idx=idx,
-            dtype=np.float32,
-        )
-        local_cpu = local_tensors[idx].cpu()
-        expected_cpu = torch.from_numpy(
-            np.ascontiguousarray(expected_shard)
-        ).to(dtype=local_cpu.dtype)
-        if not torch.equal(local_cpu, expected_cpu):
-          diff = torch.abs(local_cpu.float() - expected_cpu.float())
-          max_diff = torch.max(diff).item()
-          if max_diff > 1e-2:
-            raise AssertionError(
-                f"[Rank {rank}] Post-benchmark parity failed at tensor {idx}"
-                f" ({name}): max_diff={max_diff}"
-            )
-
+    # Release host staging buffers before post-benchmark parity verification.
+    ws.shutdown()
+    ws = None
+    gc.collect()
     dist.barrier()
+
+    # Post-benchmark parity verification
+    _verify_destination_parity(
+        rank=rank,
+        local_rank=local_rank,
+        dst_ranks=dst_ranks,
+        specs=specs,
+        dst_mesh_dict=dst_mesh_dict,
+        local_tensors=local_tensors,
+        phase="Post-benchmark",
+    )
 
     if rank == 0:
       total_gb = total_bytes / 1e9
@@ -972,6 +1087,112 @@ class WeightSynchronizationPerfTest(parameterized.TestCase):
     specs = get_qwen3_5_35b_specs(num_layers=4, tp_size=4)
     # 3 GDN layers * 19 tensors + 1 Full Attn layer * 16 tensors + 3 global = 79
     self.assertLen(specs, 79)
+
+  def test_generate_local_shard_dim0_slice(self):
+    mesh_dict = {"fsdp": 1, "tp": 4}
+    full = generate_local_shard(
+        global_shape=(16, 8),
+        spec_axes=["", "tp"],
+        mesh_shape_dict=mesh_dict,
+        rank=1,
+        layer_idx=3,
+    )
+    sliced = generate_local_shard(
+        global_shape=(16, 8),
+        spec_axes=["", "tp"],
+        mesh_shape_dict=mesh_dict,
+        rank=1,
+        layer_idx=3,
+        dim0_slice=(4, 12),
+    )
+    np.testing.assert_array_equal(sliced, full[4:12])
+    with self.assertRaises(ValueError):
+      generate_local_shard(
+          global_shape=(),
+          spec_axes=[],
+          mesh_shape_dict=mesh_dict,
+          rank=0,
+          layer_idx=0,
+          dim0_slice=(0, 1),
+      )
+    for bad_slice in [(-1, 4), (5, 4), (0, 17)]:
+      with self.assertRaises(ValueError):
+        generate_local_shard(
+            global_shape=(16, 8),
+            spec_axes=["", "tp"],
+            mesh_shape_dict=mesh_dict,
+            rank=1,
+            layer_idx=3,
+            dim0_slice=bad_slice,
+        )
+
+  def test_verify_rank_parity_edge_cases(self):
+    mesh_dict = {"fsdp": 1, "tp": 4}
+    scalar_specs = [((), [], "scalar")]
+    _verify_rank_parity(
+        rank=4,
+        local_rank=0,
+        specs=scalar_specs,
+        dst_mesh_dict=mesh_dict,
+        local_tensors=[torch.tensor(0.0, dtype=torch.bfloat16)],
+        phase="Unit",
+    )
+
+    empty_specs = [((0, 8), ["", "tp"], "empty_dim0")]
+    _verify_rank_parity(
+        rank=4,
+        local_rank=0,
+        specs=empty_specs,
+        dst_mesh_dict=mesh_dict,
+        local_tensors=[torch.zeros((0, 2), dtype=torch.bfloat16)],
+        phase="Unit",
+    )
+
+    matrix_specs = [((16, 8), ["", "tp"], "matrix")]
+    valid_matrix = torch.from_numpy(
+        np.asarray(
+            generate_local_shard(
+                global_shape=(16, 8),
+                spec_axes=["", "tp"],
+                mesh_shape_dict=mesh_dict,
+                rank=1,
+                layer_idx=0,
+                dtype=np.float32,
+            ),
+            order="C",
+        )
+    ).to(dtype=torch.bfloat16)
+    _verify_rank_parity(
+        rank=5,
+        local_rank=1,
+        specs=matrix_specs,
+        dst_mesh_dict=mesh_dict,
+        local_tensors=[valid_matrix],
+        phase="Unit",
+    )
+
+    with self.assertRaisesRegex(AssertionError, "shape mismatch"):
+      _verify_rank_parity(
+          rank=5,
+          local_rank=1,
+          specs=matrix_specs,
+          dst_mesh_dict=mesh_dict,
+          local_tensors=[valid_matrix[:8]],
+          phase="Unit",
+      )
+
+    for bad_value in (float("nan"), float("inf")):
+      corrupted = valid_matrix.clone()
+      corrupted[0, 0] = bad_value
+      with self.assertRaisesRegex(AssertionError, "parity failed"):
+        _verify_rank_parity(
+            rank=5,
+            local_rank=1,
+            specs=matrix_specs,
+            dst_mesh_dict=mesh_dict,
+            local_tensors=[corrupted],
+            phase="Unit",
+        )
 
   def test_weight_synchronization_perf(self):
     world_size = 8

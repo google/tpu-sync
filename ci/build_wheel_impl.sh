@@ -39,9 +39,10 @@
 #   RAIDEN_TORCH_ABIS        torch releases the torch wheel ships an extension
 #                            variant for, space-separated, the first one being
 #                            the torch the rest of the wheel is compiled
-#                            against (default "2.11.0 2.12.0 2.13.0", the
-#                            releases torch_tpu ships glue for; "2.11.0" alone
-#                            builds a single-ABI wheel)
+#                            against (default "2.11.0 2.13.0 2.14.0", staying
+#                            at three ABIs to keep the wheel under PyPI's
+#                            100 MB per-file limit; "2.11.0" alone builds a
+#                            single-ABI wheel)
 #   RAIDEN_JAX_ABIS          JAX releases the jax wheel ships an extension
 #                            variant for, space-separated, the first one being
 #                            the release the base wheel builds against (default:
@@ -97,7 +98,7 @@ if [[ "${BUILD_MODE}" == "jax" ]]; then
     raiden_jax_validate_version "${REPO_ROOT}" "${V}"
   done
 fi
-read -r -a TORCH_ABIS <<< "${RAIDEN_TORCH_ABIS:-2.11.0 2.12.0 2.13.0}"
+read -r -a TORCH_ABIS <<< "${RAIDEN_TORCH_ABIS:-2.11.0 2.13.0 2.14.0}"
 export BAZEL_CACHE_DIR="${BAZEL_CACHE_DIR:-/cache}"
 export BAZEL_OUTPUT_BASE="${BAZEL_OUTPUT_BASE:-${BAZEL_CACHE_DIR}/output_base}"
 EXTRA_BAZEL_FLAGS="${EXTRA_BAZEL_FLAGS:-}"

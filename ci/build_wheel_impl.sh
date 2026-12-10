@@ -123,11 +123,12 @@ apt-get update -qq
 # alongside it and clang selects it automatically. Its runtime is already the
 # one the container ships (libstdc++.so.6.0.30), so nothing new is required at
 # load time.
-apt-get install -y -qq clang-18 libstdc++-12-dev >/dev/null
+apt-get install -y -qq clang-18 llvm-18 libstdc++-12-dev >/dev/null
 # Required by the peregrine module.
 apt-get install -y -qq libibverbs-dev >/dev/null
 ln -sf /usr/bin/clang-18 /usr/bin/clang
 ln -sf /usr/bin/clang++-18 /usr/bin/clang++
+ln -sf /usr/bin/llvm-strip-18 /usr/bin/llvm-strip
 # Bazel's auto-configured C++ toolchain takes the compiler from CC and falls
 # back to the system gcc without it. build.sh sets CC only for the torch leg, so
 # export it here for every leg: upstream XLA is only built with clang, and its
@@ -135,6 +136,7 @@ ln -sf /usr/bin/clang++-18 /usr/bin/clang++
 export CC=clang-18
 export CXX=clang++-18
 clang --version | head -1
+llvm-strip --version | head -1
 
 if [[ "${BUILD_MODE}" == "torch" ]]; then
   if [[ ${#TORCH_ABIS[@]} -eq 0 ]]; then
@@ -329,6 +331,10 @@ if [[ "${BUILD_MODE}" == "torch" ]]; then
     rm -rf "${TORCH_ABI_VENV}"
   done
 
+  # Strip symbol tables (.symtab/.strtab) from the bundled standalone server
+  # binaries so they match the stripped extensions and save ~29 MB in the wheel.
+  python3 "${REPO_ROOT}/ci/strip_wheel_binaries.py" "${PKG_DIR}" \
+    --strip-tool /usr/bin/llvm-strip-18
   rm -f "${WHL}"
   wheel pack "${PKG_DIR}" -d "${REPO_ROOT}/dist"
 fi

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -36,4 +37,27 @@ py_test(
     name = "pack_jax_wheel_test",
     srcs = ["pack_jax_wheel_test.py"],
     deps = [":pack_jax_wheel"],
+)
+
+py_library(
+    name = "strip_wheel_binaries",
+    srcs = ["strip_wheel_binaries.py"],
+)
+
+cc_binary(
+    name = "strip_wheel_binaries_test_fixture",
+    testonly = True,
+    srcs = ["strip_wheel_binaries_test_fixture.cc"],
+)
+
+py_test(
+    name = "strip_wheel_binaries_test",
+    srcs = ["strip_wheel_binaries_test.py"],
+    data = [
+        ":strip_wheel_binaries_test_fixture",
+    ],
+    env = {
+        "TEST_ELF_BINARY": "$(rootpath :strip_wheel_binaries_test_fixture)",
+    },
+    deps = [":strip_wheel_binaries"],
 )

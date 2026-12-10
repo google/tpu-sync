@@ -53,6 +53,10 @@ git_override(
         "//:third_party/xla/future_sfinae.patch",
         "//:third_party/xla/attribute_map_static_assert.patch",
         "//:third_party/xla/attribute_map_cc_static_assert.patch",
+        # Backport PJRT_NamedValue_kBool handling in DeviceAttributesFromPjRtValues
+        # so newer PJRT plugins (e.g. jax-cuda12-pjrt >= 0.120 returning
+        # dma_buf_supported) can initialize against the pinned XLA C API client.
+        "//:third_party/xla/device_attributes_bool.patch",
     ],
     remote = "https://github.com/openxla/xla.git",
 )

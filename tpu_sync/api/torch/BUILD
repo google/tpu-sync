@@ -19,11 +19,13 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "torch_abi",
     srcs = ["torch_abi.py"],
+    type_checking = False,
 )
 
 py_library(
     name = "torch_tpu_common_loader",
     srcs = ["torch_tpu_common_loader.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",
@@ -34,12 +36,14 @@ py_library(
 py_library(
     name = "pool_layout",
     srcs = ["pool_layout.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
 py_library(
     name = "kv_cache_manager_torch_py",
     srcs = ["kv_cache_manager.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":pool_layout",
@@ -54,6 +58,7 @@ py_library(
     name = "raw_transfer",
     srcs = ["raw_transfer.py"],
     tags = ["nobuilder"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",
@@ -67,6 +72,7 @@ py_library(
     name = "fault_injection",
     srcs = ["fault_injection.py"],
     tags = ["nobuilder"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",
@@ -78,6 +84,7 @@ py_library(
 py_library(
     name = "kv_cache_manager_host_py",
     srcs = ["kv_cache_manager.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":pool_layout",
@@ -89,6 +96,7 @@ py_library(
 py_library(
     name = "weight_synchronizer_torch_py",
     srcs = ["weight_synchronizer.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",
@@ -104,6 +112,7 @@ py_library(
 py_library(
     name = "kv_cache_store",
     srcs = ["kv_cache_store.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/api:common",
@@ -118,6 +127,7 @@ py_library(
 py_library(
     name = "reshard_client",
     srcs = ["reshard_client.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",
@@ -131,6 +141,7 @@ py_library(
 py_library(
     name = "reshard_store",
     srcs = ["reshard_store.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",

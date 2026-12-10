@@ -87,6 +87,7 @@ nanobind_extension(
 py_test(
     name = "binding_test",
     srcs = ["binding_test.py"],
+    type_checking = False,
     deps = [
         ":fault_injection",
         "@com_google_absl_py//absl/testing:absltest",

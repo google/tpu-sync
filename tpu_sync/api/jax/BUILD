@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "kv_cache_manager_jax_py",
     srcs = ["kv_cache_manager.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/frameworks/jax:_tpu_raiden_jax",
@@ -29,6 +30,7 @@ py_library(
 py_library(
     name = "kv_cache_store",
     srcs = ["kv_cache_store.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/api:common",
@@ -41,6 +43,7 @@ py_library(
     srcs = [
         "weight_synchronizer.py",
     ],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/api:common",

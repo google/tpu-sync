@@ -348,6 +348,7 @@ cc_test(
 py_library(
     name = "control_pipe_client",
     srcs = ["control_pipe_client.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/proto:control_pipe_py_pb2",
@@ -359,6 +360,7 @@ py_library(
 py_test(
     name = "control_pipe_client_test",
     srcs = ["control_pipe_client_test.py"],
+    type_checking = False,
     deps = [
         ":control_pipe_client",
         "//tpu_sync/proto:control_pipe_py_pb2",

@@ -648,6 +648,7 @@ py_test(
     tags = [
         "cpu:4",
     ],
+    type_checking = False,
     deps = [
         ":_tpu_raiden_jax",
         ":jax_test_utils",  # buildcleaner: keep
@@ -666,6 +667,7 @@ py_library(
         "manual",
         "nobuilder",
     ],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "@com_google_absl_py//absl/logging",
@@ -692,6 +694,7 @@ py_test(
     },
     main = "weight_synchronizer_ffi_test.py",
     tags = ["cpu:4"],
+    type_checking = False,
     deps = [
         ":weight_synchronizer_ffi_py",
         "@com_google_absl_py//absl/testing:absltest",
@@ -704,6 +707,7 @@ py_test(
 py_library(
     name = "resharding_planner",
     srcs = ["resharding_planner.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/kv_cache:nd_slice_math",
@@ -714,6 +718,7 @@ py_library(
 py_test(
     name = "resharding_planner_test",
     srcs = ["resharding_planner_test.py"],
+    type_checking = False,
     deps = [
         ":resharding_planner",
         "@com_google_absl_py//absl/testing:absltest",
@@ -725,6 +730,7 @@ py_test(
 py_library(
     name = "jax_test_utils",
     srcs = ["utils.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "@com_google_absl_py//absl/flags",
@@ -736,6 +742,7 @@ py_library(
 py_test(
     name = "utils_test",
     srcs = ["utils_test.py"],
+    type_checking = False,
     deps = [
         ":jax_test_utils",
         "@com_google_absl_py//absl/testing:absltest",
@@ -756,6 +763,7 @@ py_test(
         "requires-net:external",
         "requires-viperlite:8",
     ],
+    type_checking = False,
     deps = [
         ":_raw_transfer",
         ":jax_test_utils",
@@ -779,6 +787,7 @@ py_test(
         "requires-ghostfish:4",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         ":_raw_transfer",
         ":jax_test_utils",
@@ -801,6 +810,7 @@ py_test(
         "requires-net:external",
         "requires-viperlite:8",
     ],
+    type_checking = False,
     deps = [
         ":_raw_transfer",
         "@com_google_absl_py//absl/testing:absltest",
@@ -821,6 +831,7 @@ py_test(
         "requires-ghostfish:4",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         ":_raw_transfer",
         "@com_google_absl_py//absl/testing:absltest",
@@ -842,6 +853,7 @@ py_test(
         "requires-net:external",
         "requires-viperlite:8",
     ],
+    type_checking = False,
     deps = [
         ":jax_test_utils",
         ":resharding_planner",

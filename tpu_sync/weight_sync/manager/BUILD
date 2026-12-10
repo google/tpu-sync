@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "broadcast_engine",
     srcs = ["broadcast_engine.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":controller_types",
@@ -32,6 +33,7 @@ py_test(
     name = "broadcast_engine_test",
     srcs = ["broadcast_engine_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":broadcast_engine",
         ":controller_types",
@@ -47,6 +49,7 @@ py_test(
 py_library(
     name = "controller_types",
     srcs = ["controller_types.py"],
+    type_checking = False,
     deps = [
         "//tpu_sync/api:common",
         "//tpu_sync/rpc:raiden_service_py_pb2",
@@ -56,6 +59,7 @@ py_library(
 py_library(
     name = "job_entity",
     srcs = ["job_entity.py"],
+    type_checking = False,
     deps = [
         ":controller_types",
         "//tpu_sync/api:common",
@@ -69,6 +73,7 @@ py_test(
     name = "job_entity_test",
     srcs = ["job_entity_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":controller_types",
         ":job_entity",
@@ -82,6 +87,7 @@ py_test(
 py_library(
     name = "reshard_planner",
     srcs = ["reshard_planner.py"],
+    type_checking = False,
     deps = [
         ":broadcast_engine",
         ":controller_types",
@@ -97,6 +103,7 @@ py_test(
     timeout = "long",
     srcs = ["reshard_planner_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":controller_types",
         ":job_entity",
@@ -111,6 +118,7 @@ py_test(
 py_library(
     name = "controller_rpc_service",
     srcs = ["controller_rpc_service.py"],
+    type_checking = False,
     deps = [
         ":controller_types",
         "//tpu_sync/api:common",

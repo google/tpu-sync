@@ -48,6 +48,7 @@ cc_library(
 py_library(
     name = "mooncake_provider",
     srcs = ["mooncake_provider.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/frameworks/jax:_tpu_raiden_jax",

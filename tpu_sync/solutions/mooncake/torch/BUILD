@@ -55,6 +55,7 @@ py_library(
     name = "mooncake_provider",
     srcs = ["mooncake_provider.py"],
     tags = ["nobuilder"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "@torch_tpu//shims/torch:pytorch",

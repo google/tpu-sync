@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 py_test(
     name = "kv_cache_manager_host_test",
     srcs = ["kv_cache_manager_host_test.py"],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:kv_cache_manager_host_py",
         "//tpu_sync/api/torch:pool_layout",
@@ -29,6 +30,7 @@ py_test(
     name = "reshard_store_test",
     srcs = ["reshard_store_test.py"],
     tags = ["nobuilder"],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:reshard_client",
         "//tpu_sync/api/torch:reshard_store",
@@ -42,6 +44,7 @@ py_test(
     data = [
         "//tpu_sync/kv_cache_offload/global_registry:global_registry_server",
     ],
+    type_checking = False,
     deps = [
         "//pyglib:resources",
         "//tpu_sync/api/torch:kv_cache_store",
@@ -58,6 +61,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",
         "//tpu_sync/common/control_pipe:control_pipe_client",
@@ -81,6 +85,7 @@ py_test(
         "manual",
         "notap",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:kv_cache_manager_torch_py",
         "//tpu_sync/api/torch:kv_cache_store",
@@ -102,6 +107,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:kv_cache_manager_torch_py",
         "@com_google_absl_py//absl/testing:absltest",
@@ -123,6 +129,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:fault_injection",
         "//tpu_sync/api/torch:kv_cache_manager_torch_py",
@@ -143,6 +150,7 @@ py_test(
         "manual",
         "notap",
     ],
+    type_checking = False,
     deps = [
         "//pyglib:resources",
         "//tpu_sync/api/torch:kv_cache_manager_torch_py",
@@ -167,6 +175,7 @@ py_test(
         "manual",
         "notap",
     ],
+    type_checking = False,
     deps = [
         "//pyglib:resources",
         "//tpu_sync/api/torch:kv_cache_manager_torch_py",

@@ -19,6 +19,7 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "common",
     srcs = ["common.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/telemetry/python:_telemetry_binding_test_ext",
@@ -29,6 +30,7 @@ py_test(
     name = "common_test",
     srcs = ["common_test.py"],
     main = "common_test.py",
+    type_checking = False,
     deps = [
         ":common",
         "@com_google_absl_py//absl/testing:absltest",
@@ -38,12 +40,14 @@ py_test(
 py_library(
     name = "weight_sync_common",
     srcs = ["weight_sync_common.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
 py_test(
     name = "weight_sync_common_test",
     srcs = ["weight_sync_common_test.py"],
+    type_checking = False,
     deps = [
         ":weight_sync_common",
         "@com_google_absl_py//absl/testing:absltest",
@@ -53,6 +57,7 @@ py_test(
 py_library(
     name = "weight_synchronizer_manager",
     srcs = ["weight_synchronizer_manager.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/rpc:raiden_controller",
@@ -62,6 +67,7 @@ py_library(
 py_test(
     name = "weight_synchronizer_manager_test",
     srcs = ["weight_synchronizer_manager_test.py"],
+    type_checking = False,
     deps = [
         ":weight_synchronizer_manager",
         "//tpu_sync/rpc:raiden_controller",

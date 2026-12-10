@@ -330,6 +330,7 @@ py_test(
         "no_oss",
         "requires-mem:28g",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api:common",
         "//tpu_sync/api/jax:weight_synchronizer_jax_py",
@@ -352,6 +353,7 @@ py_test(
         "no_oss",
         "requires-mem:16g",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/jax:weight_synchronizer_jax_py",
         "@com_google_absl_py//absl/flags",
@@ -371,6 +373,7 @@ py_test(
         "no_oss",
         "requires-mem:16g",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",
         "@com_google_absl_py//absl/flags",
@@ -388,6 +391,7 @@ py_test(
         "no_oss",
         "requires-mem:16g",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api:common",
         "//tpu_sync/api/jax:weight_synchronizer_jax_py",
@@ -412,6 +416,7 @@ py_test(
         "no_oss",
         "requires-mem:16g",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api:common",
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",
@@ -435,6 +440,7 @@ py_test(
         "no_oss",
         "requires-mem:16g",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api:common",
         "//tpu_sync/api/jax:weight_synchronizer_jax_py",

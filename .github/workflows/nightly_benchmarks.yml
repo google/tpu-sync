@@ -1,0 +1,45 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Nightly Benchmarks
+
+on:
+  schedule:
+    - cron: "0 0 * * *"  # Runs at 00:00 UTC every day
+
+permissions:
+  contents: read
+
+jobs: 
+  run_benchmarks:
+    name: Run Single Host Benchmarks
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      registry_file: "tpu_sync/benchmarks/benchmark_registry.pbtxt"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      runner: "linux-x86-n4-8"
+
+  run_multihost_benchmarks:
+    name: Run Multi-Host Benchmarks
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      registry_file: "tpu_sync/benchmarks/benchmark_registry_h2h_multihost_gate.pbtxt"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      runner: "linux-x86-n4-8"

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_python//python:defs.bzl", "py_library")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -20,4 +20,51 @@ py_library(
     name = "common",
     srcs = ["common.py"],
     visibility = ["//visibility:public"],
+    deps = [
+        "//tpu_sync/telemetry/python:_telemetry_binding_test_ext",
+    ],
+)
+
+py_test(
+    name = "common_test",
+    srcs = ["common_test.py"],
+    main = "common_test.py",
+    deps = [
+        ":common",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
+
+py_library(
+    name = "weight_sync_common",
+    srcs = ["weight_sync_common.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_test(
+    name = "weight_sync_common_test",
+    srcs = ["weight_sync_common_test.py"],
+    deps = [
+        ":weight_sync_common",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
+
+py_library(
+    name = "weight_synchronizer_manager",
+    srcs = ["weight_synchronizer_manager.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//tpu_sync/rpc:raiden_controller",
+    ],
+)
+
+py_test(
+    name = "weight_synchronizer_manager_test",
+    srcs = ["weight_synchronizer_manager_test.py"],
+    deps = [
+        ":weight_synchronizer_manager",
+        "//tpu_sync/rpc:raiden_controller",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
 )

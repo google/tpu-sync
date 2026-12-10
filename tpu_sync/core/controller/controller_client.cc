@@ -22,11 +22,13 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/strings/string_view.h"
 #include "grpcpp/client_context.h"
 #include "grpcpp/create_channel.h"
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/support/status.h"
+#include "tpu_sync/common/grpc_util.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 #include "tpu_sync/proto/controller_service.grpc.pb.h"
 #include "tpu_sync/proto/controller_service.pb.h"
@@ -55,11 +57,7 @@ absl::Status RaidenControllerClient::RegisterWorker(
   request.set_raiden_worker_endpoint(std::string(raiden_worker_endpoint));
   request.set_node_id(node_id);
   for (const auto& ep : raiden_transfer_endpoints) {
-    auto* desc = request.add_raiden_transfer_endpoints();
-    desc->set_endpoint(ep.endpoint);
-    for (int64_t shard : ep.shards) {
-      desc->add_shards(shard);
-    }
+    *request.add_raiden_transfer_endpoints() = ep.ToProto();
   }
   for (uint64_t bytes : block_array_bytes) {
     request.add_block_array_bytes(static_cast<int64_t>(bytes));
@@ -69,10 +67,7 @@ absl::Status RaidenControllerClient::RegisterWorker(
   ::tpu_sync::proto::RegisterWorkerResponse response;
   grpc::ClientContext context;
   grpc::Status status = stub_->RegisterWorker(&context, request, &response);
-
-  if (!status.ok()) {
-    return absl::InternalError(status.error_message());
-  }
+  ABSL_RETURN_IF_ERROR(FromGrpcStatus(status));
   if (!response.success()) {
     return absl::FailedPreconditionError(response.error_message());
   }

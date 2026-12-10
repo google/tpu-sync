@@ -134,3 +134,86 @@ py_grpc_library(
     visibility = ["//visibility:public"],
     deps = [":kv_cache_store_service_py_pb2"],
 )
+
+proto_library(
+    name = "kv_cache_control_plane_service_proto",
+    srcs = ["kv_cache_control_plane_service.proto"],
+    deps = ["//tpu_sync/rpc:raiden_service_proto"],
+)
+
+cc_proto_library(
+    name = "kv_cache_control_plane_service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":kv_cache_control_plane_service_proto"],
+)
+
+cc_grpc_library(
+    name = "kv_cache_control_plane_service_cc_grpc",
+    srcs = [":kv_cache_control_plane_service_proto"],
+    grpc_only = True,
+    visibility = ["//visibility:public"],
+    deps = [":kv_cache_control_plane_service_cc_proto"],
+)
+
+proto_library(
+    name = "control_pipe_proto",
+    srcs = ["control_pipe.proto"],
+)
+
+cc_proto_library(
+    name = "control_pipe_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":control_pipe_proto"],
+)
+
+cc_grpc_library(
+    name = "control_pipe_cc_grpc",
+    srcs = [":control_pipe_proto"],
+    grpc_only = True,
+    visibility = ["//visibility:public"],
+    deps = [":control_pipe_cc_proto"],
+)
+
+py_proto_library(
+    name = "control_pipe_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":control_pipe_proto"],
+)
+
+py_grpc_library(
+    name = "control_pipe_py_pb2_grpc",
+    srcs = [":control_pipe_proto"],
+    visibility = ["//visibility:public"],
+    deps = [":control_pipe_py_pb2"],
+)
+
+proto_library(
+    name = "grpc_transport_service_proto",
+    srcs = ["grpc_transport_service.proto"],
+    deps = ["//tpu_sync/rpc:weight_transfer_common_proto"],
+)
+
+cc_proto_library(
+    name = "grpc_transport_service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":grpc_transport_service_proto"],
+)
+
+cc_grpc_library(
+    name = "grpc_transport_service_cc_grpc",
+    srcs = [":grpc_transport_service_proto"],
+    grpc_only = True,
+    visibility = ["//visibility:public"],
+    deps = [":grpc_transport_service_cc_proto"],
+)
+
+proto_library(
+    name = "weight_transfer_service_proto",
+    srcs = ["weight_transfer_service.proto"],
+)
+
+cc_proto_library(
+    name = "weight_transfer_service_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_service_proto"],
+)

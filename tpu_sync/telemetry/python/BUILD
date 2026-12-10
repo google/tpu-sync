@@ -29,8 +29,9 @@ cc_library(
         "-use_header_modules",
     ],
     deps = [
-        "//tpu_sync/telemetry:metrics_3p_prometheus_exporter",
         "//tpu_sync/telemetry:metrics_api",
+        "//tpu_sync/telemetry:metrics_backend",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@nanobind",
     ],
@@ -38,7 +39,6 @@ cc_library(
 
 nanobind_extension(
     name = "_telemetry_binding_test_ext",
-    testonly = True,
     srcs = ["telemetry_binding_test_ext.cc"],
     features = [
         "-use_header_modules",
@@ -53,6 +53,7 @@ py_test(
     srcs = ["telemetry_binding_test.py"],
     deps = [
         ":_telemetry_binding_test_ext",
+        "//third_party/py/portpicker",
         "@com_google_absl_py//absl/testing:absltest",
     ],
 )

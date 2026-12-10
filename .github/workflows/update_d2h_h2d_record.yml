@@ -1,16 +1,16 @@
 name: Record H2D/D2H Baselines
+
 on:
   workflow_dispatch:
 
-permissions: { contents: read, pull-requests: write }
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   record:
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@affd28b492f67c242afa8b119e590b25816b7b88
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
     with:
-      registry_file: "tpu_raiden/benchmarks/benchmark_registry_record.pbtxt"
-      ml_actions_ref: "affd28b492f67c242afa8b119e590b25816b7b88"
-      runner: "linux-x86-n2-32"
-      publish_metrics: false
-      pub_sub_gcp_project_id: "ml-oss-benchmarking-production"
-      pub_sub_gcp_topic_id: "public-results-prod"
+      registry_file: "tpu_sync/benchmarks/benchmark_registry_record.pbtxt"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      runner: "linux-x86-n4-32"

@@ -1,0 +1,148 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_RECEIVE_SESSION_H_
+#define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_RECEIVE_SESSION_H_
+
+#include <chrono>  // NOLINT(build/c++11)
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/optional.h"
+#include "absl/types/span.h"
+#include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/transport/transfer_session.h"
+#include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
+
+namespace tpu_raiden::weight_sync {
+
+struct WeightReceiveSessionOptions {
+  std::chrono::steady_clock::time_point deadline =
+      std::chrono::steady_clock::time_point::max();
+  std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
+  // Required for pull receive: non-owning |control_pipe| (must outlive the
+  // session) whose client queries |controller_address| via
+  // GetAvailablePeersRequest.
+  ControlPipe* control_pipe = nullptr;
+  std::string controller_address;
+};
+
+// Base class for whole-model weight receive sessions implementing
+// TransferSession from per-bundle WeightTransferSpec entries (host-buffer
+// transfer only; H2D is handled externally). Incoming pushes and data are
+// admitted only after Start(). Thread-safe.
+class WeightReceiveSession : public ::tpu_raiden::TransferSession {
+ public:
+  using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
+      uint64_t buffer_id, uint32_t shard_id)>;
+  using OnLayerReceivedCallback =
+      std::function<absl::Status(uint64_t layer_idx)>;
+
+  // Creates an active pull-based receive session from |specs| using non-owning
+  // |client| (must be non-null and outlive the session) and
+  // |host_buffer_provider| to resolve destination host buffers for each
+  // (layer_idx, dst_shard_idx). |specs| must be non-empty.
+  // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
+  // passing more than one bundle returns UnimplementedError.
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePullReceiveSession(GrpcTransportClient* client,
+                           const std::vector<WeightTransferSpec>& specs,
+                           HostBufferProvider host_buffer_provider,
+                           WeightReceiveSessionOptions options = {});
+
+  // Creates a passive push-based receive session from |specs|, tracking
+  // expected chunk batches per layer from |expected_layer_chunk_counts()|.
+  // |specs| must be non-empty. Admits incoming pushes and data only after
+  // Start(); Start() takes only session-internal leaf locks and neither blocks
+  // nor calls back into the manager.
+  // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
+  // passing more than one bundle returns UnimplementedError.
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePushReceiveSession(const std::vector<WeightTransferSpec>& specs,
+                           WeightReceiveSessionOptions options = {});
+
+  ~WeightReceiveSession() override = default;
+
+  uint64_t uuid() const { return uuid_; }
+
+  tsl::Future<> GetDoneFuture() const override;
+  void Finish(const absl::Status& status = absl::OkStatus()) override;
+  bool TryBeginOp() override;
+  void EndOp() override;
+  absl::Status GetStatus() const override;
+  bool IsDraining() const override;
+  absl::StatusOr<size_t> ResolveStagingSlot(size_t unit) override;
+  absl::Status OnDataReceived(size_t major_dimension_idx,
+                              absl::Span<const int> minor_dimension_indices,
+                              absl::Span<const int> shard_ids) override;
+  tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) override;
+  absl::optional<std::shared_ptr<const ::tpu_raiden::TransferPlan>> plan()
+      const override;
+  std::chrono::steady_clock::time_point deadline() const override;
+
+ protected:
+  WeightReceiveSession(uint64_t uuid,
+                       absl::flat_hash_map<uint64_t, size_t> expected_per_layer,
+                       size_t total_expected_batches,
+                       std::chrono::steady_clock::time_point deadline,
+                       OnLayerReceivedCallback on_layer_received = nullptr);
+
+  // Marks the session as started; returns FailedPreconditionError if already
+  // started, draining, or done. When |complete_immediately| is true, also marks
+  // the session draining and done under the same lock.
+  absl::Status MarkStarted(bool complete_immediately = false);
+
+  // Internal operation reference counting for subclasses that reject external
+  // TryBeginOp() calls. TryBeginInternalOp() returns OkStatus() after
+  // incrementing in_flight_, or the sticky failure status /
+  // FailedPreconditionError if not started, draining, or done.
+  absl::Status TryBeginInternalOp();
+  void EndInternalOp();
+
+  // Returns true when no expected chunk batches remain.
+  bool HasNoRemainingBatches() const;
+
+  const uint64_t uuid_;
+  const std::chrono::steady_clock::time_point deadline_;
+  OnLayerReceivedCallback on_layer_received_;
+
+  mutable absl::Mutex mu_;
+  bool started_ ABSL_GUARDED_BY(mu_) = false;
+  size_t in_flight_ ABSL_GUARDED_BY(mu_) = 0;
+  bool draining_ ABSL_GUARDED_BY(mu_) = false;
+  absl::Status status_ ABSL_GUARDED_BY(mu_);
+  // Valid while unsettled; moved out and resolved unlocked upon settlement.
+  tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
+  tsl::Future<> done_future_;
+
+  mutable absl::Mutex progress_mu_;
+  absl::flat_hash_map<uint64_t, size_t> remaining_per_layer_
+      ABSL_GUARDED_BY(progress_mu_);
+  size_t total_remaining_ ABSL_GUARDED_BY(progress_mu_) = 0;
+};
+
+}  // namespace tpu_raiden::weight_sync
+
+#endif  // THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_RECEIVE_SESSION_H_

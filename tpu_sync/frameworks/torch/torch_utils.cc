@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
-#include "xla/pjrt/pjrt_client.h"
+#include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/frameworks/torch/torch_tpu_utils.h"
 
 namespace tpu_raiden {
@@ -38,7 +38,7 @@ bool SameLogicalMetadata(const UnpackedTensors& out,
 
 UnpackedTensors UnpackTorchTensors(
     const std::vector<std::vector<at::Tensor>>& device_tensors,
-    bool unsafe_skip_buffer_lock) {
+    bool unsafe_skip_buffer_lock, FoldedViews folded_views) {
   UnpackedTensors out;
   size_t num_layers = device_tensors.size();
   if (num_layers == 0) return out;
@@ -56,8 +56,8 @@ UnpackedTensors UnpackTorchTensors(
     std::vector<raiden::RaidenBufferHandle> shard_buffers;
     shard_buffers.reserve(num_shards);
     for (size_t sh = 0; sh < num_shards; ++sh) {
-      UnpackedTensor unpacked =
-          UnpackTorchTensor(device_tensors[l][sh], unsafe_skip_buffer_lock);
+      UnpackedTensor unpacked = UnpackTorchTensor(
+          device_tensors[l][sh], unsafe_skip_buffer_lock, folded_views);
 
       if (!logical_metadata_mismatch && unpacked.logical_slice_byte_size > 0 &&
           unpacked.logical_physical_size > 0 &&
@@ -76,8 +76,8 @@ UnpackedTensors UnpackTorchTensors(
         }
       }
       shard_buffers.push_back(unpacked.buffer);
-      // Retain every owning ref so view-materialized buffers survive for the
-      // lifetime of `out.refs`. (The test mock returns no ref -- nullopt --
+      // Retain every owning ref so the base storage buffers stay pinned for
+      // the lifetime of `out.refs`. (The test mock returns no ref -- nullopt --
       // since it hands back pre-registered buffers with no materialization.)
       if (unpacked.ref) {
         out.refs.push_back(std::move(*unpacked.ref));

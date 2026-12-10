@@ -21,16 +21,20 @@ cc_binary(
     name = "h2h_benchmark_runner",
     srcs = ["h2h_benchmark_runner.cc"],
     deps = [
+        "//tpu_sync/common:net_util",
         "//tpu_sync/core:tpu_utils",
         "//tpu_sync/kv_cache:kv_cache_manager_base",
         "//tpu_sync/kv_cache:logical_block_manager",
+        "//tpu_sync/transport:peer_endpoint",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/flags:parse",
+        "@com_google_absl//absl/log:initialize",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -42,5 +46,73 @@ py_binary(
         "@com_google_absl_py//absl/flags",
         "@jax//jax",
         "@pypi//numpy",
+    ],
+)
+
+py_binary(
+    name = "jax_pathways_mcjax_weight_sync_benchmark_runner",
+    srcs = ["jax_pathways_mcjax_weight_sync_benchmark_runner.py"],
+    deps = [
+        "//tpu_sync/api/jax:weight_synchronizer_jax_py",
+        "//tpu_sync/frameworks/jax:jax_test_utils",
+        "//tpu_sync/frameworks/jax:weight_synchronizer_ffi_py",
+        "//tpu_sync/rpc:raiden_controller",
+        "//tpu_sync/rpc:raiden_service_py_pb2",
+        "@com_google_absl_py//absl:app",
+        "@com_google_absl_py//absl/flags",
+        "@com_google_absl_py//absl/logging",
+        "@jax//jax",
+        "@jax//jax/experimental:mesh_utils",
+        "@pypi//numpy",
+    ],
+)
+
+py_binary(
+    name = "torch_d2d_read_benchmark_runner",
+    srcs = ["torch_d2d_read_benchmark_runner.py"],
+    deps = [
+        "//tpu_sync/api/torch:kv_cache_manager_torch_py",
+        "//tpu_sync/api/torch:torch_tpu_common_loader",
+        "//tpu_sync/rpc:coordination_helper",
+        "@com_google_absl_py//absl:app",
+        "@com_google_absl_py//absl/flags",
+        "@pypi//numpy",
+        "@torch_tpu//shims/torch",
+        "@torch_tpu//shims/torch:pytorch",
+        "@torch_tpu//src/torch_tpu",
+    ],
+)
+
+py_binary(
+    name = "torch_weight_sync_benchmark_runner",
+    srcs = ["torch_weight_sync_benchmark_runner.py"],
+    deps = [
+        "//tpu_sync/api/torch:weight_synchronizer_torch_py",
+        "//tpu_sync/rpc:raiden_controller",
+        "//tpu_sync/rpc:raiden_service_py_pb2",
+        "@com_google_absl_py//absl:app",
+        "@com_google_absl_py//absl/flags",
+        "@com_google_absl_py//absl/logging",
+        "@pypi//numpy",
+        "@torch_tpu//shims/torch:pytorch",
+        "@torch_tpu//src/torch_tpu",
+    ],
+)
+
+py_binary(
+    name = "torch_dist_weight_sync_benchmark_runner",
+    srcs = ["torch_dist_weight_sync_benchmark_runner.py"],
+    deps = [
+        "//tpu_sync/api/torch:torch_tpu_common_loader",
+        "//tpu_sync/api/torch:weight_synchronizer_torch_py",
+        "//tpu_sync/rpc:raiden_controller",
+        "//tpu_sync/rpc:raiden_service_py_pb2",
+        "@com_google_absl_py//absl:app",
+        "@com_google_absl_py//absl/flags",
+        "@com_google_absl_py//absl/logging",
+        "@pypi//numpy",
+        "@torch_tpu//shims/torch",
+        "@torch_tpu//shims/torch:pytorch",
+        "@torch_tpu//src/torch_tpu",
     ],
 )

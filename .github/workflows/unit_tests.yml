@@ -1,0 +1,98 @@
+# CPU unit tests and E2E JAX build verification for every pull request and
+# Copybara presubmit CL.
+#
+# What runs (see ci/run_unit_tests.sh):
+#   1. Bazel CPU unit test suite: every cc_test and py_test under
+#      //tpu_sync/core, //tpu_sync/kv_cache, //tpu_sync/weight_sync, and
+#      //tpu_sync/rpc that is not tagged no_oss, notap, manual, or
+#      requires-<resource>.
+#   2. E2E JAX build (./build.sh jax): compiles _tpu_raiden_jax.so, C++
+#      control-plane service binaries (global_registry_server,
+#      kv_cache_host_store_node_main), and Python protobuf modules.
+#   3. Dynamic module binding verification: verifies that _tpu_raiden_jax.so
+#      and generated protobufs import cleanly in Python 3.12 (with JAX mocked
+#      on CPU) and runs framework-neutral Python CPU unit tests.
+#   4. Lean 4 formal verification (`lean_proofs`): builds `tpu_sync/formal_verification`
+#      with `lake build` via `leanprover/lean-action`, checking all theorems and `#guard`s.
+#
+# Builds run in the ml-build container used by the wheel workflows. Runs from
+# a branch of this repo (including Copybara presubmit branches) authenticate
+# to the remote bazel cache (--config=ci); fork PRs have no credentials for it
+# and build cold, which is slower but needs no secrets exposed to fork code.
+
+name: Unit Tests
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      test_scope:
+        description: "Bazel package patterns to search for tests"
+        type: string
+        default: "//tpu_sync/core:all //tpu_sync/kv_cache:all //tpu_sync/kv_cache_offload:all //tpu_sync/weight_sync:all //tpu_sync/rpc:all"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: "Bazel CPU unit tests"
+    runs-on: linux-x86-n4-32
+    container:
+      image: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
+      options: --shm-size=16g
+    timeout-minutes: 300
+    env:
+      RAIDEN_TEST_SCOPE: ${{ inputs.test_scope || '//tpu_sync/core:all //tpu_sync/kv_cache:all //tpu_sync/kv_cache_offload:all //tpu_sync/weight_sync:all //tpu_sync/rpc:all' }}
+      # Fork PRs run without the ambient GCP service account, so the
+      # remote cache is only requested when the head branch lives in this
+      # repository.
+      EXTRA_BAZEL_FLAGS: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '--config=ci' || '' }}
+    steps:
+      - name: Checkout tpu-sync
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+          path: tpu-sync
+      # Git security patch (CVE-2022-24765) blocks root from operating on
+      # runner-owned directories. Tell Git explicitly to trust the workspace
+      # inside this ephemeral container.
+      - name: Fix Git Workspace Ownership
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE/tpu-sync"
+      # The golden-commit and wheel-packing tools run on stock python3 outside
+      # Bazel, so their tests run the same way, before the build.
+      - name: Test the golden-commit and wheel-packing tooling
+        working-directory: tpu-sync
+        run: |
+          python3 -m unittest ci/golden/golden_commit_test.py
+          python3 -m unittest ci/pack_jax_wheel_test.py
+      - name: Run CPU unit tests, E2E JAX build, and binding verification
+        working-directory: tpu-sync
+        run: |
+          export BAZEL_CACHE_DIR="${RUNNER_TEMP}/bazel_cache"
+          export BAZEL_OUTPUT_BASE="${BAZEL_CACHE_DIR}/output_base"
+          bash ci/run_unit_tests.sh
+
+  lean_proofs:
+    name: "Lean 4 formal verification"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout tpu-sync
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+
+      # lean-action installs elan, fetches the Lean version pinned in
+      # lean-toolchain, and runs `lake build` (checking every theorem and `#guard`).
+      - name: Check Lean proofs
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee  # v1.7.1
+        with:
+          lake-package-directory: tpu_sync/formal_verification

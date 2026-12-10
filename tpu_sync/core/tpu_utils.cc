@@ -31,17 +31,25 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/tsl/platform/logging.h"
 
@@ -55,9 +63,29 @@
 
 namespace tpu_raiden {
 
+namespace {
+
+int GetConfiguredNumaPolicy(int fallback_mode) {
+  const char* env = std::getenv("RAIDEN_NUMA_POLICY");
+  if (!env || env[0] == '\0') {
+    return fallback_mode;
+  }
+  std::string_view policy(env);
+  if (absl::EqualsIgnoreCase(policy, "preferred") || policy == "1") {
+    return kMpolPreferred;
+  }
+  if (absl::EqualsIgnoreCase(policy, "bind") || policy == "2") {
+    return kMpolBind;
+  }
+  if (absl::EqualsIgnoreCase(policy, "default") || policy == "0") {
+    return kMpolDefault;
+  }
+  return fallback_mode;
+}
+
+}  // namespace
+
 int64_t SetThreadMempolicy(int mode, int node) {
-  constexpr int kMpolDefault = 0;
-  constexpr int kMpolBind = 2;
 #ifndef __NR_set_mempolicy
 #if defined(__x86_64__)
 #define __NR_set_mempolicy 238
@@ -67,19 +95,23 @@ int64_t SetThreadMempolicy(int mode, int node) {
 #endif
 
 #ifdef __NR_set_mempolicy
+  int effective_mode = (mode != kMpolDefault && node >= 0)
+                           ? GetConfiguredNumaPolicy(mode)
+                           : mode;
+
   int64_t res;
-  if (mode == kMpolDefault || node < 0) {
+  if (effective_mode == kMpolDefault || node < 0) {
     res = static_cast<int64_t>(
         syscall(__NR_set_mempolicy, kMpolDefault, nullptr, 0));
   } else {
     uint64_t mask = 1ULL << node;
     res = static_cast<int64_t>(
-        syscall(__NR_set_mempolicy, kMpolBind, &mask, sizeof(mask) * 8));
+        syscall(__NR_set_mempolicy, effective_mode, &mask, sizeof(mask) * 8));
   }
   if (res < 0) {
-    LOG(ERROR) << "SetThreadMempolicy(mode=" << mode << ", node=" << node
-               << ") failed: " << std::strerror(errno) << " (errno=" << errno
-               << ")";
+    LOG(ERROR) << "SetThreadMempolicy(mode=" << effective_mode
+               << ", node=" << node << ") failed: " << std::strerror(errno)
+               << " (errno=" << errno << ")";
   }
   return res;
 #else
@@ -160,9 +192,29 @@ int PinCurrentThreadToCores(const std::vector<int>& cores) {
 #endif
 }
 
-int PinCurrentThreadToNumaNode(int node) {
+namespace {
+
+// Memoizes GetNumaNodeCpuCores(): the node topology is fixed for the life of
+// the process and PinCurrentThreadToNumaNode() runs on hot-ish paths (every
+// NumaThreadPool task, every accepted transport connection), where the sysfs
+// read would otherwise dominate the cost of the affinity syscall itself.
+// Returns a copy: flat_hash_map rehashes invalidate references.
+std::vector<int> GetCachedNumaNodeCpuCores(int numa_node) {
+  static absl::Mutex* const mu = new absl::Mutex();
+  static auto* const cache = new absl::flat_hash_map<int, std::vector<int>>();
+  absl::MutexLock lock(*mu);
+  auto it = cache->find(numa_node);
+  if (it == cache->end()) {
+    it = cache->emplace(numa_node, GetNumaNodeCpuCores(numa_node)).first;
+  }
+  return it->second;
+}
+
+}  // namespace
+
+int PinCurrentThreadToNumaNode(int node, int mode) {
   if (node < 0) return -1;
-  std::vector<int> cores = GetNumaNodeCpuCores(node);
+  const std::vector<int> cores = GetCachedNumaNodeCpuCores(node);
   if (cores.empty()) {
     LOG(WARNING)
         << "No CPU cores found for NUMA node " << node
@@ -171,8 +223,7 @@ int PinCurrentThreadToNumaNode(int node) {
     int rc = PinCurrentThreadToCores(cores);
     if (rc != 0) return rc;
   }
-  constexpr int kMpolBind = 2;
-  int64_t mem_rc = SetThreadMempolicy(kMpolBind, node);
+  int64_t mem_rc = SetThreadMempolicy(mode, node);
   if (mem_rc < 0) return static_cast<int>(mem_rc);
   return 0;
 }
@@ -186,27 +237,27 @@ const std::vector<TpuPciDevice>& GetTpuPciDevices() {
       return devices;
     }
 
-    // Known Google TPU Device IDs (from util/platforminfo/pci_ids.h)
+    // Known Google TPU Device IDs
     const std::vector<std::string> kTpuDeviceIds = {
-        // TPU v4 (Pufferfish)
-        "0x0056",  // PUFFYLITE_CHIP
-        "0x005e",  // PUFFERFISH_CHIP
+        // TPU v4
+        "0x0056",
+        "0x005e",
 
-        // TPU v5e (Viperfish/Viperlite)
-        "0x0062",  // VIPERFISH_CHIP
-        "0x0063",  // VIPERLITE_CHIP
+        // TPU v5e
+        "0x0062",
+        "0x0063",
 
-        // TPU v6e (Ghostlite)
-        "0x006e",  // GHOSTLITE_CHIP_PF (Application)
-        "0x006f",  // GHOSTLITE_CHIP_VF (Application)
-        "0x0070",  // GHOSTLITE_CHIP_MANAGEMENT_PF
-        "0x0071",  // GHOSTLITE_CHIP_MANAGEMENT_VF
+        // TPU v6e
+        "0x006e",
+        "0x006f",
+        "0x0070",
+        "0x0071",
 
-        // TPU v7/v7x (Ghostfish)
-        "0x0075",  // GHOSTFISH_CHIP_APPLICATION_PF
-        "0x0076",  // GHOSTFISH_CHIP_APPLICATION_VF
-        "0x0077",  // GHOSTFISH_CHIP_MANAGEMENT_PF
-        "0x0078",  // GHOSTFISH_CHIP_MANAGEMENT_VF
+        // TPU v7/v7x
+        "0x0075",
+        "0x0076",
+        "0x0077",
+        "0x0078",
     };
 
     struct dirent* entry;
@@ -273,58 +324,22 @@ __attribute__((visibility("default")))
 int GetPjRtDeviceNumaNode(const xla::PjRtDevice* device) {
   if (device == nullptr) return -1;
 
-  int chip_idx = device->local_hardware_id().value();
-  if (chip_idx < 0) {
-    VLOG(1) << "Negative chip_idx (" << chip_idx << "), returning NUMA node -1";
-    return -1;
-  }
-
-  const auto& pci_devices = GetTpuPciDevices();
-  if (pci_devices.empty()) {
-    return -1;
-  }
-
-  // Find unique buses (domain:bus) and their NUMA nodes
-  std::vector<std::pair<std::string, int>> unique_chips;
-  for (const auto& dev : pci_devices) {
-    size_t last_colon = dev.bdf.find_last_of(':');
-    if (last_colon == std::string::npos) continue;
-    std::string domain_bus = dev.bdf.substr(0, last_colon);
-
-    bool found = false;
-    for (const auto& chip : unique_chips) {
-      if (chip.first == domain_bus) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      unique_chips.push_back({domain_bus, dev.numa_node});
+  // The PJRT device publishes the NUMA node of the chip it actually owns.
+  // Reading it here avoids inferring the chip positionally from the host's
+  // PCI enumeration, which could not account for TPU_VISIBLE_DEVICES /
+  // TPU_VISIBLE_CHIPS remapping or for jobs occupying only part of a host.
+  const auto& attributes = device->Attributes();
+  if (auto it = attributes.find("numa_node"); it != attributes.end()) {
+    if (const int64_t* numa_node = std::get_if<int64_t>(&it->second)) {
+      return static_cast<int>(*numa_node);
     }
   }
 
-  if (unique_chips.empty()) return -1;
-
-  // Sort unique chips by BDF to ensure consistent mapping
-  std::sort(unique_chips.begin(), unique_chips.end(),
-            [](const auto& a, const auto& b) { return a.first < b.first; });
-
-  if (device->client() == nullptr) return -1;
-
-  int local_device_count = device->client()->addressable_devices().size();
-  int num_physical_chips = unique_chips.size();
-
-  if (local_device_count <= 0 || num_physical_chips <= 0) return -1;
-
-  int devices_per_chip = local_device_count / num_physical_chips;
-  if (devices_per_chip <= 0) devices_per_chip = 1;
-
-  int physical_chip_idx = chip_idx / devices_per_chip;
-  if (physical_chip_idx >= num_physical_chips) {
-    physical_chip_idx = num_physical_chips - 1;
-  }
-
-  return unique_chips[physical_chip_idx].second;
+  // No attribute: the plugin predates PJRT_Device_GetAttributes or does not
+  // publish the node. The caller must skip NUMA pinning.
+  VLOG(1) << "Device does not publish a numa_node attribute; "
+          << "skipping NUMA pinning.";
+  return -1;
 }
 
 void PrintTpuHardwareTopology() {
@@ -407,14 +422,138 @@ int GetTotalNumaNodes(absl::string_view sysfs_root) {
   return count > 0 ? count : 1;
 }
 
-NicClassification ClassifyNic(absl::string_view bdf, int mtu) {
+struct DataNicAllowlistEntry {
+  std::string name_or_bdf;
+  int allowlist_index = -1;
+  std::optional<int> explicit_numa_node;
+};
+
+std::vector<DataNicAllowlistEntry> ParseDataNicAllowlist() {
+  std::vector<DataNicAllowlistEntry> entries;
+  const char* env_data_nics = std::getenv("TPU_RAIDEN_DATA_NICS");
+  if (env_data_nics == nullptr ||
+      absl::StripAsciiWhitespace(env_data_nics).empty()) {
+    return entries;
+  }
+  absl::string_view value = absl::StripAsciiWhitespace(env_data_nics);
+  // Accept a single enclosing "{...}" or "[...]" around the whole list: other
+  // TPU/NCCL NIC-list settings use brace syntax, and a quoted "{eth0,eth2}"
+  // reaches us literally (bash does not expand braces inside quotes).
+  if ((absl::StartsWith(value, "{") && absl::EndsWith(value, "}")) ||
+      (absl::StartsWith(value, "[") && absl::EndsWith(value, "]"))) {
+    value.remove_prefix(1);
+    value.remove_suffix(1);
+    value = absl::StripAsciiWhitespace(value);
+  }
+  int idx = 0;
+  for (absl::string_view raw_token :
+       absl::StrSplit(value, ',', absl::SkipWhitespace())) {
+    absl::string_view token = absl::StripAsciiWhitespace(raw_token);
+    if (token.empty()) continue;
+    DataNicAllowlistEntry entry;
+    entry.allowlist_index = idx++;
+    size_t colon = token.rfind(':');
+    int parsed_numa = -1;
+    if (colon != absl::string_view::npos && colon > 0 &&
+        colon + 1 < token.size()) {
+      absl::string_view prefix =
+          absl::StripAsciiWhitespace(token.substr(0, colon));
+      absl::string_view suffix =
+          absl::StripAsciiWhitespace(token.substr(colon + 1));
+      bool all_digits =
+          !suffix.empty() &&
+          std::all_of(suffix.begin(), suffix.end(),
+                      [](unsigned char c) { return absl::ascii_isdigit(c); });
+      if (!prefix.empty() && all_digits &&
+          absl::SimpleAtoi(suffix, &parsed_numa) && parsed_numa >= 0) {
+        entry.name_or_bdf = std::string(prefix);
+        entry.explicit_numa_node = parsed_numa;
+      }
+    }
+    if (entry.name_or_bdf.empty()) {
+      entry.name_or_bdf = std::string(token);
+    }
+    entries.push_back(std::move(entry));
+  }
+  return entries;
+}
+
+std::optional<DataNicAllowlistEntry> FindDataNicAllowlistEntry(
+    absl::string_view ifname, absl::string_view bdf,
+    const std::vector<DataNicAllowlistEntry>& allowlist) {
+  for (const auto& entry : allowlist) {
+    if (ifname == entry.name_or_bdf ||
+        (!bdf.empty() && bdf == entry.name_or_bdf)) {
+      return entry;
+    }
+  }
+  return std::nullopt;
+}
+
+int ReadSysfsInterfaceNumaNode(absl::string_view ifname,
+                               absl::string_view sysfs_root) {
+  std::string path =
+      absl::StrCat(sysfs_root, "/class/net/", ifname, "/device/numa_node");
+  std::ifstream f(path);
+  int node = -1;
+  if (f.is_open()) {
+    f >> node;
+  }
+  return node;
+}
+
+// Dedicated classifier for GKE / Cloud TPU VMs
+NicClassification ClassifyNicGke(absl::string_view ifname,
+                                 absl::string_view bdf, int mtu) {
+  if (ifname == "lo") {
+    return NicClassification::kControlPlane;
+  }
+
+  // 1. Authoritative Override: If TPU_RAIDEN_DATA_NICS is set, it is the sole
+  // authority. Any interface not explicitly listed is strictly control plane.
+  std::vector<DataNicAllowlistEntry> allowlist = ParseDataNicAllowlist();
+  if (!allowlist.empty()) {
+    if (FindDataNicAllowlistEntry(ifname, bdf, allowlist).has_value()) {
+      return NicClassification::kDataPlane;
+    }
+    return NicClassification::kControlPlane;
+  }
+
+  // 2. Interfaces lacking physical PCI BDF are strictly control plane.
   if (bdf.empty()) {
     return NicClassification::kControlPlane;
   }
+
+  // 3. Heuristic discovery for GKE / Cloud TPU VMs when no allowlist is
+  // configured: only jumbo frame MTU > 1500 (GKE Net DRA / standard clusters)
+  // qualifies as data plane.
   if (mtu > 1500) {
     return NicClassification::kDataPlane;
   }
   return NicClassification::kControlPlane;
+}
+
+NicClassification ClassifyNic(absl::string_view ifname, absl::string_view bdf,
+                              int mtu) {
+  return ClassifyNicGke(ifname, bdf, mtu);
+}
+
+int ResolveInterfaceNumaNode(
+    const char* ifname, absl::string_view bdf, absl::string_view sysfs_root,
+    const std::vector<DataNicAllowlistEntry>& allowlist) {
+  int node = GetInterfaceNumaNode(ifname, sysfs_root);
+  if (!allowlist.empty()) {
+    auto entry = FindDataNicAllowlistEntry(ifname, bdf, allowlist);
+    if (entry.has_value()) {
+      if (entry->explicit_numa_node.has_value()) {
+        return *entry->explicit_numa_node;
+      }
+      if (ReadSysfsInterfaceNumaNode(ifname, sysfs_root) < 0) {
+        return entry->allowlist_index;
+      }
+    }
+  }
+  return node;
 }
 
 std::string ClassificationToString(NicClassification classification) {
@@ -432,9 +571,11 @@ std::string ClassificationToString(NicClassification classification) {
 }  // namespace
 
 namespace internal {
+
 std::vector<HostNicAddress> GetLocalHostNicAddressesInternal(
     struct ifaddrs* ifaddr, absl::string_view sysfs_root) {
   std::vector<HostNicAddress> nics;
+  const std::vector<DataNicAllowlistEntry> allowlist = ParseDataNicAllowlist();
   struct ifaddrs* ifa;
   for (ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
     if (ifa->ifa_addr == nullptr) continue;
@@ -448,10 +589,12 @@ std::vector<HostNicAddress> GetLocalHostNicAddressesInternal(
             nics.begin(), nics.end(),
             [&](const HostNicAddress& n) { return n.ip_address == ip_str; });
         if (it == nics.end()) {
-          int node = GetInterfaceNumaNode(ifa->ifa_name, sysfs_root);
           int mtu = GetInterfaceMtu(ifa->ifa_name, sysfs_root);
           std::string bdf = GetInterfaceBdf(ifa->ifa_name, sysfs_root);
-          NicClassification classification = ClassifyNic(bdf, mtu);
+          int node = ResolveInterfaceNumaNode(ifa->ifa_name, bdf, sysfs_root,
+                                              allowlist);
+          NicClassification classification =
+              ClassifyNic(ifa->ifa_name, bdf, mtu);
           nics.push_back({ifa->ifa_name, ip_str, node, classification});
         }
       }
@@ -468,10 +611,12 @@ std::vector<HostNicAddress> GetLocalHostNicAddressesInternal(
             nics.begin(), nics.end(),
             [&](const HostNicAddress& n) { return n.ip_address == ip_str; });
         if (it == nics.end()) {
-          int node = GetInterfaceNumaNode(ifa->ifa_name, sysfs_root);
           int mtu = GetInterfaceMtu(ifa->ifa_name, sysfs_root);
           std::string bdf = GetInterfaceBdf(ifa->ifa_name, sysfs_root);
-          NicClassification classification = ClassifyNic(bdf, mtu);
+          int node = ResolveInterfaceNumaNode(ifa->ifa_name, bdf, sysfs_root,
+                                              allowlist);
+          NicClassification classification =
+              ClassifyNic(ifa->ifa_name, bdf, mtu);
           nics.push_back({ifa->ifa_name, ip_str, node, classification});
         }
       }
@@ -520,12 +665,59 @@ std::vector<HostNicAddress> GetLocalHostNicAddressesInternal(
               << ", NUMA: " << nic.numa_node << ", Classification: "
               << ClassificationToString(nic.classification);
   }
+  // A non-empty allowlist is authoritative, so an entry that matches nothing
+  // (typo, wrong host, unexpected syntax) silently demotes every NIC to
+  // control plane. Name each unmatched entry so the operator can see why.
+  if (!allowlist.empty()) {
+    std::vector<absl::string_view> discovered_names;
+    discovered_names.reserve(nics.size());
+    for (const HostNicAddress& nic : nics) {
+      discovered_names.push_back(nic.interface_name);
+    }
+    const std::string discovered_joined = absl::StrJoin(discovered_names, ",");
+    for (const DataNicAllowlistEntry& entry : allowlist) {
+      const bool matched =
+          std::any_of(nics.begin(), nics.end(), [&](const HostNicAddress& nic) {
+            return nic.interface_name == entry.name_or_bdf ||
+                   GetInterfaceBdf(nic.interface_name, sysfs_root) ==
+                       entry.name_or_bdf;
+          });
+      if (!matched) {
+        LOG(WARNING) << "TPU_RAIDEN_DATA_NICS entry \"" << entry.name_or_bdf
+                     << "\" matches no local interface; discovered: ["
+                     << discovered_joined << "]";
+      }
+    }
+  }
+  // Warn once per discovery pass (not per interface) when nothing qualified as
+  // a data rail, so the operator gets an actionable message instead of a
+  // silent fallback to a single rail.
+  const bool has_data_plane_nic =
+      std::any_of(nics.begin(), nics.end(), [](const HostNicAddress& nic) {
+        return nic.classification == NicClassification::kDataPlane;
+      });
+  if (!has_data_plane_nic) {
+    LOG(WARNING) << "No data plane NIC was discovered; KV traffic will fall "
+                 << "back to a single rail. Set TPU_RAIDEN_DATA_NICS to an "
+                 << "explicit comma-separated interface allowlist (for "
+                 << "example \"ens6,enp192s4\"), or raise the MTU of the data "
+                 << "interfaces above 1500.";
+  }
   return nics;
 }
 }  // namespace internal
 
 std::vector<HostNicAddress> GetLocalHostNicAddresses(
     absl::string_view sysfs_root) {
+  if (sysfs_root == "/sys") {
+    const char* env_sysfs = std::getenv("TPU_RAIDEN_SYSFS_ROOT");
+    if (env_sysfs != nullptr) {
+      absl::string_view stripped = absl::StripAsciiWhitespace(env_sysfs);
+      if (!stripped.empty()) {
+        sysfs_root = stripped;
+      }
+    }
+  }
   struct ifaddrs* ifaddr;
   if (getifaddrs(&ifaddr) == 0) {
     auto nics = internal::GetLocalHostNicAddressesInternal(ifaddr, sysfs_root);
@@ -557,12 +749,28 @@ std::optional<HostNicAddress> GetSocketLocalNic(int fd) {
         << "getsockname failed: " << std::strerror(errno);
     return std::nullopt;
   }
-  if (addr.ss_family != AF_INET) {
-    return std::nullopt;
-  }
-  struct sockaddr_in* s_in = (struct sockaddr_in*)&addr;
-  char host[INET_ADDRSTRLEN];
-  if (inet_ntop(AF_INET, &s_in->sin_addr, host, INET_ADDRSTRLEN) == nullptr) {
+  char host[INET6_ADDRSTRLEN];
+  if (addr.ss_family == AF_INET) {
+    struct sockaddr_in* s_in = (struct sockaddr_in*)&addr;
+    if (inet_ntop(AF_INET, &s_in->sin_addr, host, sizeof(host)) == nullptr) {
+      return std::nullopt;
+    }
+  } else if (addr.ss_family == AF_INET6) {
+    // Dual-stack listeners (IPV6_V6ONLY=0) report IPv4 peers as v4-mapped
+    // IPv6 addresses (::ffff:a.b.c.d); unmap so they match the IPv4 strings
+    // that NIC discovery reports.
+    struct sockaddr_in6* s_in6 = (struct sockaddr_in6*)&addr;
+    if (IN6_IS_ADDR_V4MAPPED(&s_in6->sin6_addr)) {
+      struct in_addr v4;
+      std::memcpy(&v4, &s_in6->sin6_addr.s6_addr[12], sizeof(v4));
+      if (inet_ntop(AF_INET, &v4, host, sizeof(host)) == nullptr) {
+        return std::nullopt;
+      }
+    } else if (inet_ntop(AF_INET6, &s_in6->sin6_addr, host, sizeof(host)) ==
+               nullptr) {
+      return std::nullopt;
+    }
+  } else {
     return std::nullopt;
   }
   std::string ip_str(host);

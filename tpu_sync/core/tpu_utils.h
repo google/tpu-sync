@@ -33,7 +33,14 @@ struct TpuPciDevice {
   int numa_node = -1;     // NUMA node, e.g. 0
 };
 
+// Memory policy modes matching Linux kernel set_mempolicy syscall:
+inline constexpr int kMpolDefault = 0;
+inline constexpr int kMpolPreferred = 1;
+inline constexpr int kMpolBind = 2;
+
 // Sets the memory policy for the current thread using set_mempolicy syscall.
+// If the environment variable RAIDEN_NUMA_POLICY is set, it overrides the
+// requested mode when node >= 0 (e.g. "preferred", "bind", "default").
 // Returns 0 on success, or a negative error code on failure.
 int64_t SetThreadMempolicy(int mode, int node = -1);
 
@@ -45,16 +52,20 @@ std::vector<int> GetNumaNodeCpuCores(int numa_node);
 // Returns 0 on success, or a negative error code on failure.
 int PinCurrentThreadToCores(const std::vector<int>& cores);
 
-// Pins the current thread to the given NUMA node and binds its memory
-// allocations. Returns 0 on success, or a negative error code on failure.
-int PinCurrentThreadToNumaNode(int node);
+// Pins the current thread to the given NUMA node and sets its memory
+// policy. By default uses kMpolBind (subject to RAIDEN_NUMA_POLICY override).
+// Returns 0 on success, or a negative error code on failure.
+int PinCurrentThreadToNumaNode(int node, int mode = kMpolBind);
 
 // Scans the PCI bus and returns all detected TPU PCI devices, sorted by BDF.
 const std::vector<TpuPciDevice>& GetTpuPciDevices();
 
-// Returns the NUMA node for a given PjRtDevice.
-// Maps the device's local_hardware_id to the sorted PCI devices.
-// Returns -1 if the node cannot be determined.
+// Returns the NUMA node for a given PjRtDevice, read from the `numa_node`
+// attribute the device publishes. The plugin populates it from the chip the
+// device actually owns, after any TPU_VISIBLE_DEVICES / TPU_VISIBLE_CHIPS
+// filtering, so it is correct for partial-host and remapped layouts alike.
+// Returns -1 when the device is null or publishes no such attribute, which
+// the caller must treat as "skip NUMA pinning".
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((visibility("default")))
 #endif
@@ -95,9 +106,11 @@ std::vector<std::string> GetLocalHostIpAddresses();
 int GetInterfaceNumaNode(const char* ifname,
                          absl::string_view sysfs_root = "/sys");
 
-// Uses getsockname to look up the local IPv4 address and returns its
-// corresponding interface's host NIC address. Returns std::nullopt on failure
-// or if not found.
+// Uses getsockname to look up the local address of `fd` and returns the host
+// NIC that owns it. Accepts AF_INET and AF_INET6 sockets; v4-mapped IPv6
+// addresses (as reported by dual-stack listeners) are unmapped before the
+// lookup. Returns std::nullopt on failure or if no NIC matches (e.g.
+// loopback).
 std::optional<HostNicAddress> GetSocketLocalNic(int fd);
 
 // Pins the thread to the local NUMA node if pin_thread is true.

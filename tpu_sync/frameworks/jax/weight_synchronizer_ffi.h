@@ -15,13 +15,14 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_FRAMEWORKS_JAX_WEIGHT_SYNCHRONIZER_FFI_H_
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_FRAMEWORKS_JAX_WEIGHT_SYNCHRONIZER_FFI_H_
 
+#include <cstddef>
+
 namespace tpu_raiden {
 namespace weight_sync {
 
 class WeightSynchronizerBase;
 
-// Global registry map for distributed JAX meshes multi-device support
-extern WeightSynchronizerBase* g_weight_synchronizers[32];
+inline constexpr size_t kMaxShards = 4096;
 
 }  // namespace weight_sync
 }  // namespace tpu_raiden

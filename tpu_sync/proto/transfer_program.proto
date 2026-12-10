@@ -60,6 +60,10 @@ message TransferEnvelope {
   // fingerprint (identity was already checked at metadata exchange).
   string layout_fingerprint = 5;
   int64 deadline_ms = 6;
+  // Pool-reshard sub-transfer chain position (StartTransferRequest
+  // sub_plan_index / sub_plan_count, verbatim; both zero = one plan).
+  int32 sub_plan_index = 7;
+  int32 sub_plan_count = 8;
 }
 
 // Generalizes BufferProto-index, pool, and variable address spaces.
@@ -103,6 +107,8 @@ message TransferStep {
   int32 source_rank = 7;
   // Pass-through of ShardPushEntryProto.layer_idx (presence preserved).
   optional int32 layer_idx = 8;
+  // Pass-through of ShardPushEntryProto.dst_peregrine_peer.
+  string dst_peregrine_peer = 9;
 }
 
 // --- Completion contracts ---------------------------------------------------
@@ -160,6 +166,10 @@ message ReshardBinding {
   repeated tpu_sync.rpc.RaidenIdProto dst_units = 2;
   repeated int32 transfer_pool_indices = 3;
   repeated string pool_dtype_tags = 4;
+  // Local pool index -> the destination index that names the pool on the
+  // wire; a pool absent from the map is named by its local index.
+  map<int32, int32> wire_pool_indices = 5;
+  map<string, tpu_sync.rpc.ReceiverAddrsProto> receiver_addrs = 6;
 }
 
 message TransferProgram {

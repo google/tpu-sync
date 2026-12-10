@@ -24,12 +24,15 @@
 #include <memory>
 #include <string>
 
+#include "absl/flags/parse.h"
+#include "absl/log/initialize.h"
 #include "absl/flags/flag.h"
 #include "absl/flags/parse.h"
 #include "absl/log/initialize.h"
 #include "absl/log/log.h"
 #include "absl/status/statusor.h"
-#include "tpu_sync/kv_cache/raiden_id.h"
+#include "absl/time/time.h"
+#include "tpu_sync/common/raiden_id.h"
 #include "tpu_sync/store_node/grs_kv_transfer_spec_source.h"
 #include "tpu_sync/store_node/kv_cache_host_store_node.h"
 
@@ -70,7 +73,32 @@ ABSL_FLAG(std::string, global_registry_address, "",
 ABSL_FLAG(std::string, kv_pool_group, "",
           "KV pool group whose KVTransferSpec this node serves (the "
           "serving hosts publish their spec under this name; see "
-          "global_registry.proto). Required.");
+          "global_registry.proto). Also the group this node registers "
+          "under: placement never crosses groups. Required.");
+ABSL_FLAG(int, evict_tier, 1,
+          "Placement tier this node registers under (StoreInfo.evict_tier). "
+          "Cold blocks demote strictly to greater tiers; serving hosts sit "
+          "on tier 0, so the default puts this node right below them.");
+ABSL_FLAG(bool, enable_store_monitor, true,
+          "Heartbeat this node's status to the global registry. Heartbeats "
+          "put a TTL on the registration (a dead node ages out of "
+          "placement) and refresh the free capacity placement ranks by; "
+          "without them this node is registered forever but never offers "
+          "capacity.");
+ABSL_FLAG(bool, enable_evict_sweep, true,
+          "Enable periodic evict sweep to reclaim cold blocks when free "
+          "capacity falls below --evict_low_watermark. The sweep runs on the "
+          "store monitor and requires --enable_store_monitor=true and a "
+          "global registry; otherwise boot logs a WARNING and the sweep stays "
+          "off.");
+ABSL_FLAG(absl::Duration, evict_sweep_period, absl::Seconds(30),
+          "Fallback period between evict sweep pressure checks.");
+ABSL_FLAG(double, evict_low_watermark, 0.03,
+          "Free-block ratio (free / total) below which the evict sweep starts "
+          "reclaiming blocks.");
+ABSL_FLAG(double, evict_high_watermark, 0.05,
+          "Free-block ratio at which an active evict sweep stops.");
+
 // Capacity.
 ABSL_FLAG(size_t, dram_budget_bytes, 0,
           "Host DRAM lent to the pool, in bytes. Required.");
@@ -112,13 +140,19 @@ int Run() {
     LOG(ERROR) << "--global_registry_address is required";
     return 1;
   }
-  const std::string kv_pool_group = absl::GetFlag(FLAGS_kv_pool_group);
-  if (kv_pool_group.empty()) {
+  options.kv_pool_group = absl::GetFlag(FLAGS_kv_pool_group);
+  if (options.kv_pool_group.empty()) {
     LOG(ERROR) << "--kv_pool_group is required";
     return 1;
   }
+  options.evict_tier = absl::GetFlag(FLAGS_evict_tier);
+  options.enable_store_monitor = absl::GetFlag(FLAGS_enable_store_monitor);
+  options.enable_evict_sweep = absl::GetFlag(FLAGS_enable_evict_sweep);
+  options.evict_sweep_period = absl::GetFlag(FLAGS_evict_sweep_period);
+  options.evict_low_watermark = absl::GetFlag(FLAGS_evict_low_watermark);
+  options.evict_high_watermark = absl::GetFlag(FLAGS_evict_high_watermark);
   GrsKVTransferSpecSource kv_transfer_spec_source(
-      options.global_registry_address, kv_pool_group);
+      options.global_registry_address, options.kv_pool_group);
 
   absl::StatusOr<std::unique_ptr<KVCacheHostStoreNode>> node =
       KVCacheHostStoreNode::Create(options, &kv_transfer_spec_source);

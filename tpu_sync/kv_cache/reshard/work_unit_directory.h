@@ -24,7 +24,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
-#include "tpu_sync/kv_cache/raiden_id.h"
+#include "tpu_sync/common/raiden_id.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 
 namespace tpu_raiden {
@@ -37,6 +37,7 @@ namespace reshard {
 struct WorkUnitRegistration {
   RaidenId unit;
   std::vector<std::string> shards;
+  std::vector<std::string> peregrine_endpoints;
   std::optional<std::string> control_plane_rpc_address;
   std::optional<std::vector<int64_t>> mesh_shape;
   std::optional<std::vector<int32_t>> layout;
@@ -95,6 +96,7 @@ class WorkUnitDirectory {
  private:
   struct Record {
     std::vector<std::string> shards;
+    std::vector<std::string> peregrine_endpoints;
     // Mirrors worker_rpc_client._endpoints for this unit ("" = absent).
     std::string control_plane_rpc_address;
     std::optional<std::vector<int64_t>> mesh_shape;

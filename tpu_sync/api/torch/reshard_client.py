@@ -43,6 +43,35 @@ _impl = torch_abi.load_extension(
 )
 # pylint: enable=g-import-not-at-top
 
+# Capability probe for the vLLM connector: True iff this client (and the
+# native extension behind it) accepts the per-tag dst_skip_bytes clip on
+# coordinate_transfer. Absent on older shims, so consumers must getattr.
+SUPPORTS_DST_SKIP_BYTES = bool(
+    getattr(_impl, "reshard_client_supports_dst_skip_bytes", False))
+# True iff coordinate_transfer accepts the per-tag dst_window_blocks
+# bounded-staging window (the source controller then chains sub-transfers
+# of at most that many destination blocks per tag). Absent on older shims,
+# so consumers must getattr.
+SUPPORTS_DST_WINDOW_BLOCKS = bool(
+    getattr(_impl, "reshard_client_supports_dst_window_blocks", False))
+# True iff get_request_block_status (read-only registry lifecycle probe)
+# is available; absent on older shims, so consumers must getattr.
+SUPPORTS_REQUEST_BLOCK_STATUS = bool(
+    getattr(_impl, "reshard_client_supports_request_block_status", False)
+)
+
+# RuntimeError subclass raised by coordinate_transfer when the failed transfer
+# left no receive on the destination, so the caller can free its destination
+# blocks. None on an older extension.
+TransferReleasedError = getattr(_impl, "TransferReleasedError", None)
+
+# GetRequestBlockStatusResponse.Status values returned by
+# get_request_block_status.
+REQUEST_BLOCK_STATUS_UNKNOWN = 1
+REQUEST_BLOCK_STATUS_REGISTERED = 2
+REQUEST_BLOCK_STATUS_CLAIMED = 3
+REQUEST_BLOCK_STATUS_CANCELLED = 4
+
 
 def _unit_tuple(unit: Any) -> tuple:
   """Duck-typed: accepts the rpc dataclass, the bound RaidenId, or alikes."""
@@ -52,6 +81,12 @@ def _unit_tuple(unit: Any) -> tuple:
       str(getattr(unit, "data_name", "")),
       int(getattr(unit, "data_replica_idx", 0)),
   )
+
+
+def _dst_unit_ordinal(span: Any) -> int:
+  """-1 = every destination (absent on the wire); >= 0 = one destination."""
+  value = getattr(span, "dst_unit_ordinal", None)
+  return -1 if value is None else int(value)
 
 
 def _span_entry_dict(entry: Any) -> dict:
@@ -70,6 +105,7 @@ def _span_entry_dict(entry: Any) -> dict:
               int(span.src_stride_bytes),
               int(span.dst_stride_bytes),
               int(span.count),
+              _dst_unit_ordinal(span),
           )
           for span in entry.spans
       ],
@@ -132,6 +168,7 @@ class ReshardClient:
       transfer_parallelism: Optional[int] = None,
       transfer_rank: Optional[int] = None,
       variables: Optional[typing.Sequence[Any]] = None,
+      peregrine_endpoints: Optional[list[str]] = None,
   ) -> None:
     self._impl.register_work_unit(
         _unit_tuple(unit),
@@ -142,14 +179,14 @@ class ReshardClient:
         [int(v) for v in global_shape] if global_shape else [],
         int(itemsize) if itemsize else 0,
         pool_manifest is not None,
-        [_pool_dict(p) for p in (pool_manifest or ())],
+        [_pool_dict(p) for p in pool_manifest or ()],
         layout_fingerprint,
         int(page_tokens) if page_tokens is not None else None,
-        int(transfer_parallelism)
-        if transfer_parallelism is not None else None,
+        int(transfer_parallelism) if transfer_parallelism is not None else None,
         int(transfer_rank) if transfer_rank is not None else None,
         variables is not None,
-        [v.SerializeToString() for v in (variables or ())],
+        [v.SerializeToString() for v in variables or ()],
+        [str(ep) for ep in peregrine_endpoints or ()],
     )
 
   def register_request_blocks(
@@ -178,6 +215,20 @@ class ReshardClient:
     return bool(
         self._impl.cancel_request_blocks_if_unclaimed(str(req_id), int(uuid)))
 
+  def get_request_block_status(
+      self, keys: typing.Sequence[tuple[str, int]]
+  ) -> list[int]:
+    """Read-only registry lifecycle probe: one REQUEST_BLOCK_STATUS_* value
+
+    per (req_id, uuid) key, in order.
+    """
+    return [
+        int(status)
+        for status in self._impl.get_request_block_status(
+            [(str(req_id), int(uuid)) for req_id, uuid in keys]
+        )
+    ]
+
   def coordinate_transfer(
       self,
       src_units: list,
@@ -195,6 +246,8 @@ class ReshardClient:
       num_tokens: Optional[int] = None,
       transfer_pool_tags: Optional[typing.Sequence[str]] = None,
       dst_block_counts: Optional[typing.Sequence[int]] = None,
+      dst_skip_bytes: Optional[typing.Sequence[int]] = None,
+      dst_window_blocks: Optional[typing.Sequence[int]] = None,
   ) -> bool:
     # num_tokens accepted for caller compatibility, retired from the wire
     # (facade parity); shard_push_schedules is a legacy-relay parameter the
@@ -226,6 +279,13 @@ class ReshardClient:
             [str(t) for t in (transfer_pool_tags or ())],
             [int(c) for c in (dst_block_counts or ())]
             if dst_block_counts else [],
+            [int(s) for s in (dst_skip_bytes or ())]
+            if dst_skip_bytes and any(int(s) != 0 for s in dst_skip_bytes)
+            else [],
+            [int(w) for w in (dst_window_blocks or ())]
+            if dst_window_blocks
+            and any(int(w) != 0 for w in dst_window_blocks)
+            else [],
         ))
 
   def start_transfer(self, *args, **kwargs) -> bool:

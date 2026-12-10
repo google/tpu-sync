@@ -14,23 +14,55 @@
 
 """High-performance PyTorch Weight Synchronizer for Trainer-Inference Pipelines."""
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 
-# Import Pybind11 dynamic binary extension E2E!
+from tpu_sync.api import common
+from tpu_sync.api import weight_sync_common
+from tpu_sync.api.torch import torch_abi
 from tpu_sync.api.torch import torch_tpu_common_loader
 
 torch_tpu_common_loader.load_torch_tpu_common()
-
-# pylint: disable=g-import-not-at-top
-from tpu_sync.api.torch import torch_abi
 
 _weight_synchronizer = torch_abi.load_extension(
     "tpu_sync.frameworks.torch",
     "_tpu_raiden_torch",
 )
-# pylint: enable=g-import-not-at-top
+
+# Native future type returned by `WeightSynchronizer.d2h()`.
+RaidenFuture = _weight_synchronizer.RaidenFuture
+
+common.register_telemetry_callbacks(
+    increment_counter=_weight_synchronizer.increment_counter,
+    set_gauge=_weight_synchronizer.set_gauge,
+    observe_histogram=_weight_synchronizer.observe_histogram,
+    flush_cloud_logging=_weight_synchronizer.flush_cloud_logging,
+)
+
+
+def configure_telemetry(exporter_types: Optional[list[str]] = None) -> None:
+  """Configures the telemetry backend exporters in RaidenMetricStore."""
+  _weight_synchronizer.configure_telemetry(exporter_types)
+
+
+def get_and_reset_metric_samples() -> dict[str, Any]:
+  """Retrieves and clears buffered metric samples from RaidenMetricStore."""
+  return _weight_synchronizer.get_and_reset_metric_samples()
+
+
+def get_raiden_metrics_prometheus_text() -> str:
+  """Returns current Prometheus metric exposition text from RaidenMetricStore."""
+  return _weight_synchronizer.get_raiden_metrics_prometheus_text()
+
+
+def flush_cloud_logging(
+    phase: str,
+    uuid: int = 0,
+    req_id: str = "",
+) -> str:
+  """Flushes buffered telemetry metrics to Cloud Logging (stdout JSON) if enabled."""
+  return _weight_synchronizer.flush_cloud_logging(phase, uuid, req_id)
 
 
 class WeightSynchronizer:
@@ -43,6 +75,9 @@ class WeightSynchronizer:
       parallelism: int = 1,
       listener_port: Optional[int] = None,
       bind_ip: Optional[str] = None,
+      unsafe_skip_buffer_lock: bool = True,
+      auto_h2d: bool = False,
+      global_shard_indices: Optional[List[int]] = None,
   ):
     """Instantiates the PyTorch Weight Synchronizer shims.
 
@@ -54,27 +89,171 @@ class WeightSynchronizer:
       parallelism: Parallel TCP sockets workers count.
       listener_port: RPC control listener port.
       bind_ip: Sockets server bind IP address.
+      unsafe_skip_buffer_lock: Whether to bypass buffer lock safety.
+      auto_h2d: Automatically execute H2D ingestion upon data arrival.
+      global_shard_indices: Optional list of global shard indices corresponding
+        to each local shard on this process. If None, defaults to [rank *
+        num_shards + i for i in range(num_shards)] when torch.distributed is
+        initialized, or [0, ..., num_shards - 1] otherwise.
     """
+    self._has_explicit_global_shard_indices = global_shard_indices is not None
+    if global_shard_indices is None:
+      num_shards = len(device_tensors[0]) if device_tensors else 0
+      offset = 0
+      if (
+          torch.distributed.is_available()
+          and torch.distributed.is_initialized()
+      ):
+        offset = torch.distributed.get_rank() * num_shards
+      global_shard_indices = [offset + i for i in range(num_shards)]
+
+    self._global_shard_indices = (
+        list(global_shard_indices) if global_shard_indices is not None else []
+    )
+
     self._impl = _weight_synchronizer.WeightSynchronizer(
-        device_tensors, local_port, parallelism, listener_port, bind_ip
+        device_tensors,
+        local_port,
+        parallelism,
+        listener_port,
+        bind_ip,
+        unsafe_skip_buffer_lock,
+        auto_h2d,
+        global_shard_indices,
+    )
+
+  @classmethod
+  def test_only_create_cpu_instance(
+      cls,
+      num_layers: int,
+      num_shards: int,
+      slice_byte_size: Union[int, List[int]],
+      local_port: Optional[int] = None,
+      parallelism: int = 1,
+      listener_port: Optional[int] = None,
+      bind_ip: Optional[str] = "127.0.0.1",
+      auto_h2d: bool = False,
+      global_shard_indices: Optional[List[int]] = None,
+      test_only_simulated_egress_gbps: float = 0.0,
+      test_only_simulated_ingress_gbps: float = 0.0,
+  ) -> "WeightSynchronizer":
+    """Instantiates a CPU-only WeightSynchronizer allocating host DRAM without TPU devices."""
+    instance = cls.__new__(cls)
+    instance._impl = (
+        _weight_synchronizer.WeightSynchronizer.test_only_create_cpu_instance(
+            num_layers,
+            num_shards,
+            slice_byte_size,
+            local_port,
+            parallelism,
+            listener_port,
+            bind_ip,
+            auto_h2d,
+            global_shard_indices,
+            test_only_simulated_egress_gbps,
+            test_only_simulated_ingress_gbps,
+        )
+    )
+    instance._global_shard_indices = list(global_shard_indices or [])
+    instance._has_explicit_global_shard_indices = (
+        global_shard_indices is not None
+    )
+    return instance
+
+  def test_only_set_bandwidth_limit(
+      self,
+      test_only_simulated_egress_gbps: float = 0.0,
+      test_only_simulated_ingress_gbps: float = 0.0,
+  ) -> None:
+    """Sets the simulated transport bandwidth limit in Gbps (for testing only)."""
+    self._impl.test_only_set_bandwidth_limit(
+        test_only_simulated_egress_gbps,
+        test_only_simulated_ingress_gbps,
     )
 
   def push_weights(self, peers: List[str]) -> None:
-    """Trainer pushing current model weights to peer inference server coordinates E2E."""
+    """Trainer pushes model weights to peer inference server coordinates."""
     self._impl.PushWeights(peers)
 
-  def d2h(self) -> None:
-    """Triggers asynchronous Device-to-Host (D2H) copy of current weights to Host buffer."""
-    self._impl.D2h()
+  def test_only_set_skip_tiling(self, skip: bool | List[bool]) -> None:
+    """Sets whether D2H/H2D should skip CPU tiling/detiling (for testing only)."""
+    if isinstance(skip, bool):
+      self._impl.set_skip_tiling(skip)
+    else:
+      self._impl.set_skip_tiling(list(skip))
+
+  def bind_weights(self, device_tensors: List[List[torch.Tensor]]) -> None:
+    """Dynamically re-binds new device weights in-place without daemon restart.
+
+    Host staging buffers are single-buffered: non-empty `bind_weights()` raises
+    if an H2H push is still reading host memory — await the in-flight transfer
+    before calling `bind_weights()` / `d2h()` for the next sync.
+    `bind_weights([])`
+    aliases `unbind_weights()` and remains allowed during H2H.
+
+    Args:
+      device_tensors: New per-layer, per-shard device tensors matching the
+        initial configuration, or `[]` to unbind.
+    """
+    if not device_tensors:
+      self.unbind_weights()
+      return
+    self._impl.bind_weights(device_tensors)
+
+  def unbind_weights(self) -> None:
+    """Releases all bound device tensors and their TPU HBM holds immediately.
+
+    Host staging buffers, listeners, and controller registration stay alive for
+    a later `bind_weights()`. After unbinding, `d2h()`, `h2d()`, and any push
+    that must read device buffers raise until `bind_weights()` is called again.
+
+    Once `d2h().wait()` finishes, `unbind_weights()` may run while a
+    `skip_d2h=True` transfer streams from host memory (await that transfer
+    before non-empty `bind_weights()` / `d2h()` for the next sync). Keep weights
+    bound across the first transfer to an uncached destination topology so any
+    `skip_tiling` mismatch can be re-staged from device.
+    """
+    self._impl.unbind_weights()
+
+  def d2h(self) -> RaidenFuture:
+    """Starts a non-blocking D2H copy of bound weights into host staging buffers.
+
+    `skip_d2h=True` transfers and `get_host_buffer()` wait per layer; `h2d()`
+    waits for the whole in-flight `d2h()`. The future holds no device buffers;
+    once it completes the copy no longer reads them, so `unbind_weights()` can
+    release them (and their HBM) even while a `skip_d2h=True` transfer is still
+    sending from host staging memory. Await that transfer before non-empty
+    `bind_weights()` or `d2h()` for the next sync, and keep weights bound across
+    the first transfer to an uncached topology so layout mismatches re-stage.
+
+    Returns:
+      A `RaidenFuture` (`wait()`, `is_ready()`, `ok()`, `error_message()`).
+
+    Raises:
+      RuntimeError: If weights are unbound, an H2H push is still reading host
+        staging buffers, or refreshing bound device buffers fails.
+    """
+    return self._impl.D2h()
 
   def h2d(self) -> None:
-    """Triggers asynchronous Host-to-Device (H2D) copy of weights from Host buffer to Device."""
+    """Triggers asynchronous H2D copy of weights from Host buffer to Device."""
     self._impl.H2d()
+
+  def wait_for_transfer_completion(self, uuid: Optional[int] = None) -> None:
+    """Blocks until the transfer with the given UUID (or any transfer if None) has finished ingestion."""
+    self._impl.wait_for_transfer_completion(uuid)
 
   def get_host_buffer(
       self, layer_idx: int = 0, shard_idx: int = 0
   ) -> torch.Tensor:
-    """Returns a zero-copy Host-side CPU PyTorch Tensor view of the C++ staging buffer.
+    """Returns a zero-copy Host CPU PyTorch Tensor view of staging buffer.
+
+    The view keeps the native synchronizer, with its ports, threads and host
+    staging memory, alive for as long as the view or any tensor sharing its
+    storage exists, even after `shutdown()`. Do not hand the view to
+    asynchronous consumers (for example raw-transfer copies) that can outlive
+    the caller's references: the final release then tears the synchronizer
+    down on that consumer's thread.
 
     Args:
       layer_idx: Target layer index to fetch.
@@ -82,19 +261,45 @@ class WeightSynchronizer:
     """
     return self._impl.get_host_buffer(layer_idx, shard_idx)
 
+  def get_local_endpoints(self) -> List[Dict[str, Any]]:
+    """Returns the list of transfer endpoints advertised by this instance."""
+    eps = self._impl.get_local_endpoints()
+    if (
+        not self._has_explicit_global_shard_indices
+        and self._global_shard_indices
+    ):
+      g_to_l = {g: i for i, g in enumerate(self._global_shard_indices)}
+      normalized = []
+      for ep in eps:
+        raw_shards = ep["shards"]
+        local_shards = [g_to_l.get(s, s) for s in raw_shards]
+        normalized.append({
+            "endpoint": ep["endpoint"],
+            "shards": local_shards,
+            "global_shards": list(raw_shards),
+        })
+      return normalized
+    return eps
+
   @property
   def local_port(self) -> Optional[int]:
     """Returns assigned ephemeral listener port coordinates."""
+    if self._impl is None:
+      return None
     return self._impl.local_port
 
   @property
   def listener_port(self) -> Optional[int]:
     """Returns assigned RPC listener port coordinate."""
+    if self._impl is None:
+      return None
     return self._impl.listener_port
 
   @property
   def is_listener_active(self) -> bool:
     """Returns whether the native C++ listener thread is actively running."""
+    if self._impl is None:
+      return False
     return self._impl.is_listener_active
 
   @property
@@ -111,3 +316,44 @@ class WeightSynchronizer:
   def slice_byte_size(self) -> int:
     """Returns individual major dimension slice byte size capacity."""
     return self._impl.slice_byte_size
+
+  def get_metrics(self) -> Dict[str, float | int]:
+    """Returns a dictionary of internal performance metrics."""
+    return weight_sync_common.metrics_to_dict(self._impl.get_metrics())
+
+  def reset_metrics(self) -> None:
+    """Resets all recorded internal metrics."""
+    self._impl.reset_metrics()
+
+  @classmethod
+  def configure_telemetry(
+      cls, exporter_types: Optional[list[str]] = None
+  ) -> None:
+    """Configures the telemetry backend exporters in RaidenMetricStore."""
+    configure_telemetry(exporter_types)
+
+  @classmethod
+  def get_and_reset_metric_samples(cls) -> dict[str, Any]:
+    """Retrieves and clears buffered metric samples from RaidenMetricStore."""
+    return get_and_reset_metric_samples()
+
+  @classmethod
+  def get_raiden_metrics_prometheus_text(cls) -> str:
+    """Returns current Prometheus metric exposition text from RaidenMetricStore."""
+    return get_raiden_metrics_prometheus_text()
+
+  @classmethod
+  def flush_cloud_logging(
+      cls, phase: str, uuid: int = 0, req_id: str = ""
+  ) -> str:
+    """Flushes buffered telemetry metrics to Cloud Logging (stdout JSON) if enabled."""
+    return flush_cloud_logging(phase, uuid, req_id)
+
+  def shutdown(self) -> None:
+    """Drops this wrapper's reference to the C++ synchronizer instance.
+
+    The native synchronizer, with its ports, threads and host staging memory,
+    is destroyed once its last reference is gone, including any view returned
+    by `get_host_buffer()`. Until then it keeps running.
+    """
+    self._impl = None

@@ -14,7 +14,7 @@
 
 """High-performance JAX KV Cache Manager (repurposed as TransferEngine)."""
 
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from tpu_sync.frameworks.jax import _tpu_raiden_jax as _impl
 
 
@@ -39,6 +39,8 @@ class KVCacheManager:
       raiden_worker_port: int = 0,
       raiden_controller_address: Optional[str] = None,
       worker_id: Optional[str] = None,
+      enable_shm: bool = False,
+      backend_configs: Optional[Sequence[Any]] = None,
   ):
     """Instantiates the TransferEngine-based KVCacheManager.
 
@@ -53,11 +55,29 @@ class KVCacheManager:
       host_blocks_to_allocate: Legacy/unified total blocks to allocate in host
         pool.
       parallelism: Number of parallel network copies per layer.
-      node_id: Unique identifier for this host/node in the distributed mesh.
+      node_id: This worker's index among the workers of its store: the
+        workers registering with one controller must cover the dense range
+        [0, expected_worker_count) (checked when the store has a global
+        registry). Peer stores pair transfers on it -- worker k of one store
+        reads from worker k of another -- so it must name the same KV shard
+        in every store: the rank within the engine (TP x PCP x PP), not a
+        rank counted across data-parallel replicas.
       raiden_worker_port: Optional port for WorkerService gRPC server.
       raiden_controller_address: Optional address of central RaidenController.
         If provided, the WorkerService gRPC server is enabled.
       worker_id: Optional identifier for this worker.
+      enable_shm: Opt this manager's host buffers into the shared-memory
+        segments named by RAIDEN_SHM_KEY. The env var supplies the segment
+        namespace; this flag supplies the per-manager decision. Managers whose
+        host buffers are transient staging must leave it off.
+      backend_configs: Optional backend configurations (e.g. persistent
+        storage). Pass the same BackendConfig objects given to the store's
+        secondary_backend_configs. The posix backend derives its storage
+        topology from `parallelism`: declare at least one axis (`tp`, `pcp`,
+        `pp`) with `<axis>_size`, using the same axes and sizes as the store,
+        and set `<axis>_rank` to this worker's rank in [0, size). Duplicate or
+        missing ranks cause wrong or missed recalls. An invalid config aborts
+        the process (LOG(FATAL)) at registration.
     """
     if host_blocks_to_allocate is not None:
       self._impl = _impl.KVCacheManager(
@@ -72,6 +92,7 @@ class KVCacheManager:
           # Pass node_id so ReadRemote can always match src<->dst workers by
           # node_id (see the non-host_blocks branch, which already forwards it).
           node_id=node_id,
+          enable_shm=enable_shm,
       )
     else:
       if max_blocks is None or num_slots is None:
@@ -91,7 +112,10 @@ class KVCacheManager:
           raiden_worker_port=raiden_worker_port,
           raiden_controller_address=raiden_controller_address,
           worker_id=worker_id,
+          enable_shm=enable_shm,
       )
+    if backend_configs:
+      self._impl.register_kv_backends(list(backend_configs))
 
   def get_raiden_worker_port(self) -> int:
     """Returns the gRPC server port if running, or 0."""
@@ -117,6 +141,10 @@ class KVCacheManager:
     Returns:
       True if a transfer is indeed needed; False if there is nothing to be
       transferred.
+
+    Raises:
+      ValueError: If `block_ids` contains duplicate block IDs.
+      RuntimeError: If `uuid` already has an active registered read.
     """
     return bool(self._impl.notify_for_read(req_id, uuid, block_ids))
 

@@ -1,0 +1,81 @@
+{
+  "_comment": [
+    "Recorded on the GitHub Actions runner the gate runs on",
+    "(linux-x86-ct5lp-224-8tpu, TPU v5e-8, 2x4) with --record --iters=500.",
+    "",
+    "Floors only hold on the machine they were recorded on, so record them there",
+    "and nowhere else: dispatch the Record H2D/D2H Baselines workflow",
+    "(h2d_d2h_record_torch workload) and copy the JSON it prints over this file.",
+    "Numbers from a Cloud TPU VM, Borg or another cluster don't apply here: a Cloud",
+    "TPU v5e-8 VM measured ~6% faster than this runner, enough to fail every run.",
+    "",
+    "Use a large --iters when recording: the floor depends on a MAD estimate, which",
+    "needs many samples to be stable. At --iters=20 these same floors came out up to",
+    "30% different run to run. Record mode rewrites this file in place and preserves",
+    "this comment.",
+    "",
+    "Top level",
+    "  sigma_k : robust sigmas below the median used to derive each floor (see below).",
+    "  iters   : timed iterations the GATE runs per config; their median is what is",
+    "            compared against the floor. Smaller than the value used to record.",
+    "  warmup  : untimed iterations run before the timed ones.",
+    "  enforce : optional, defaults to true. Set false to report regressions without",
+    "            blocking the build.",
+    "",
+    "Per config",
+    "  dtype / num_layers / shape / shard_axis : the KV-cache arrays being transferred.",
+    "            shape is per layer; shape[shard_axis] must be divisible by the chip",
+    "            count (8 on v5e) or the sharded shape silently mismatches.",
+    "  baseline_d2h / baseline_h2d : median throughput in Gbps observed when this file",
+    "            was recorded. REFERENCE ONLY -- the gate never compares against it; it",
+    "            is here so a drop can be read as a percentage.",
+    "  floor_d2h / floor_h2d : THE GATE THRESHOLD, in Gbps. The build FAILS if the",
+    "            measured median falls below it. Computed at record time as",
+    "                floor = median - sigma_k * (1.4826 * MAD)",
+    "            where MAD is the median absolute deviation of the recorded samples --",
+    "            i.e. the lower edge of the normal run-to-run spread. MAD is used rather",
+    "            than a plain stddev because it is outlier-resistant: one slow sample",
+    "            cannot drag the floor down and quietly weaken the gate.",
+    "",
+    "            These floors sit 5-12% below their baselines: the runner's run-to-run",
+    "            spread is wider than a dedicated VM's (one robust sigma is ~1.5-3.4% of",
+    "            the median), so on it the gate catches large bandwidth regressions,",
+    "            not 1-2% ones."
+  ],
+  "sigma_k": 3.5,
+  "iters": 20,
+  "warmup": 3,
+  "enforce": true,
+  "configs": [
+    {
+      "dtype": "int32",
+      "num_layers": 1,
+      "shape": [
+        8,
+        128,
+        1024,
+        128
+      ],
+      "shard_axis": 2,
+      "baseline_d2h": 854.0,
+      "baseline_h2d": 789.1,
+      "floor_d2h": 776.3,
+      "floor_h2d": 723.5
+    },
+    {
+      "dtype": "float32",
+      "num_layers": 1,
+      "shape": [
+        8,
+        128,
+        1024,
+        128
+      ],
+      "shard_axis": 2,
+      "baseline_d2h": 856.5,
+      "baseline_h2d": 780.7,
+      "floor_d2h": 811.9,
+      "floor_h2d": 688.5
+    }
+  ]
+}

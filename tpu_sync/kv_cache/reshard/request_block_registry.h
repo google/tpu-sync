@@ -28,7 +28,7 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
-#include "tpu_sync/kv_cache/raiden_id.h"
+#include "tpu_sync/common/raiden_id.h"
 #include "tpu_sync/kv_cache/reshard/declaration_types.h"
 #include "tpu_sync/kv_cache/reshard/work_unit_directory.h"
 
@@ -79,6 +79,20 @@ class RequestBlockRegistry {
   absl::StatusOr<bool> CancelIfUnclaimed(const std::string& req_id,
                                          int64_t uuid);
 
+  enum class RequestBlockStatus {
+    kUnknown = 0,
+    kRegistered = 1,
+    kClaimed = 2,
+    kCancelled = 3,
+  };
+  using RequestBlockKey = std::pair<std::string, int64_t>;
+
+  // Read-only lifecycle probe (get_request_block_status): one status per
+  // key, in order. Expired state is purged first so a TTL-lapsed row reads
+  // as kUnknown. Precedence: cancelled tombstone > claim > registered row.
+  std::vector<RequestBlockStatus> Status(
+      const std::vector<RequestBlockKey>& keys);
+
   // _lookup_request_blocks: the claim linearization point. claim_owner is
   // an opaque identity pointer (Python: `object()`).
   absl::StatusOr<std::map<RaidenId, RequestBlockRegistration, RaidenIdLess>>
@@ -88,6 +102,16 @@ class RequestBlockRegistry {
   // _abandon_request_blocks_claim: claim rollback before dispatch.
   bool AbandonClaim(const std::string& req_id, int64_t uuid,
                     const void* claim_owner);
+
+  // Claim rollback after dispatch, once every sender has stopped. With no
+  // other owner left, the request's registrations are removed and it reads
+  // kCancelled. Returns true when the request was cancelled.
+  bool CancelClaim(const std::string& req_id, int64_t uuid,
+                   const void* claim_owner);
+
+  // True when an owner other than `claim_owner` also holds the claim.
+  bool ClaimIsShared(const std::string& req_id, int64_t uuid,
+                     const void* claim_owner);
 
   // Worker-restart invalidation (register_work_unit's locked half calls
   // this under the shared mutex).
@@ -127,7 +151,11 @@ class RequestBlockRegistry {
   std::map<LifecycleKey, double> claimed_ ABSL_GUARDED_BY(mu_);
   std::map<LifecycleKey, std::set<RaidenId, RaidenIdLess>> claimed_units_
       ABSL_GUARDED_BY(mu_);
-  std::map<LifecycleKey, const void*> claimed_owners_ ABSL_GUARDED_BY(mu_);
+  // Every planning attempt holding the claim; a pipelined consumer plans
+  // one request once per destination stage, all against the same source
+  // unit set, and the claim outlives the last of them.
+  std::map<LifecycleKey, std::set<const void*>> claimed_owners_
+      ABSL_GUARDED_BY(mu_);
   std::map<LifecycleKey, Completions> completed_units_ ABSL_GUARDED_BY(mu_);
   std::map<LifecycleKey, double> cancelled_ ABSL_GUARDED_BY(mu_);
 };

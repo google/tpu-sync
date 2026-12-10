@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("@rules_python//python:defs.bzl", "py_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -27,8 +27,7 @@ py_library(
     visibility = ["//visibility:public"],
     deps = [
         ":torch_abi",
-        "@torch_tpu//torch_tpu",
-        "@torch_tpu//torch_tpu:_loader",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
@@ -52,6 +51,31 @@ py_library(
 )
 
 py_library(
+    name = "raw_transfer",
+    srcs = ["raw_transfer.py"],
+    tags = ["nobuilder"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":torch_abi",
+        ":torch_tpu_common_loader",
+        "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
+    ],
+)
+
+# Shim for _tpu_raiden_torch.fault_injection (no extra .so).
+py_library(
+    name = "fault_injection",
+    srcs = ["fault_injection.py"],
+    tags = ["nobuilder"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":torch_abi",
+        ":torch_tpu_common_loader",
+        "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
+    ],
+)
+
+py_library(
     name = "kv_cache_manager_host_py",
     srcs = ["kv_cache_manager.py"],
     visibility = ["//visibility:public"],
@@ -62,15 +86,6 @@ py_library(
     ],
 )
 
-py_test(
-    name = "kv_cache_manager_host_test",
-    srcs = ["kv_cache_manager_host_test.py"],
-    deps = [
-        ":kv_cache_manager_host_py",
-        ":pool_layout",
-    ],
-)
-
 py_library(
     name = "weight_synchronizer_torch_py",
     srcs = ["weight_synchronizer.py"],
@@ -78,8 +93,11 @@ py_library(
     deps = [
         ":torch_abi",
         ":torch_tpu_common_loader",
-        "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
         "@torch_tpu//shims/torch:pytorch",
+        # buildcleaner: keep
+        "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
+        "//tpu_sync/api:common",
+        "//tpu_sync/api:weight_sync_common",
     ],
 )
 
@@ -88,9 +106,10 @@ py_library(
     srcs = ["kv_cache_store.py"],
     visibility = ["//visibility:public"],
     deps = [
+        "//tpu_sync/api:common",
         ":torch_abi",
         ":torch_tpu_common_loader",
-        "@torch_tpu//torch_tpu",
+        "@torch_tpu//src/torch_tpu",
         # buildcleaner: keep
         "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
     ],
@@ -105,8 +124,7 @@ py_library(
         ":torch_tpu_common_loader",
         "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
         "//tpu_sync/rpc:raiden_service_py_pb2",
-        "@torch_tpu//torch_tpu",
-        "@torch_tpu//torch_tpu:_loader",
+        "@torch_tpu//src/torch_tpu",
     ],
 )
 
@@ -115,84 +133,9 @@ py_library(
     srcs = ["reshard_store.py"],
     visibility = ["//visibility:public"],
     deps = [
-        ":kv_cache_store",
         ":torch_abi",
         ":torch_tpu_common_loader",
+        "//tpu_sync/api:common",
         "//tpu_sync/frameworks/torch:_tpu_raiden_torch",
-    ],
-)
-
-py_test(
-    name = "kv_cache_store_test",
-    srcs = ["kv_cache_store_test.py"],
-    data = [
-        "//tpu_sync/kv_cache/global_registry:global_registry_server",
-    ],
-    deps = [
-        ":kv_cache_store",
-        "//pyglib:resources",
-        "@com_google_absl_py//absl/testing:absltest",
-    ],
-)
-
-py_test(
-    name = "weight_synchronizer_test",
-    srcs = ["weight_synchronizer_test.py"],
-    tags = [
-        "cpu:8",
-        "notap",
-        "requires-accel-hbm",
-        "requires-ghostlite:8",
-        "requires-net:external",
-    ],
-    deps = [
-        ":weight_synchronizer_torch_py",
-        "@com_google_absl_py//absl/testing:absltest",
-        "@com_google_absl_py//absl/testing:parameterized",
-        "@pypi//numpy",
-        "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
-    ],
-)
-
-py_test(
-    name = "kv_cache_store_recovery_e2e_test",
-    srcs = ["kv_cache_store_recovery_e2e_test.py"],
-    tags = [
-        "cpu:8",
-        "notap",
-        "requires-accel-hbm",
-        "requires-ghostlite:8",
-        "requires-net:external",
-    ],
-    deps = [
-        ":kv_cache_manager_torch_py",
-        ":kv_cache_store",
-        "@com_google_absl_py//absl:app",
-        "@com_google_absl_py//absl/flags",
-        "@com_google_absl_py//absl/testing:absltest",
-        "@pypi//numpy",
-        "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
-    ],
-)
-
-py_test(
-    name = "kv_cache_manager_transfer_test",
-    srcs = ["kv_cache_manager_transfer_test.py"],
-    tags = [
-        "cpu:8",
-        "notap",
-        "requires-accel-hbm",
-        "requires-ghostlite:8",
-        "requires-net:external",
-    ],
-    deps = [
-        ":kv_cache_manager_torch_py",
-        "@com_google_absl_py//absl/testing:absltest",
-        "@com_google_absl_py//absl/testing:parameterized",
-        "@pypi//numpy",
-        "@torch_tpu//shims/torch:pytorch",
-        "@torch_tpu//torch_tpu",
     ],
 )

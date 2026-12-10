@@ -12,30 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Shared py_wheel template for the per-framework tpu_raiden wheels, so the
-# tpu_raiden_jax and tpu_raiden_torch wheels stay identical except for their
-# distribution name, requires list, and package contents.
+"""Shared py_wheel template for the per-framework tpu_sync wheels.
 
+Keeps the tpu_sync_jax and tpu_sync_torch wheels identical except for their
+distribution name, requires list, and package contents.
+"""
+
+load("@raiden_version//:version.bzl", "SUPPORTED_PYTHON_VERSIONS", "WHEEL_ABI_TAG", "WHEEL_PYTHON_TAG")
 load("@rules_python//python:packaging.bzl", "py_wheel")
 
-def raiden_framework_wheel(name, distribution, package, requires, version):
+def raiden_framework_wheel(
+        name,
+        distribution,
+        package,
+        requires,
+        version,
+        entry_points = {}):
     """A tpu_raiden wheel for a single framework (jax or torch).
 
     Args:
       name: wheel target name (e.g. raiden_torch_wheel).
-      distribution: PyPI distribution name (e.g. tpu_raiden_torch).
+      distribution: PyPI distribution name (e.g. tpu_sync_torch).
       package: the py_package target whose tpu_raiden files go in the wheel.
       requires: runtime dependency list for the wheel metadata.
       version: wheel version (typically @raiden_version//:WHEEL_VERSION).
+      entry_points: py_wheel entry_points dict, e.g.
+        {"console_scripts": ["name = module:func"]}.
     """
     py_wheel(
+        entry_points = entry_points,
         name = name,
-        abi = "cp312",
+        abi = WHEEL_ABI_TAG,
         author = "TPU Raiden team",
         classifiers = [
             "Development Status :: 3 - Alpha",
             "License :: OSI Approved :: Apache Software License",
-            "Programming Language :: Python :: 3.12",
+        ] + [
+            "Programming Language :: Python :: {}".format(v)
+            for v in SUPPORTED_PYTHON_VERSIONS
+        ] + [
             "Topic :: Scientific/Engineering :: Artificial Intelligence",
         ],
         description_file = "//:README.md",
@@ -44,7 +59,7 @@ def raiden_framework_wheel(name, distribution, package, requires, version):
         license = "Apache 2.0",
         platform = "manylinux_2_31_x86_64",
         python_requires = ">=3.12",
-        python_tag = "cp312",
+        python_tag = WHEEL_PYTHON_TAG,
         requires = requires,
         summary = "High-bandwidth PJRT raw-transfer / KV-cache DMA engine for TPU.",
         tags = ["manual"],

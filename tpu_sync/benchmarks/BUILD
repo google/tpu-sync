@@ -22,6 +22,14 @@ filegroup(
     visibility = ["//:internal"],
 )
 
+filegroup(
+    name = "gating_baselines",
+    srcs = [
+        "h2d_d2h_gating_jax_baselines.json",
+        "h2d_d2h_gating_torch_baselines.json",
+    ],
+)
+
 py_library(
     name = "bap_metrics",
     testonly = True,
@@ -59,7 +67,7 @@ py_binary(
     name = "h2d_d2h_benchmark_gating",
     testonly = True,
     srcs = ["h2d_d2h_benchmark_gating.py"],
-    data = ["h2d_d2h_gating_baselines.json"],
+    data = [":gating_baselines"],
     deps = [
         ":bap_metrics",
         ":perf_core",
@@ -74,6 +82,22 @@ py_binary(
     testonly = True,
     srcs = ["h2h_cpp_gate.py"],
     data = [
+        "//examples/microbenchmarks:h2h_benchmark_runner",
+    ],
+    deps = [
+        ":bap_metrics",
+        "@com_google_absl_py//absl:app",
+        "@com_google_absl_py//absl/flags",
+    ],
+)
+
+# Cross-host H2H driver: --stage=record|gate on a BAP multi-host job.
+py_binary(
+    name = "h2h_multihost_bench",
+    testonly = True,
+    srcs = ["h2h_multihost_bench.py"],
+    data = [
+        "h2h_multihost_baselines.json",
         "//examples/microbenchmarks:h2h_benchmark_runner",
     ],
     deps = [

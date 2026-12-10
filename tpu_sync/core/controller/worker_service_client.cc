@@ -14,20 +14,48 @@
 
 #include "tpu_sync/core/controller/worker_service_client.h"
 
+#include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "grpcpp/channel.h"
 #include "grpcpp/client_context.h"
+#include "grpcpp/create_channel.h"
+#include "grpcpp/security/credentials.h"
+#include "grpcpp/support/channel_arguments.h"
 #include "grpcpp/support/status.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/trace.h"
 #include "tpu_sync/proto/worker_service.grpc.pb.h"
 #include "tpu_sync/proto/worker_service.pb.h"
 
 namespace tpu_raiden {
 namespace controller {
+namespace {
+
+absl::StatusCode ParseWorkerErrorCode(int32_t raw_code) {
+  if (raw_code > 0 &&
+      raw_code <= static_cast<int32_t>(absl::StatusCode::kUnauthenticated)) {
+    return static_cast<absl::StatusCode>(raw_code);
+  }
+  return absl::StatusCode::kInternal;
+}
+
+}  // namespace
+
+std::shared_ptr<grpc::Channel> CreateWorkerServiceChannel(
+    absl::string_view endpoint) {
+  grpc::ChannelArguments args;
+  args.SetMaxReceiveMessageSize(kMaxWorkerServiceMessageBytes);
+  args.SetMaxSendMessageSize(kMaxWorkerServiceMessageBytes);
+  return grpc::CreateCustomChannel(std::string(endpoint),
+                                   grpc::InsecureChannelCredentials(), args);
+}
 
 WorkerServiceClient::WorkerServiceClient(std::shared_ptr<grpc::Channel> channel)
     : stub_(::tpu_sync::proto::WorkerService::NewStub(channel)) {}
@@ -79,6 +107,7 @@ WorkerServiceClient::DeleteBuffers(
 tsl::Future<::tpu_sync::proto::TransferProgramResponse>
 WorkerServiceClient::SubmitTransferProgram(
     const ::tpu_sync::proto::TransferProgramRequest& request) {
+  RAIDEN_TRACE("WorkerClient::SubmitTransferProgram");
   auto [promise, future] =
       tsl::MakePromise<::tpu_sync::proto::TransferProgramResponse>();
   auto context = std::make_shared<grpc::ClientContext>();
@@ -101,6 +130,7 @@ WorkerServiceClient::SubmitTransferProgram(
 
 tsl::Future<> WorkerServiceClient::TransferBuffers(
     const ::tpu_sync::proto::TransferBuffersRequest& request) {
+  RAIDEN_TRACE("WorkerClient::TransferBuffers");
   auto [promise, future] = tsl::MakePromise<>();
   auto context = std::make_shared<grpc::ClientContext>();
   auto response =
@@ -115,6 +145,32 @@ tsl::Future<> WorkerServiceClient::TransferBuffers(
               "TransferBuffers RPC failed: ", status.error_message())));
         } else if (!response->success()) {
           promise->Set(absl::InternalError(response->message()));
+        } else {
+          promise->Set(absl::OkStatus());
+        }
+      });
+  return future;
+}
+
+tsl::Future<> WorkerServiceClient::TransferBackendBuffers(
+    const ::tpu_sync::proto::TransferBackendBuffersRequest& request) {
+  RAIDEN_TRACE("WorkerClient::TransferBackendBuffers");
+  auto [promise, future] = tsl::MakePromise<>();
+  auto context = std::make_shared<grpc::ClientContext>();
+  auto response =
+      std::make_shared<::tpu_sync::proto::TransferBackendBuffersResponse>();
+
+  stub_->async()->TransferBackendBuffers(
+      context.get(), &request, response.get(),
+      [context, response,
+       promise = std::move(promise).ToShared()](grpc::Status status) {
+        if (!status.ok()) {
+          promise->Set(absl::InternalError(absl::StrCat(
+              "TransferBackendBuffers RPC failed: ", status.error_message())));
+        } else if (!response->success()) {
+          promise->Set(
+              absl::Status(ParseWorkerErrorCode(response->error_code()),
+                           response->message()));
         } else {
           promise->Set(absl::OkStatus());
         }

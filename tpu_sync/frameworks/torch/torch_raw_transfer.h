@@ -17,10 +17,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
-#include "torch_tpu/eager/tensor_to_buffer.h"
+#include "csrc/api/tensor_buffer.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 
@@ -62,38 +63,62 @@ class PreparedTorchRawTransfer
 
  private:
   std::shared_ptr<RawHostBuffer> host_buffer_;
-  // Owns the materialized buffer behind pjrt_buffer_ for this object's lifetime
-  // (required when tpu_tensor is a view -> separate materialized buffer).
-  std::optional<torch_tpu::DeviceBufferRef> buffer_ref_;
+  // Pins the base storage buffer behind `buffer_` for this object's lifetime.
+  std::optional<torch_tpu::TensorBufferHandle> buffer_ref_;
   size_t physical_size_ = 0;
   RaidenBufferHandle buffer_;
 };
 
+// Raw device<->host DMA over torch tensors, mirroring the JAX-side
+// _raw_transfer surface. Each call materializes the TPU tensor's PjRtBuffer
+// and awaits its ready future before issuing the copy (the raw PJRT copy API
+// does not chain on buffer readiness), so a transfer issued right after the
+// producing op reads committed data. Later torch ops on the same tensor
+// produce new device buffers; re-issue the transfer (or re-create a
+// PreparedTorchRawTransfer) to observe them. Host tensors must be CPU,
+// contiguous, and SHOULD be pinned (pin_memory=True or RawHostBuffer):
+// pageable memory silently degrades to staged copies — a warning is logged,
+// and TPU_RAIDEN_RAW_REQUIRE_PINNED_HOST=1 turns it into an error.
+// `unsafe_skip_buffer_lock` skips the dynamic safety locking of the device
+// buffer for the duration of the copy, matching the JAX bindings' parameter.
 PjRtCopyFuture TransferD2HBatchAsync(
     const std::vector<at::Tensor>& src_arrs,
     const std::vector<at::Tensor>& dst_arrs,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim);
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock = false);
 
 PjRtCopyFuture TransferH2DBatchAsync(
     const std::vector<at::Tensor>& src_arrs,
     const std::vector<at::Tensor>& dst_arrs,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim);
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock = false);
+
+// Bytes of one major-dimension slice of `tpu_tensor` as laid out on the
+// device: what one unit of `copy_sizes_major_dim` moves and what a host
+// buffer must hold per unit. Differs from nbytes / size(0) for tensors whose
+// device layout pads the minor dimensions or packs sub-byte elements (the
+// float4_e2m1fn_x2 weights, whose storage XLA accounts at one byte per
+// nibble).
+int64_t MajorSliceBytes(const at::Tensor& tpu_tensor,
+                        bool unsafe_skip_buffer_lock = false);
 
 PjRtCopyFuture TransferD2HAsync(
     const at::Tensor& src_arr, const at::Tensor& dst_arr,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim);
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock = false);
 
 PjRtCopyFuture TransferH2DAsync(
     const at::Tensor& src_arr, const at::Tensor& dst_arr,
     const std::vector<int64_t>& src_offsets_major_dim,
     const std::vector<int64_t>& dst_offsets_major_dim,
-    const std::vector<int64_t>& copy_sizes_major_dim);
+    const std::vector<int64_t>& copy_sizes_major_dim,
+    bool unsafe_skip_buffer_lock = false);
 
 }  // namespace raiden
 

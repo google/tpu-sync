@@ -14,8 +14,7 @@
 
 """Thin store hosting RaidenController and ReshardService in-engine."""
 
-from typing import Optional
-from tpu_sync.api.torch import kv_cache_store
+from tpu_sync.api import common
 from tpu_sync.api.torch import torch_abi
 from tpu_sync.api.torch import torch_tpu_common_loader
 
@@ -28,6 +27,14 @@ _impl = torch_abi.load_extension(
 )
 # pylint: enable=g-import-not-at-top
 
+RaidenId = getattr(_impl, "RaidenId", common.RaidenId)
+
+# True if the reshard store accepts request_registry_ttl_s; missing on older
+# extensions.
+SUPPORTS_REQUEST_REGISTRY_TTL = bool(
+    getattr(_impl, "reshard_store_supports_request_registry_ttl", False)
+)
+
 
 class ReshardStore:
   """Thin store hosting RaidenController and ReshardService in-engine.
@@ -39,21 +46,39 @@ class ReshardStore:
 
   def __init__(
       self,
-      raiden_id: kv_cache_store.RaidenId,
+      raiden_id: RaidenId,
       store_server_ip: str,
       raiden_controller_port: int = 0,
       reshard_service_port: int = 0,
+      *,
+      request_registry_ttl_s: float = 600.0,
   ):
+    """Args: raiden_id: Identity of the hosting engine's reshard store.
+
+    store_server_ip: Routable address the store advertises.
+    raiden_controller_port: Dispatch controller port.
+    reshard_service_port: Reshard service port.
+    request_registry_ttl_s: Seconds an unclaimed request-block registration
+    stays in the registry.
+    """
+    request_registry_ttl_s = float(request_registry_ttl_s)
+    if request_registry_ttl_s <= 0:
+      raise ValueError("request_registry_ttl_s must be positive")
     # The extension exposes the reshard-store factory as a free function
     # (create_reshard_store) returning the KVCacheStore binding: a second
     # nb::class_ registration of the same wrapper type would be silently
     # dropped by nanobind.
     self._impl = _impl.create_reshard_store(
-        raiden_id._impl,
+        raiden_id,
         store_server_ip,
         raiden_controller_port,
         reshard_service_port,
+        request_registry_ttl_s,
     )
+
+  @property
+  def raiden_id(self) -> RaidenId:
+    return self._impl.raiden_id
 
   @property
   def raiden_controller_address(self) -> str:
@@ -62,3 +87,7 @@ class ReshardStore:
   @property
   def reshard_service_port(self) -> int:
     return self._impl.reshard_service_port
+
+  @property
+  def request_registry_ttl_s(self) -> float:
+    return float(self._impl.request_registry_ttl_s)

@@ -20,13 +20,13 @@
 #include <vector>
 
 #include "absl/log/check.h"
-#include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
-#include "xla/pjrt/raw_buffer.h"
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 #include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/core/xla_compat.h"
 #include "tpu_sync/frameworks/jax/mock_nanobind.h"
 #include "tpu_sync/frameworks/jax/raw_transfer_internal.h"
 
@@ -65,14 +65,10 @@ nb::object CreateMockDeviceArray(xla::PjRtBuffer* pjrt_buffer) {
   nb::object shard;
   nb::object shard_data;
 
-  xla::PjRtRawBufferInterface* raw_buf = nullptr;
-  auto* common_buf = dynamic_cast<xla::CommonPjRtBuffer*>(pjrt_buffer);
-  if (common_buf) {
-    auto hold = common_buf->GetBufferWithHold(
-        xla::CommonPjRtBuffer::ScopedHold::kUsage);
-    if (hold.ok()) {
-      raw_buf = hold.buffer()->raw_buffer().get();
-    }
+  RawBuffer* raw_buf = nullptr;
+  auto acquisition = AcquireCommonRawBuffer(pjrt_buffer);
+  if (acquisition.ok()) {
+    raw_buf = acquisition->raw_buffer.get();
   }
 
   // We must have a valid raw buffer for this test path.
@@ -91,10 +87,6 @@ nb::object CreateMockDeviceArray(xla::PjRtBuffer* pjrt_buffer) {
     shape_list.add_element(nb::object(dim));
   }
   shard_data.set_attr("shape", shape_list);
-
-  shard_data.set_attr("dtype", nb::object());
-  shard_data.set_attr("_pjrt_layout", nb::object());
-  shard_data.set_attr("ptr", nb::object(reinterpret_cast<size_t>(pjrt_buffer)));
 
   shard.set_attr("data", shard_data);
   shards.add_element(shard);
@@ -147,7 +139,7 @@ TEST_F(RawTransferTest, TestTransferD2HAsync) {
                           transfer_d2h_async(src_arr, dst_arr));
 
   // Wait
-  ASSERT_OK(future.Await());
+  TF_ASSERT_OK(future.Await());
 
   // Verify data
   EXPECT_EQ(dst_data, src_data);
@@ -185,11 +177,11 @@ TEST_F(RawTransferTest, TestTransferH2DAsync) {
                           transfer_h2d_async(src_arr, dst_arr));
 
   // Wait
-  ASSERT_OK(future.Await());
+  TF_ASSERT_OK(future.Await());
 
   // Verify data by reading back from PJRT buffer
   std::vector<uint8_t> dst_data(kSize, 0);
-  ASSERT_OK(dst_buffer->CopyRawToHost(dst_data.data(), 0, kSize).Await());
+  TF_ASSERT_OK(dst_buffer->CopyRawToHost(dst_data.data(), 0, kSize).Await());
   EXPECT_EQ(dst_data, src_data);
 }
 
@@ -238,7 +230,7 @@ TEST_F(RawTransferTest, TestTransferD2HBatchAsync) {
                           transfer_d2h_batch_async(src_arrs, dst_arrs));
 
   // Wait
-  ASSERT_OK(future.Await());
+  TF_ASSERT_OK(future.Await());
 
   // Verify all
   for (size_t b = 0; b < kBatch; ++b) {
@@ -290,12 +282,13 @@ TEST_F(RawTransferTest, TestTransferH2DBatchAsync) {
                           transfer_h2d_batch_async(src_arrs, dst_arrs));
 
   // Wait
-  ASSERT_OK(future.Await());
+  TF_ASSERT_OK(future.Await());
 
   // Verify all by reading back
   for (size_t b = 0; b < kBatch; ++b) {
     std::vector<uint8_t> dst_data(kSize, 0);
-    ASSERT_OK(dst_buffers[b]->CopyRawToHost(dst_data.data(), 0, kSize).Await());
+    TF_ASSERT_OK(
+        dst_buffers[b]->CopyRawToHost(dst_data.data(), 0, kSize).Await());
     EXPECT_EQ(dst_data, src_datas[b]);
   }
 }

@@ -108,6 +108,7 @@ std::string Canonical(const ::tpu_sync::rpc::StartTransferRequest& msg) {
     ::tpu_sync::rpc::ShardPushEntryProto entry = MakeEntry(5, 11, 0, 0, 65536);
     entry.set_layer_idx(7);
     entry.set_pool_group(0);
+    entry.set_dst_peregrine_peer("10.0.0.2:24579");
     *schedule0.add_entries() = entry;
     *schedule0.add_entries() = MakeEntry(6, 12, 128, 256, 4096);
   }
@@ -117,6 +118,14 @@ std::string Canonical(const ::tpu_sync::rpc::StartTransferRequest& msg) {
     ::tpu_sync::rpc::ShardPushEntryProto entry = MakeEntry(9, 3, 64, 32, 49152);
     entry.set_pool_group(1);
     *schedule3.add_entries() = entry;
+  } else {
+    // Senders carry the receivers' pool addresses for raddr computation.
+    ::tpu_sync::rpc::PoolHostAddrsProto& pool =
+        (*(*req.mutable_receiver_addrs())["10.0.0.2:14579"].mutable_pools())[0];
+    pool.set_block_stride_bytes(65536);
+    pool.set_num_blocks(64);
+    pool.add_host_base_addrs(uint64_t{0x7f00'0000'0000});
+    pool.add_host_base_addrs(uint64_t{0x7f10'0000'0000});
   }
   return req;
 }
@@ -153,6 +162,35 @@ TEST(TransferProgramReshard, SkipTilingMapRoundTrips) {
   ::tpu_sync::rpc::StartTransferRequest original = MakePoolRequest(true);
   (*original.mutable_skip_tiling())[2] = true;
   (*original.mutable_skip_tiling())[5] = false;
+  auto program = CompileStartTransfer(original);
+  ASSERT_TRUE(program.ok()) << program.status();
+  auto lowered = LowerToStartTransfer(*program);
+  ASSERT_TRUE(lowered.ok()) << lowered.status();
+  EXPECT_EQ(Canonical(original), Canonical(*lowered));
+}
+
+TEST(TransferProgramReshard, SubPlanChainPositionRoundTrips) {
+  for (const bool is_sender : {true, false}) {
+    ::tpu_sync::rpc::StartTransferRequest original =
+        MakePoolRequest(is_sender);
+    original.set_sub_plan_index(2);
+    original.set_sub_plan_count(5);
+    auto program = CompileStartTransfer(original);
+    ASSERT_TRUE(program.ok()) << program.status();
+    EXPECT_EQ(program->envelope().sub_plan_index(), 2);
+    EXPECT_EQ(program->envelope().sub_plan_count(), 5);
+    auto lowered = LowerToStartTransfer(*program);
+    ASSERT_TRUE(lowered.ok()) << lowered.status();
+    EXPECT_EQ(lowered->sub_plan_index(), 2);
+    EXPECT_EQ(lowered->sub_plan_count(), 5);
+    EXPECT_EQ(Canonical(original), Canonical(*lowered));
+  }
+}
+
+TEST(TransferProgramReshard, WirePoolIndexMapRoundTrips) {
+  ::tpu_sync::rpc::StartTransferRequest original = MakePoolRequest(true);
+  (*original.mutable_wire_pool_indices())[0] = 9;
+  (*original.mutable_wire_pool_indices())[1] = 10;
   auto program = CompileStartTransfer(original);
   ASSERT_TRUE(program.ok()) << program.status();
   auto lowered = LowerToStartTransfer(*program);

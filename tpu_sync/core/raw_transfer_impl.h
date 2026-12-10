@@ -15,31 +15,88 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_RAIDEN_LIB_RAW_TRANSFER_RAW_TRANSFER_IMPL_H_
 #define THIRD_PARTY_TPU_RAIDEN_RAIDEN_LIB_RAW_TRANSFER_RAW_TRANSFER_IMPL_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"  // IWYU pragma: keep
 #include "absl/types/span.h"
 #include "xla/future.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
-#include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/raw_buffer.h"
 #include "xla/shape.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/statusor.h"
+#include "tpu_sync/common/trace.h"
 #include "tpu_sync/core/raw_transfer_core.h"
-#include "tpu_sync/core/status_macros.h"
 
 namespace raiden {
 
 using ::xla::PjRtBuffer;
-using ::xla::PjRtCApiBuffer;
 using ::xla::Shape;
+
+namespace internal {
+
+// One validated partial-copy segment, in bytes from the start of each buffer.
+struct RawCopySegmentBytes {
+  int64_t src_offset = 0;
+  int64_t dst_offset = 0;
+  int64_t size_bytes = 0;
+};
+
+// Converts a partial-copy segment specified in major-dimension slices
+// (`src_major_dim_offset`, `dst_major_dim_offset`, `major_dim_size`) into
+// validated byte offsets and length using `slice_byte_size`, checking against
+// `src_size` and `dst_size` (in bytes).
+//
+// Returns InvalidArgumentError if `slice_byte_size`, any offset, or any size is
+// negative, or any byte computation overflows int64_t; returns OutOfRangeError
+// if the resulting byte range exceeds `src_size` or `dst_size`. A zero
+// `slice_byte_size` (a buffer with an empty minor dimension) is valid and
+// yields zero-length segments.
+inline absl::StatusOr<RawCopySegmentBytes> ComputeValidatedSegmentBytes(
+    int64_t src_major_dim_offset, int64_t dst_major_dim_offset,
+    int64_t major_dim_size, int64_t slice_byte_size, size_t src_size,
+    size_t dst_size) {
+  if (slice_byte_size < 0) {
+    return absl::InvalidArgumentError("Slice byte size must be non-negative");
+  }
+  if (src_major_dim_offset < 0 || dst_major_dim_offset < 0 ||
+      major_dim_size < 0) {
+    return absl::InvalidArgumentError(
+        "Raw copy offsets and sizes must be non-negative");
+  }
+  int64_t src_offset = 0;
+  int64_t dst_offset = 0;
+  int64_t size_to_copy = 0;
+  int64_t src_end = 0;
+  int64_t dst_end = 0;
+  if (__builtin_mul_overflow(src_major_dim_offset, slice_byte_size,
+                             &src_offset) ||
+      __builtin_mul_overflow(dst_major_dim_offset, slice_byte_size,
+                             &dst_offset) ||
+      __builtin_mul_overflow(major_dim_size, slice_byte_size, &size_to_copy) ||
+      __builtin_add_overflow(src_offset, size_to_copy, &src_end) ||
+      __builtin_add_overflow(dst_offset, size_to_copy, &dst_end)) {
+    return absl::InvalidArgumentError(
+        "Raw copy offset or size overflows int64_t");
+  }
+  if (static_cast<size_t>(src_end) > src_size) {
+    return absl::OutOfRangeError("Copy range exceeds source buffer size.");
+  }
+  if (static_cast<size_t>(dst_end) > dst_size) {
+    return absl::OutOfRangeError("Copy range exceeds destination buffer size.");
+  }
+  return RawCopySegmentBytes{src_offset, dst_offset, size_to_copy};
+}
+
+}  // namespace internal
 
 // Pure C++ implementation of D2H transfer core
 inline absl::StatusOr<PjRtCopyFuture> transfer_d2h_core(
@@ -74,6 +131,10 @@ inline absl::StatusOr<PjRtCopyFuture> transfer_d2h_core(
     }
   }
 
+  RAIDEN_TRACE_FN("RawTransfer::D2H", [&]() {
+    return absl::StrCat("num_shards=", num_shards, " partial=", is_partial);
+  });
+
   if (is_partial) {
     if (shape.dimensions_size() < 3) {
       return absl::InvalidArgumentError(
@@ -87,13 +148,41 @@ inline absl::StatusOr<PjRtCopyFuture> transfer_d2h_core(
   }
 
   int64_t physical_size = first_buffer.GetOnDeviceSizeInBytes();
+  if (physical_size < 0) {
+    return absl::InvalidArgumentError(
+        "Device buffer size must be non-negative");
+  }
 
-  int64_t slice_byte_size = GetMajorSliceByteSize(shape);
+  int64_t slice_byte_size = GetMajorSliceByteSize(shape, physical_size);
 
   if (is_partial && slice_byte_size % 4096 != 0) {
     return absl::InvalidArgumentError(
         "Unsupported shape: slice byte size must be a multiple "
         "of tile size (4KB) on device for partial copies");
+  }
+
+  // Validate all shard buffers and partial segments before issuing any async
+  // copies, so an invalid later segment never abandons in-flight DMAs.
+  std::vector<internal::RawCopySegmentBytes> segments;
+  if (!is_partial) {
+    for (size_t i = 0; i < num_shards; ++i) {
+      if (dst_sizes[i] < static_cast<size_t>(physical_size)) {
+        return absl::InvalidArgumentError(
+            "Destination buffer too small for raw tiled copy");
+      }
+    }
+  } else {
+    size_t min_dst_size = *std::min_element(dst_sizes.begin(), dst_sizes.end());
+    segments.reserve(src_offsets_major_dim.size());
+    for (size_t j = 0; j < src_offsets_major_dim.size(); ++j) {
+      ABSL_ASSIGN_OR_RETURN(
+          internal::RawCopySegmentBytes seg,
+          internal::ComputeValidatedSegmentBytes(
+              src_offsets_major_dim[j], dst_offsets_major_dim[j],
+              copy_sizes_major_dim[j], slice_byte_size,
+              static_cast<size_t>(physical_size), min_dst_size));
+      segments.push_back(seg);
+    }
   }
 
   std::vector<xla::Future<>> all_futures;
@@ -103,42 +192,18 @@ inline absl::StatusOr<PjRtCopyFuture> transfer_d2h_core(
 
   for (size_t i = 0; i < num_shards; ++i) {
     uint8_t* dst_data = dst_ptrs[i];
-    size_t dst_size = dst_sizes[i];
-
     const RaidenBufferHandle& hold = src_buffers[i];
 
     if (!is_partial) {
       // Full copy.
-      if (dst_size < physical_size) {
-        return absl::InvalidArgumentError(
-            "Destination buffer too small for raw tiled copy");
-      }
       xla::Future<> future =
           hold.CopyRawDeviceToHost(dst_data, 0, physical_size);
       all_futures.push_back(std::move(future));
     } else {
-      for (size_t j = 0; j < src_offsets_major_dim.size(); ++j) {
-        int64_t src_major_dim_offset = src_offsets_major_dim[j];
-        int64_t dst_major_dim_offset = dst_offsets_major_dim[j];
-        int64_t major_dim_size = copy_sizes_major_dim[j];
-
-        int64_t physical_offset = src_major_dim_offset * slice_byte_size;
-        int64_t size_to_copy = major_dim_size * slice_byte_size;
-        int64_t dst_offset = dst_major_dim_offset * slice_byte_size;
-
-        if (physical_offset + size_to_copy > physical_size) {
-          return absl::OutOfRangeError(
-              "Copy range exceeds source buffer size.");
-        }
-
-        if (dst_offset + size_to_copy > dst_size) {
-          return absl::OutOfRangeError(
-              "Copy range exceeds destination buffer size.");
-        }
-
-        uint8_t* dst_ptr = dst_data + dst_offset;
+      for (const internal::RawCopySegmentBytes& seg : segments) {
+        uint8_t* dst_ptr = dst_data + seg.dst_offset;
         xla::Future<> future =
-            hold.CopyRawDeviceToHost(dst_ptr, physical_offset, size_to_copy);
+            hold.CopyRawDeviceToHost(dst_ptr, seg.src_offset, seg.size_bytes);
         all_futures.push_back(std::move(future));
       }
     }
@@ -182,6 +247,10 @@ inline absl::StatusOr<PjRtCopyFuture> transfer_h2d_core(
     }
   }
 
+  RAIDEN_TRACE_FN("RawTransfer::H2D", [&]() {
+    return absl::StrCat("num_shards=", num_shards, " partial=", is_partial);
+  });
+
   if (is_partial) {
     if (shape.dimensions_size() < 3) {
       return absl::InvalidArgumentError(
@@ -195,13 +264,41 @@ inline absl::StatusOr<PjRtCopyFuture> transfer_h2d_core(
   }
 
   int64_t physical_size = first_buffer.GetOnDeviceSizeInBytes();
+  if (physical_size < 0) {
+    return absl::InvalidArgumentError(
+        "Device buffer size must be non-negative");
+  }
 
-  int64_t slice_byte_size = GetMajorSliceByteSize(shape);
+  int64_t slice_byte_size = GetMajorSliceByteSize(shape, physical_size);
 
   if (is_partial && slice_byte_size % 4096 != 0) {
     return absl::InvalidArgumentError(
         "Unsupported shape: slice byte size must be a multiple "
         "of tile size (4KB) on device for partial copies");
+  }
+
+  // Validate all shard buffers and partial segments before issuing any async
+  // copies, so an invalid later segment never abandons in-flight DMAs.
+  std::vector<internal::RawCopySegmentBytes> segments;
+  if (!is_partial) {
+    for (size_t i = 0; i < num_shards; ++i) {
+      if (src_sizes[i] < static_cast<size_t>(physical_size)) {
+        return absl::InvalidArgumentError(
+            "Source buffer too small for raw tiled copy");
+      }
+    }
+  } else {
+    size_t min_src_size = *std::min_element(src_sizes.begin(), src_sizes.end());
+    segments.reserve(src_offsets_major_dim.size());
+    for (size_t j = 0; j < src_offsets_major_dim.size(); ++j) {
+      ABSL_ASSIGN_OR_RETURN(
+          internal::RawCopySegmentBytes seg,
+          internal::ComputeValidatedSegmentBytes(
+              src_offsets_major_dim[j], dst_offsets_major_dim[j],
+              copy_sizes_major_dim[j], slice_byte_size, min_src_size,
+              static_cast<size_t>(physical_size)));
+      segments.push_back(seg);
+    }
   }
 
   std::vector<xla::Future<>> all_futures;
@@ -211,39 +308,18 @@ inline absl::StatusOr<PjRtCopyFuture> transfer_h2d_core(
 
   for (size_t i = 0; i < num_shards; ++i) {
     const uint8_t* src_data = src_ptrs[i];
-    size_t src_size = src_sizes[i];
-
     const RaidenBufferHandle& hold = dst_buffers[i];
 
     if (!is_partial) {
       // Full copy.
-      if (src_size < physical_size) {
-        return absl::InvalidArgumentError(
-            "Source buffer too small for raw tiled copy");
-      }
       xla::Future<> future =
           hold.CopyRawHostToDevice(src_data, 0, physical_size);
       all_futures.push_back(std::move(future));
     } else {
-      for (size_t j = 0; j < src_offsets_major_dim.size(); ++j) {
-        int64_t src_major_dim_offset = src_offsets_major_dim[j];
-        int64_t dst_major_dim_offset = dst_offsets_major_dim[j];
-        int64_t major_dim_size = copy_sizes_major_dim[j];
-
-        int64_t physical_offset = dst_major_dim_offset * slice_byte_size;
-        int64_t size_to_copy = major_dim_size * slice_byte_size;
-        int64_t src_offset = src_major_dim_offset * slice_byte_size;
-
-        if (src_offset + size_to_copy > src_size) {
-          return absl::OutOfRangeError("Copy range exceeds source buffer size");
-        }
-        if (physical_offset + size_to_copy > physical_size) {
-          return absl::OutOfRangeError(
-              "Copy range exceeds destination buffer size");
-        }
-        const uint8_t* src_ptr = src_data + src_offset;
+      for (const internal::RawCopySegmentBytes& seg : segments) {
+        const uint8_t* src_ptr = src_data + seg.src_offset;
         xla::Future<> future =
-            hold.CopyRawHostToDevice(src_ptr, physical_offset, size_to_copy);
+            hold.CopyRawHostToDevice(src_ptr, seg.dst_offset, seg.size_bytes);
         all_futures.push_back(std::move(future));
       }
     }

@@ -15,28 +15,74 @@
 name: Run Benchmarks
 
 on:
+  # Allow manual runs from the Actions tab for testing
   workflow_dispatch:
-
-  push:
-    branches:
-      - main
-
-  pull_request:
-  schedule:
-    - cron: "0 0 * * *"  # Runs at 00:00 UTC every day
+    inputs:
+      ab_mode:
+        description: "Run A/B comparison (baseline vs experiment)."
+        required: false
+        type: boolean
+        default: false
+      baseline_ref:
+        description: "Git ref for the baseline in A/B mode. Defaults to PR base or main."
+        required: false
+        type: string
+        default: ""
+      experiment_ref:
+        description: "Git ref for the experiment in A/B mode. Defaults to current commit SHA."
+        required: false
+        type: string
+        default: ""
+      benchmark_filter:
+        description: "Regex to filter by benchmark name (e.g., 'h2d_d2h_gating')."
+        required: false
+        type: string
+        default: ""
+      environment_filter:
+        description: "Regex to filter by environment configuration ID (e.g., 'tpu-v5e-single-node')."
+        required: false
+        type: string
+        default: ""
+      custom_metadata:
+        description: "JSON string of metadata to append to the benchmark result. Overwrites static metadata from the registry but is overwritten by dynamic metadata from the workload."
+        required: false
+        type: string
+        default: "{}"
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs: 
   run_benchmarks:
     name: Run Single Host Benchmarks
-    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@affd28b492f67c242afa8b119e590b25816b7b88
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
+    permissions:
+      contents: read
+      pull-requests: write
     with:
-      registry_file: "tpu_raiden/benchmarks/benchmark_registry.pbtxt"
-      ml_actions_ref: "affd28b492f67c242afa8b119e590b25816b7b88"
-      runner: "linux-x86-n2-8"
-      publish_metrics: false
-      pub_sub_gcp_project_id: "ml-oss-benchmarking-production"
-      pub_sub_gcp_topic_id: "public-results-prod"
+      registry_file: "tpu_sync/benchmarks/benchmark_registry.pbtxt"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      runner: "linux-x86-n4-8"
+      ab_mode: ${{ inputs.ab_mode }}
+      baseline_ref: ${{ inputs.baseline_ref }}
+      experiment_ref: ${{ inputs.experiment_ref }}
+      benchmark_filter: ${{ inputs.benchmark_filter }}
+      environment_filter: ${{ inputs.environment_filter }}
+      custom_metadata: ${{ inputs.custom_metadata }}
+
+  run_multihost_benchmarks:
+    name: Run Multi-Host Benchmarks
+    uses: google-ml-infra/bap/.github/workflows/run-benchmarks.yaml@2d9c9f79db77f1896526008e8a30e181fa39ab6d # main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      registry_file: "tpu_sync/benchmarks/benchmark_registry_h2h_multihost_gate.pbtxt"
+      bap_ref: "2d9c9f79db77f1896526008e8a30e181fa39ab6d"
+      runner: "linux-x86-n4-8"
+      ab_mode: ${{ inputs.ab_mode }}
+      baseline_ref: ${{ inputs.baseline_ref }}
+      experiment_ref: ${{ inputs.experiment_ref }}
+      benchmark_filter: ${{ inputs.benchmark_filter }}
+      environment_filter: ${{ inputs.environment_filter }}
+      custom_metadata: ${{ inputs.custom_metadata }}

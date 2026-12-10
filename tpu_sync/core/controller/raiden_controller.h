@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,12 +31,12 @@
 #include "absl/types/span.h"
 #include "grpcpp/channel.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/raiden_id.h"
 #include "tpu_sync/core/buffer.h"
 #include "tpu_sync/core/controller/controller_service.h"
 #include "tpu_sync/core/controller/worker_registry.h"
 #include "tpu_sync/core/controller/worker_service_client.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
-#include "tpu_sync/kv_cache/raiden_id.h"
 #include "tpu_sync/proto/controller_service.grpc.pb.h"
 #include "tpu_sync/proto/worker_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -71,23 +72,13 @@ class RaidenController {
   // on every registering worker for the Legacy Physical/BufferProto mode
   // (Allocate/AllocateBuffers below). `preprovision_worker_buffers` = false
   // skips that pre-creation.
-  // Creates a fully initialized RaidenController for the given unit.
-  // The RaidenController sets up its own ControllerService and local
-  // LogicalBlockManager. Workers will dynamically register with it.
   //
-  // `num_blocks` drives two independent things: the size of the logical-block
-  // ledger (AllocateBlockIds), and how many physical buffers are pre-created
-  // on every registering worker for the Legacy Physical/BufferProto mode
-  // (Allocate/AllocateBuffers below). `preprovision_worker_buffers` = false
-  // skips that pre-creation.
+  // `expected_worker_count` > 0 makes initialization block until that many
+  // workers have registered, failing after RAIDEN_EXPECTED_WORKERS_TIMEOUT_S
+  // seconds (default 120). Leave it 0 when workers register only after
+  // Create() returns.
   //
-  // `expected_worker_count` > 0 blocks Create() until that many workers
-  // have registered with this controller (via dynamic registration or the
-  // `worker_addresses` argument), and returns kDeadlineExceeded if they have
-  // not all arrived within RAIDEN_EXPECTED_WORKERS_TIMEOUT_S seconds (default
-  // 120). Leave it 0 when workers register only after Create() returns.
-  //
-  // TODO(b/542288634): Remove preprovision_worker_buffers and legacy
+  // TODO: Remove preprovision_worker_buffers and legacy
   // Physical/BufferProto mode.
   static absl::StatusOr<std::unique_ptr<RaidenController>> Create(
       const ::tpu_sync::rpc::RaidenIdProto& unit, int num_blocks,
@@ -163,6 +154,16 @@ class RaidenController {
       absl::Span<const Buffer> staging_host_buffers = {},
       absl::Span<const int64_t> copy_sizes = {});
 
+  // Broadcast backend transfer to all registered workers. Every worker owns a
+  // shard of every block, so the identical request goes to each of them; there
+  // is no per-worker partitioning.
+  tsl::Future<> TransferBackendBuffers(
+      ::tpu_sync::proto::TransferDirection direction,
+      absl::Span<const std::string> block_hashes,
+      absl::Span<const int64_t> hbm_block_ids,
+      absl::Span<const int64_t> host_block_ids,
+      absl::Span<const ::tpu_sync::proto::BackendTransferSpec> backend_specs);
+
   // Reads blocks from a remote source, receiver-initiated: this controller's
   // own workers pull the bytes, so the write window belongs to the destination
   // and the H2D leg folds into the same transfer.
@@ -176,9 +177,9 @@ class RaidenController {
   // dst_device_block_ids selects the mode:
   //   empty            -> ReadRemote-to-Host. Bytes land in dst_host_block_ids.
   //   size == hashes   -> ReadRemote-to-HBM. Bytes land in the caller's device
-  //                       blocks, with dst_host_block_ids as the staging hop
-  //                       (so the host copy is valid too, and a later local
-  //                       load() can reuse it).
+  //                       blocks, with dst_host_block_ids as a staging hop the
+  //                       caller reclaims afterwards (KVCacheStore frees them
+  //                       once the read settles and records nothing for them).
   //   any other size   -> InvalidArgument, before anything is pinned.
   //
   // src_host_block_ids is ADVISORY (registry-derived, possibly stale); the
@@ -191,9 +192,10 @@ class RaidenController {
   //
   // In HBM mode the caller's device blocks are written before the verdict is
   // known, so a discarded read leaves them holding undefined bytes. That is by
-  // design: nothing in the LRU ever points at them (failed hashes are never
-  // promoted), and callers overwrite device blocks when they reuse them.
-  // Treat supplied device blocks as scratch until the read reports success.
+  // design: nothing in the LRU ever points at them (a remote read records
+  // nothing in the store -- the caller alone tracks the device blocks), and
+  // callers overwrite device blocks when they reuse them. Treat supplied
+  // device blocks as scratch until the read reports success.
   tsl::Future<> ReadRemote(
       absl::string_view src_controller_address,
       const std::vector<int32_t>& src_host_block_ids,
@@ -213,9 +215,12 @@ class RaidenController {
     RaidenController* ctrl ABSL_GUARDED_BY(mu) = nullptr;
   };
 
-  // Registers the ReadRemote step-6a verify/pin and unpin hooks (invoked when
-  // this controller acts as the SOURCE of a remote read). Forwards to the
-  // hosted ControllerService.
+  // Registers the source-side ReadRemote hooks, invoked when this controller
+  // acts as the SOURCE of a remote read: AcquireReadLease calls the first to
+  // validate the requested hashes and pin their host blocks, and lease
+  // release/expiry calls the second to unpin them. KVCacheStore registers its
+  // ValidateAndPinHostBlocks/UnpinHostBlocks here. Forwards to the hosted
+  // ControllerService.
   void SetReadRemoteHooks(
       core::controller::RaidenControllerServiceImpl::ValidateAndPinCallback
           validate_and_pin,
@@ -242,6 +247,13 @@ class RaidenController {
   kv_cache::LogicalBlockManager* block_manager() const {
     return block_manager_.get();
   }
+
+  // Returns the total number of blocks managed by this controller.
+  int total_blocks() const { return total_blocks_; }
+
+  // Returns the number of currently free blocks. Thread-safe.
+  int num_free_blocks() const ABSL_LOCKS_EXCLUDED(mutex_);
+
   std::shared_ptr<core::controller::WorkerRegistry> worker_registry() const {
     return worker_registry_;
   }
@@ -262,6 +274,16 @@ class RaidenController {
       absl::Span<const Buffer> staging_host_buffers = {},
       absl::Span<const int64_t> copy_sizes = {});
 
+  // Validates the parallel-list contract and assembles the wire request. The
+  // same request is sent verbatim to every targeted worker.
+  static absl::StatusOr<::tpu_sync::proto::TransferBackendBuffersRequest>
+  BuildTransferBackendBuffersRequest(
+      ::tpu_sync::proto::TransferDirection direction,
+      absl::Span<const std::string> block_hashes,
+      absl::Span<const int64_t> hbm_block_ids,
+      absl::Span<const int64_t> host_block_ids,
+      absl::Span<const ::tpu_sync::proto::BackendTransferSpec> backend_specs);
+
  private:
   RaidenController(const ::tpu_sync::rpc::RaidenIdProto& unit, int num_blocks,
                    int num_shards, int64_t shard_size_bytes,
@@ -280,6 +302,7 @@ class RaidenController {
   int num_shards_;
   int64_t shard_size_bytes_;
   int num_total_blocks_;
+  const int total_blocks_;
   bool preprovision_worker_buffers_ = true;
   std::vector<::tpu_sync::proto::BufferProto> all_sharded_buffers_;
   std::shared_ptr<core::controller::WorkerRegistry> worker_registry_;
@@ -301,7 +324,7 @@ class RaidenController {
       private_controller_server_;
   // The active ControllerServer hosting this controller's service (either
   // private_controller_server_ or the shared singleton). Used to register the
-  // ReadRemote step-6a hooks after construction. Not owned.
+  // ReadRemote verify/pin and unpin hooks after construction. Not owned.
   core::controller::ControllerServer* active_server_ = nullptr;
 
   // Channel cache, keyed by address -- not a directory. A peer that restarts on

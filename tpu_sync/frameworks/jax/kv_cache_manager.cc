@@ -25,32 +25,38 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"  // IWYU pragma: keep
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/tsl/platform/logging.h"
+#include "tpu_sync/core/buffer_utils.h"
 #include "tpu_sync/core/controller/controller_client.h"
 #include "tpu_sync/core/controller/worker_service_server.h"
 #include "tpu_sync/core/host_memory_allocator.h"
-#include "tpu_sync/core/kv_cache_manager_with_transfer.h"
 #include "tpu_sync/core/kv_manager_holder.h"
 #include "tpu_sync/core/metrics_collector.h"  // IWYU pragma: keep
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
 #include "tpu_sync/core/raw_transfer_core.h"
-#include "tpu_sync/core/status_macros.h"
 #include "tpu_sync/core/tpu_utils.h"
 #include "tpu_sync/core/utils.h"  // IWYU pragma: keep
+#include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache_offload/backends/backend.h"
+#include "tpu_sync/transport/peer_endpoint.h"
 #ifndef WITHOUT_PYTHON
 #include "tpu_sync/frameworks/jax/utils.h"
 
@@ -142,6 +148,16 @@ namespace {
     return alloc;
   };
 }
+
+// Returns a MetricsCollector when ENABLE_RAIDEN_METRICS=true, else nullptr.
+std::shared_ptr<MetricsCollector> MetricsCollectorFromEnv() {
+  const char* enable_metrics_env = std::getenv("ENABLE_RAIDEN_METRICS");
+  if (enable_metrics_env != nullptr &&
+      std::strcmp(enable_metrics_env, "true") == 0) {
+    return std::make_shared<MetricsCollector>();
+  }
+  return nullptr;
+}
 }  // namespace
 
 #ifndef WITHOUT_PYTHON
@@ -154,63 +170,124 @@ UnpackedCache UnpackAndMove(nanobind::list device_arrays,
 }
 }  // namespace
 
-NumaAwareKVCacheManager::NumaAwareKVCacheManager(
-    nb::list device_arrays, std::optional<int> local_port,
-    std::optional<int> host_blocks_to_allocate, bool unsafe_skip_buffer_lock,
-    int parallelism, int64_t node_id)
-    : NumaAwareKVCacheManager(
-          UnpackAndMove(std::move(device_arrays), unsafe_skip_buffer_lock),
-          local_port, host_blocks_to_allocate, unsafe_skip_buffer_lock,
-          parallelism, node_id) {}
-
-NumaAwareKVCacheManager::NumaAwareKVCacheManager(
-    UnpackedCache&& cache, std::optional<int> local_port,
-    std::optional<int> host_blocks_to_allocate, bool unsafe_skip_buffer_lock,
-    int parallelism, int64_t node_id)
-    : device_arrays_(std::move(cache.device_arrays)) {
-  InitSubManagers(cache.layer_buffers, local_port, host_blocks_to_allocate,
-                  unsafe_skip_buffer_lock, parallelism, node_id, -1, 0, 0,
-                  120.0);
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(nb::list device_arrays,
+                                std::optional<int> local_port,
+                                std::optional<int> host_blocks_to_allocate,
+                                bool unsafe_skip_buffer_lock, int parallelism,
+                                int64_t node_id, bool enable_shm) {
+  return Create(
+      UnpackAndMove(std::move(device_arrays), unsafe_skip_buffer_lock),
+      local_port, host_blocks_to_allocate, unsafe_skip_buffer_lock, parallelism,
+      node_id, enable_shm);
 }
 
-NumaAwareKVCacheManager::NumaAwareKVCacheManager(
-    nanobind::list kv_caches, int64_t node_id, int64_t local_control_port,
-    int64_t max_blocks, int64_t num_slots, double timeout_s,
-    bool unsafe_skip_buffer_lock, int parallelism)
-    : NumaAwareKVCacheManager(
-          UnpackAndMove(std::move(kv_caches), unsafe_skip_buffer_lock), node_id,
-          local_control_port, max_blocks, num_slots, timeout_s,
-          unsafe_skip_buffer_lock, parallelism) {}
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(UnpackedCache&& cache,
+                                std::optional<int> local_port,
+                                std::optional<int> host_blocks_to_allocate,
+                                bool unsafe_skip_buffer_lock, int parallelism,
+                                int64_t node_id, bool enable_shm) {
+  auto manager = absl::WrapUnique(
+      new NumaAwareKVCacheManager(std::move(cache.device_arrays)));
+  ABSL_RETURN_IF_ERROR(manager->InitSubManagers(
+      cache.layer_buffers, local_port, host_blocks_to_allocate,
+      unsafe_skip_buffer_lock, parallelism, node_id, -1, 0, 0, 120.0,
+      enable_shm));
+  return manager;
+}
 
-NumaAwareKVCacheManager::NumaAwareKVCacheManager(
-    UnpackedCache&& cache, int64_t node_id, int64_t local_control_port,
-    int64_t max_blocks, int64_t num_slots, double timeout_s,
-    bool unsafe_skip_buffer_lock, int parallelism)
-    : device_arrays_(std::move(cache.device_arrays)) {
-  const char* enable_metrics_env = std::getenv("ENABLE_RAIDEN_METRICS");
-  if (enable_metrics_env != nullptr &&
-      std::strcmp(enable_metrics_env, "true") == 0) {
-    metrics_collector_ = std::make_shared<MetricsCollector>();
-  }
-  InitSubManagers(cache.layer_buffers, std::nullopt, std::nullopt,
-                  unsafe_skip_buffer_lock, parallelism, node_id,
-                  local_control_port, max_blocks, num_slots, timeout_s);
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(nanobind::list kv_caches, int64_t node_id,
+                                int64_t local_control_port, int64_t max_blocks,
+                                int64_t num_slots, double timeout_s,
+                                bool unsafe_skip_buffer_lock, int parallelism,
+                                bool enable_shm) {
+  return Create(UnpackAndMove(std::move(kv_caches), unsafe_skip_buffer_lock),
+                node_id, local_control_port, max_blocks, num_slots, timeout_s,
+                unsafe_skip_buffer_lock, parallelism, enable_shm);
+}
+
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(UnpackedCache&& cache, int64_t node_id,
+                                int64_t local_control_port, int64_t max_blocks,
+                                int64_t num_slots, double timeout_s,
+                                bool unsafe_skip_buffer_lock, int parallelism,
+                                bool enable_shm) {
+  auto manager = absl::WrapUnique(
+      new NumaAwareKVCacheManager(std::move(cache.device_arrays)));
+  manager->metrics_collector_ = MetricsCollectorFromEnv();
+  ABSL_RETURN_IF_ERROR(manager->InitSubManagers(
+      cache.layer_buffers, std::nullopt, std::nullopt, unsafe_skip_buffer_lock,
+      parallelism, node_id, local_control_port, max_blocks, num_slots,
+      timeout_s, enable_shm));
+  return manager;
 }
 #endif
 
-NumaAwareKVCacheManager::NumaAwareKVCacheManager(
-    size_t num_layers, size_t num_shards, size_t slice_byte_size,
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(
+    const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
     std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
-    int parallelism) {
-  auto sub_mgr = std::make_unique<KVCacheManagerWithTransfer>(
-      num_layers, num_shards, slice_byte_size, local_port,
-      host_blocks_to_allocate, parallelism);
-  sub_managers_.push_back(std::move(sub_mgr));
-  total_num_shards_ = num_shards;
-  global_shard_to_submanager_.resize(total_num_shards_);
-  for (size_t i = 0; i < total_num_shards_; ++i) {
-    global_shard_to_submanager_[i] = {0, static_cast<int>(i)};
+    bool unsafe_skip_buffer_lock, int parallelism, int64_t node_id,
+    bool enable_shm) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::vector<raiden::RaidenBufferHandle>> layer_buffers,
+      ::tpu_raiden::UnpackLayers(device_buffers, unsafe_skip_buffer_lock));
+  auto manager = absl::WrapUnique(new NumaAwareKVCacheManager());
+  ABSL_RETURN_IF_ERROR(manager->InitSubManagers(
+      layer_buffers, local_port, host_blocks_to_allocate,
+      unsafe_skip_buffer_lock, parallelism, node_id, -1, 0, 0, 120.0,
+      enable_shm));
+  return manager;
+}
+
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(
+    const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
+    int64_t node_id, int64_t local_control_port, int64_t max_blocks,
+    int64_t num_slots, double timeout_s, bool unsafe_skip_buffer_lock,
+    int parallelism, bool enable_shm) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::vector<raiden::RaidenBufferHandle>> layer_buffers,
+      ::tpu_raiden::UnpackLayers(device_buffers, unsafe_skip_buffer_lock));
+  auto manager = absl::WrapUnique(new NumaAwareKVCacheManager());
+  manager->metrics_collector_ = MetricsCollectorFromEnv();
+  ABSL_RETURN_IF_ERROR(manager->InitSubManagers(
+      layer_buffers, std::nullopt, std::nullopt, unsafe_skip_buffer_lock,
+      parallelism, node_id, local_control_port, max_blocks, num_slots,
+      timeout_s, enable_shm));
+  return manager;
+}
+
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(size_t num_layers, size_t num_shards,
+                                size_t slice_byte_size,
+                                std::optional<int> local_port,
+                                std::optional<int> host_blocks_to_allocate,
+                                int parallelism) {
+  std::unique_ptr<KVCacheManagerWithTransfer> sub_mgr;
+  try {
+    sub_mgr = std::make_unique<KVCacheManagerWithTransfer>(
+        num_layers, num_shards, slice_byte_size, local_port,
+        host_blocks_to_allocate, parallelism);
+  } catch (const std::exception& e) {
+    return absl::InternalError(e.what());
   }
+  auto manager = absl::WrapUnique(new NumaAwareKVCacheManager());
+  manager->sub_managers_.push_back(std::move(sub_mgr));
+  manager->total_num_shards_ = num_shards;
+  manager->global_shard_to_submanager_.resize(manager->total_num_shards_);
+  for (size_t i = 0; i < manager->total_num_shards_; ++i) {
+    manager->global_shard_to_submanager_[i] = {0, static_cast<int>(i)};
+  }
+  return manager;
+}
+
+absl::StatusOr<std::unique_ptr<NumaAwareKVCacheManager>>
+NumaAwareKVCacheManager::Create(
+    std::vector<std::unique_ptr<KVCacheManagerWithTransfer>> sub_managers) {
+  return absl::WrapUnique(new NumaAwareKVCacheManager(std::move(sub_managers)));
 }
 
 NumaAwareKVCacheManager::NumaAwareKVCacheManager(
@@ -225,13 +302,13 @@ NumaAwareKVCacheManager::NumaAwareKVCacheManager(
 
 NumaAwareKVCacheManager::~NumaAwareKVCacheManager() = default;
 
-void NumaAwareKVCacheManager::InitSubManagers(
+absl::Status NumaAwareKVCacheManager::InitSubManagers(
     const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
     std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
     bool unsafe_skip_buffer_lock, int parallelism, int64_t node_id,
     int64_t local_control_port, int64_t max_blocks, int64_t num_slots,
-    double timeout_s) {
-  if (layer_buffers.empty()) return;
+    double timeout_s, bool enable_shm) {
+  if (layer_buffers.empty()) return absl::OkStatus();
   size_t num_layers = layer_buffers.size();
   total_num_shards_ = layer_buffers[0].size();
   global_shard_to_submanager_.resize(total_num_shards_);
@@ -326,9 +403,14 @@ void NumaAwareKVCacheManager::InitSubManagers(
       }
       ::tpu_raiden::HostBufferAllocator host_alloc;
       const char* shm_key_env = std::getenv("RAIDEN_SHM_KEY");
-      if (shm_key_env != nullptr && std::strlen(shm_key_env) > 0) {
+      if (enable_shm && shm_key_env != nullptr && std::strlen(shm_key_env) > 0) {
+        // The same resolution KVCacheManagerWithTransfer applies, so the SHM
+        // segment identity records the pool size actually allocated.
+        const int64_t num_host_blocks = host_blocks_to_allocate.has_value()
+                                            ? *host_blocks_to_allocate
+                                            : num_slots * max_blocks;
         host_alloc = ::tpu_raiden::CreateHostMemoryAllocator(
-            client, max_blocks,
+            client, enable_shm, num_host_blocks,
             (sub_buffers.empty() || sub_buffers[0].empty())
                 ? 0
                 : sub_buffers[0][0].GetOnDeviceSizeInBytes());
@@ -361,50 +443,58 @@ void NumaAwareKVCacheManager::InitSubManagers(
             sub_buffers, sub_port, host_blocks_to_allocate,
             unsafe_skip_buffer_lock, parallelism, host_alloc, node_id + sub_idx,
             sub_ctrl_port, max_blocks, num_slots, timeout_s);
-        if (metrics_collector_) {
-          sub_mgr->SetMetricsCollector(metrics_collector_);
-        }
       } catch (const std::exception& e) {
         // A consecutive (or requested) port was unavailable. Retry the whole
         // allocation from a fresh ephemeral base; for fixed ports, propagate.
-        if (!ephemeral_data_port || attempt + 1 >= kMaxPortAttempts) throw;
+        if (!ephemeral_data_port || attempt + 1 >= kMaxPortAttempts) {
+          return absl::InternalError(e.what());
+        }
         bind_conflict = true;
         break;
       }
-      if (local_port.has_value()) {
-        (void)sub_mgr->local_port();
+      if (metrics_collector_) {
+        sub_mgr->SetMetricsCollector(metrics_collector_);
       }
-      if (!bound_base_port.has_value() && sub_mgr->local_port().has_value()) {
-        bound_base_port = sub_mgr->local_port().value();
+      if (local_port.has_value()) {
+        (void)sub_mgr->base()->local_port();
+      }
+      if (!bound_base_port.has_value() &&
+          sub_mgr->base()->local_port().has_value()) {
+        bound_base_port = sub_mgr->base()->local_port().value();
       }
 
       sub_managers_.push_back(std::move(sub_mgr));
     }
     if (!bind_conflict) break;
   }
+  return absl::OkStatus();
 }
 
 size_t NumaAwareKVCacheManager::num_layers() const {
-  return sub_managers_.empty() ? 0 : sub_managers_[0]->num_layers();
+  return sub_managers_.empty() ? 0 : sub_managers_[0]->base()->num_layers();
 }
 
 size_t NumaAwareKVCacheManager::num_shards() const { return total_num_shards_; }
 
 size_t NumaAwareKVCacheManager::slice_byte_size() const {
-  return sub_managers_.empty() ? 0 : sub_managers_[0]->slice_byte_size();
+  return sub_managers_.empty() ? 0
+                               : sub_managers_[0]->base()->slice_byte_size();
 }
 
 size_t NumaAwareKVCacheManager::num_block_arrays() const {
-  return sub_managers_.empty() ? 0 : sub_managers_[0]->num_block_arrays();
+  return sub_managers_.empty() ? 0
+                               : sub_managers_[0]->base()->num_block_arrays();
 }
 
 size_t NumaAwareKVCacheManager::block_bytes(size_t block_array_idx) const {
-  return sub_managers_.empty() ? 0
-                               : sub_managers_[0]->block_bytes(block_array_idx);
+  return sub_managers_.empty()
+             ? 0
+             : sub_managers_[0]->base()->block_bytes(block_array_idx);
 }
 
 std::optional<int> NumaAwareKVCacheManager::local_port() const {
-  return sub_managers_.empty() ? std::nullopt : sub_managers_[0]->local_port();
+  return sub_managers_.empty() ? std::nullopt
+                               : sub_managers_[0]->base()->local_port();
 }
 
 int NumaAwareKVCacheManager::local_control_port() const {
@@ -415,25 +505,28 @@ int64_t NumaAwareKVCacheManager::node_id() const {
   return sub_managers_.empty() ? 0 : sub_managers_[0]->node_id();
 }
 
-uint8_t* NumaAwareKVCacheManager::GetHostPointer(size_t layer_idx,
-                                                 size_t shard_idx) {
-  if (shard_idx >= global_shard_to_submanager_.size()) return nullptr;
+absl::StatusOr<absl::Span<const uint8_t>>
+NumaAwareKVCacheManager::GetHostBuffer(size_t layer_idx,
+                                       size_t shard_idx) const {
+  if (shard_idx >= global_shard_to_submanager_.size()) {
+    return absl::OutOfRangeError(
+        absl::StrCat("shard_idx ", shard_idx, " out of range: ",
+                     global_shard_to_submanager_.size(), " global shards"));
+  }
   auto [sub_idx, local_shard] = global_shard_to_submanager_[shard_idx];
-  return sub_managers_[sub_idx]->GetHostPointer(layer_idx, local_shard);
+  // `unique_ptr` does not propagate const; select the const overload.
+  const KVCacheManagerWithTransfer& sub_manager = *sub_managers_[sub_idx];
+  return sub_manager.base()->GetHostBuffer(layer_idx, local_shard);
 }
 
-const uint8_t* NumaAwareKVCacheManager::GetHostPointer(size_t layer_idx,
-                                                       size_t shard_idx) const {
-  if (shard_idx >= global_shard_to_submanager_.size()) return nullptr;
-  auto [sub_idx, local_shard] = global_shard_to_submanager_[shard_idx];
-  return sub_managers_[sub_idx]->GetHostPointer(layer_idx, local_shard);
-}
-
-size_t NumaAwareKVCacheManager::GetHostSize(size_t layer_idx,
-                                            size_t shard_idx) {
-  if (shard_idx >= global_shard_to_submanager_.size()) return 0;
-  auto [sub_idx, local_shard] = global_shard_to_submanager_[shard_idx];
-  return sub_managers_[sub_idx]->GetHostSize(layer_idx, local_shard);
+absl::StatusOr<absl::Span<uint8_t>> NumaAwareKVCacheManager::GetHostBuffer(
+    size_t layer_idx, size_t shard_idx) {
+  ABSL_ASSIGN_OR_RETURN(
+      absl::Span<const uint8_t> host_buffer,
+      std::as_const(*this).GetHostBuffer(layer_idx, shard_idx));
+  // The span views sub-manager-owned mutable staging memory.
+  return absl::Span<uint8_t>(const_cast<uint8_t*>(host_buffer.data()),
+                             host_buffer.size());
 }
 
 int64_t NumaAwareKVCacheManager::NotifyForRead(
@@ -457,7 +550,8 @@ NumaAwareKVCacheManager::get_local_data_endpoints() const {
         shards = submanager_to_global_shards_[s];
       }
       for (const auto& sub_ep : sub_eps) {
-        res.push_back({sub_ep.endpoint, shards});
+        res.push_back({sub_ep.endpoint, shards, sub_ep.layer_host_addrs,
+                       sub_ep.peregrine_endpoint});
       }
     }
   }
@@ -475,7 +569,8 @@ NumaAwareKVCacheManager::get_local_endpoints() const {
         shards = submanager_to_global_shards_[s];
       }
       for (const auto& sub_ep : sub_eps) {
-        res.push_back({sub_ep.endpoint, shards});
+        res.push_back({sub_ep.endpoint, shards, sub_ep.layer_host_addrs,
+                       sub_ep.peregrine_endpoint});
       }
     }
   }
@@ -552,36 +647,58 @@ NumaAwareKVCacheManager::CompleteReadRaw() {
   int num_subs = static_cast<int>(sub_managers_.size());
   if (num_subs == 0) return {};
 
+  auto process_completion = [&](const std::string& req) {
+    int expected = num_subs;
+    if (auto exp_it = req_expected_counts_.find(req);
+        exp_it != req_expected_counts_.end()) {
+      expected = exp_it->second;
+    }
+    int s_count = 0;
+    if (auto it = done_sending_counts_.find(req);
+        it != done_sending_counts_.end()) {
+      s_count = it->second;
+    }
+    int r_count = 0;
+    if (auto it = done_recving_counts_.find(req);
+        it != done_recving_counts_.end()) {
+      r_count = it->second;
+    }
+    int f_count = 0;
+    if (auto it = failed_recving_counts_.find(req);
+        it != failed_recving_counts_.end()) {
+      f_count = it->second;
+    }
+
+    if (s_count + r_count + f_count >= expected) {
+      if (f_count > 0) {
+        failed_recving.push_back(req);
+      } else if (r_count >= expected) {
+        done_recving.push_back(req);
+      } else if (s_count >= expected) {
+        done_sending.push_back(req);
+      } else {
+        failed_recving.push_back(req);
+      }
+      done_sending_counts_.erase(req);
+      done_recving_counts_.erase(req);
+      failed_recving_counts_.erase(req);
+      req_expected_counts_.erase(req);
+    }
+  };
+
   for (auto& sub : sub_managers_) {
     auto [s, r, f] = sub->CompleteReadRaw();
     for (const auto& req : s) {
       done_sending_counts_[req]++;
-      if (done_sending_counts_[req] == num_subs) {
-        done_sending.push_back(req);
-        done_sending_counts_.erase(req);
-      }
+      process_completion(req);
     }
     for (const auto& req : r) {
-      auto [cnt_it, inserted] = done_recving_counts_.emplace(req, 0);
-      cnt_it->second++;
-      int expected = num_subs;
-      if (auto exp_it = req_expected_counts_.find(req);
-          exp_it != req_expected_counts_.end()) {
-        expected = exp_it->second;
-      }
-      if (cnt_it->second >= expected) {
-        done_recving_counts_.erase(cnt_it);
-        req_expected_counts_.erase(req);
-        if (failed_recving_set_.find(req) == failed_recving_set_.end()) {
-          done_recving.push_back(req);
-        }
-        failed_recving_set_.erase(req);
-      }
+      done_recving_counts_[req]++;
+      process_completion(req);
     }
     for (const auto& req : f) {
-      if (failed_recving_set_.insert(req).second) {
-        failed_recving.push_back(req);
-      }
+      failed_recving_counts_[req]++;
+      process_completion(req);
     }
   }
   return {std::move(done_sending), std::move(done_recving),
@@ -599,8 +716,9 @@ absl::StatusOr<raiden::PjRtCopyFuture> NumaAwareKVCacheManager::H2d(
   std::vector<raiden::PjRtCopyFuture> sub_copy_futures;
   sub_copy_futures.reserve(sub_managers_.size());
   for (auto& sub : sub_managers_) {
-    ASSIGN_OR_RETURN(auto f, sub->H2d(src_offsets, dst_offsets, copy_sizes,
-                                      slot_idx, layer_idx, shard_idx));
+    ABSL_ASSIGN_OR_RETURN(
+        auto f, sub->base()->H2d(src_offsets, dst_offsets, copy_sizes, slot_idx,
+                                 layer_idx, shard_idx));
     sub_copy_futures.push_back(std::move(f));
   }
   // Use the event-aware join. On TPU the per-shard copies complete via the
@@ -622,8 +740,9 @@ absl::StatusOr<raiden::PjRtCopyFuture> NumaAwareKVCacheManager::D2h(
   std::vector<raiden::PjRtCopyFuture> sub_copy_futures;
   sub_copy_futures.reserve(sub_managers_.size());
   for (auto& sub : sub_managers_) {
-    ASSIGN_OR_RETURN(auto f, sub->D2h(src_offsets, dst_offsets, copy_sizes,
-                                      slot_idx, layer_idx, shard_idx));
+    ABSL_ASSIGN_OR_RETURN(
+        auto f, sub->base()->D2h(src_offsets, dst_offsets, copy_sizes, slot_idx,
+                                 layer_idx, shard_idx));
     sub_copy_futures.push_back(std::move(f));
   }
   // Use the event-aware join (see H2d above): on TPU the per-shard copies
@@ -643,8 +762,8 @@ NumaAwareKVCacheManager::D2hAutoAllocate(
   std::vector<int> all_ids;
   std::vector<raiden::PjRtCopyFuture> sub_copy_futures;
   for (size_t s = 0; s < sub_managers_.size(); ++s) {
-    ASSIGN_OR_RETURN(
-        auto res, sub_managers_[s]->D2hAutoAllocate(src_offsets, copy_sizes));
+    ABSL_ASSIGN_OR_RETURN(auto res, sub_managers_[s]->base()->D2hAutoAllocate(
+                                        src_offsets, copy_sizes));
     if (s == 0) {
       all_ids = res.first;
     }
@@ -659,7 +778,7 @@ NumaAwareKVCacheManager::D2hAutoAllocate(
 }
 
 absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-NumaAwareKVCacheManager::H2hWrite(std::string peer,
+NumaAwareKVCacheManager::H2hWrite(transport::PeerEndpoint peer,
                                   const std::vector<int>& src_block_ids,
                                   const std::vector<int>& dst_block_ids,
                                   uint64_t uuid, int layer_idx) {
@@ -668,12 +787,11 @@ NumaAwareKVCacheManager::H2hWrite(std::string peer,
   }
   std::string host_prefix;
   int base_port = -1;
-  size_t colon = peer.find_last_of(':');
+  size_t colon = peer.data.find_last_of(':');
   if (colon != std::string::npos) {
-    host_prefix = peer.substr(0, colon + 1);
-    try {
-      base_port = std::stoi(peer.substr(colon + 1));
-    } catch (...) {
+    host_prefix = peer.data.substr(0, colon + 1);
+    if (!absl::SimpleAtoi(absl::string_view(peer.data).substr(colon + 1),
+                          &base_port)) {
       base_port = -1;
     }
   }
@@ -681,11 +799,14 @@ NumaAwareKVCacheManager::H2hWrite(std::string peer,
   std::vector<int> all_ids;
   std::vector<raiden::PjRtCopyFuture> sub_copy_futures;
   for (size_t s = 0; s < sub_managers_.size(); ++s) {
-    std::string sub_peer =
-        (base_port >= 0) ? host_prefix + std::to_string(base_port + s) : peer;
-    ASSIGN_OR_RETURN(
-        auto res, sub_managers_[s]->H2hWrite(sub_peer, src_block_ids,
-                                             dst_block_ids, uuid, layer_idx));
+    std::string sub_peer = (base_port >= 0)
+                               ? absl::StrCat(host_prefix, base_port + s)
+                               : peer.data;
+    ABSL_ASSIGN_OR_RETURN(
+        auto res,
+        sub_managers_[s]->base()->H2hWrite(
+            transport::PeerEndpoint(std::move(sub_peer), peer.peregrine),
+            src_block_ids, dst_block_ids, uuid, layer_idx));
     if (s == 0) {
       all_ids = res.first;
     }
@@ -700,19 +821,18 @@ NumaAwareKVCacheManager::H2hWrite(std::string peer,
 }
 
 absl::StatusOr<std::pair<std::vector<int>, raiden::PjRtCopyFuture>>
-NumaAwareKVCacheManager::H2hRead(std::string peer,
+NumaAwareKVCacheManager::H2hRead(transport::PeerEndpoint peer,
                                  const std::vector<int>& src_block_ids) {
   if (sub_managers_.empty()) {
     return std::make_pair(std::vector<int>(), raiden::PjRtCopyFuture());
   }
   std::string host_prefix;
   int base_port = -1;
-  size_t colon = peer.find_last_of(':');
+  size_t colon = peer.data.find_last_of(':');
   if (colon != std::string::npos) {
-    host_prefix = peer.substr(0, colon + 1);
-    try {
-      base_port = std::stoi(peer.substr(colon + 1));
-    } catch (...) {
+    host_prefix = peer.data.substr(0, colon + 1);
+    if (!absl::SimpleAtoi(absl::string_view(peer.data).substr(colon + 1),
+                          &base_port)) {
       base_port = -1;
     }
   }
@@ -720,10 +840,14 @@ NumaAwareKVCacheManager::H2hRead(std::string peer,
   std::vector<int> all_ids;
   std::vector<raiden::PjRtCopyFuture> sub_copy_futures;
   for (size_t s = 0; s < sub_managers_.size(); ++s) {
-    std::string sub_peer =
-        (base_port >= 0) ? host_prefix + std::to_string(base_port + s) : peer;
-    ASSIGN_OR_RETURN(auto res,
-                     sub_managers_[s]->H2hRead(sub_peer, src_block_ids));
+    std::string sub_peer = (base_port >= 0)
+                               ? absl::StrCat(host_prefix, base_port + s)
+                               : peer.data;
+    ABSL_ASSIGN_OR_RETURN(
+        auto res,
+        sub_managers_[s]->base()->H2hRead(
+            transport::PeerEndpoint(std::move(sub_peer), peer.peregrine),
+            src_block_ids));
     if (s == 0) {
       all_ids = res.first;
     }
@@ -750,24 +874,35 @@ NumaAwareKVCacheManager::H2hWrite(
 
   for (size_t s = 0; s < sub_managers_.size(); ++s) {
     const auto& sub_shards = submanager_to_global_shards_[s];
-    std::string matched_ep;
+    const RaidenTransferEndpoint* matched_desc = nullptr;
     for (const auto& desc : remote_descriptors) {
       for (int64_t gsh : sub_shards) {
         if (std::find(desc.shards.begin(), desc.shards.end(), gsh) !=
             desc.shards.end()) {
-          matched_ep = desc.endpoint;
+          matched_desc = &desc;
           break;
         }
       }
-      if (!matched_ep.empty()) break;
+      if (matched_desc != nullptr) break;
     }
-    if (matched_ep.empty() && !remote_descriptors.empty()) {
-      matched_ep = remote_descriptors[0].endpoint;
+    if (matched_desc == nullptr && !remote_descriptors.empty()) {
+      matched_desc = &remote_descriptors[0];
     }
 
-    ASSIGN_OR_RETURN(
-        auto res, sub_managers_[s]->H2hWrite(matched_ep, src_block_ids,
-                                             dst_block_ids, uuid, layer_idx));
+    transport::PeerEndpoint matched_ep = matched_desc != nullptr
+                                             ? matched_desc->peer_endpoint()
+                                             : transport::PeerEndpoint{};
+    sub_managers_[s]->base()->SetRemoteLayerAddrs(
+        uuid, matched_desc != nullptr
+                  ? matched_desc->layer_host_addrs
+                  : std::vector<::tpu_sync::rpc::PoolHostAddrsProto>{});
+    absl::Cleanup clear_remote_addrs = [&]() {
+      sub_managers_[s]->base()->ClearRemoteLayerAddrs(uuid);
+    };
+
+    ABSL_ASSIGN_OR_RETURN(auto res, sub_managers_[s]->base()->H2hWrite(
+                                        std::move(matched_ep), src_block_ids,
+                                        dst_block_ids, uuid, layer_idx));
     if (s == 0) {
       all_ids = res.first;
     }
@@ -793,23 +928,23 @@ NumaAwareKVCacheManager::H2hRead(
 
   for (size_t s = 0; s < sub_managers_.size(); ++s) {
     const auto& sub_shards = submanager_to_global_shards_[s];
-    std::string matched_ep;
+    transport::PeerEndpoint matched_ep;
     for (const auto& desc : remote_descriptors) {
       for (int64_t gsh : sub_shards) {
         if (std::find(desc.shards.begin(), desc.shards.end(), gsh) !=
             desc.shards.end()) {
-          matched_ep = desc.endpoint;
+          matched_ep = desc.peer_endpoint();
           break;
         }
       }
-      if (!matched_ep.empty()) break;
+      if (!matched_ep.data.empty()) break;
     }
-    if (matched_ep.empty() && !remote_descriptors.empty()) {
-      matched_ep = remote_descriptors[0].endpoint;
+    if (matched_ep.data.empty() && !remote_descriptors.empty()) {
+      matched_ep = remote_descriptors[0].peer_endpoint();
     }
 
-    ASSIGN_OR_RETURN(auto res,
-                     sub_managers_[s]->H2hRead(matched_ep, src_block_ids));
+    ABSL_ASSIGN_OR_RETURN(
+        auto res, sub_managers_[s]->base()->H2hRead(matched_ep, src_block_ids));
     if (s == 0) {
       all_ids = res.first;
     }
@@ -837,24 +972,25 @@ NumaAwareKVCacheManager::H2hReadExplicit(
   for (size_t s = 0; s < sub_managers_.size(); ++s) {
     // Same endpoint matching as the vector H2hRead/H2hWrite/H2dRead above.
     const auto& sub_shards = submanager_to_global_shards_[s];
-    std::string matched_ep;
+    transport::PeerEndpoint matched_ep;
     for (const auto& desc : remote_descriptors) {
       for (int64_t gsh : sub_shards) {
         if (std::find(desc.shards.begin(), desc.shards.end(), gsh) !=
             desc.shards.end()) {
-          matched_ep = desc.endpoint;
+          matched_ep = desc.peer_endpoint();
           break;
         }
       }
-      if (!matched_ep.empty()) break;
+      if (!matched_ep.data.empty()) break;
     }
-    if (matched_ep.empty() && !remote_descriptors.empty()) {
-      matched_ep = remote_descriptors[0].endpoint;
+    if (matched_ep.data.empty() && !remote_descriptors.empty()) {
+      matched_ep = remote_descriptors[0].peer_endpoint();
     }
 
-    ASSIGN_OR_RETURN(auto fut, sub_managers_[s]->H2hReadExplicit(
-                                   matched_ep, src_block_ids, dst_block_ids,
-                                   /*explicit_dst_ptrs=*/{}));
+    ABSL_ASSIGN_OR_RETURN(auto fut,
+                          sub_managers_[s]->base()->H2hReadExplicit(
+                              matched_ep, src_block_ids, dst_block_ids,
+                              /*explicit_dst_ptrs=*/{}));
     sub_copy_futures.push_back(std::move(fut));
   }
   return raiden::JoinPjRtCopyFutures(absl::MakeSpan(sub_copy_futures));
@@ -878,25 +1014,25 @@ absl::StatusOr<raiden::PjRtCopyFuture> NumaAwareKVCacheManager::H2dRead(
     // sub-manager owns a shard of every block, so the block offsets are
     // identical across sub-managers; only the peer differs.
     const auto& sub_shards = submanager_to_global_shards_[s];
-    std::string matched_ep;
+    transport::PeerEndpoint matched_ep;
     for (const auto& desc : remote_descriptors) {
       for (int64_t gsh : sub_shards) {
         if (std::find(desc.shards.begin(), desc.shards.end(), gsh) !=
             desc.shards.end()) {
-          matched_ep = desc.endpoint;
+          matched_ep = desc.peer_endpoint();
           break;
         }
       }
-      if (!matched_ep.empty()) break;
+      if (!matched_ep.data.empty()) break;
     }
-    if (matched_ep.empty() && !remote_descriptors.empty()) {
-      matched_ep = remote_descriptors[0].endpoint;
+    if (matched_ep.data.empty() && !remote_descriptors.empty()) {
+      matched_ep = remote_descriptors[0].peer_endpoint();
     }
 
-    ASSIGN_OR_RETURN(auto fut, sub_managers_[s]->H2dRead(
-                                   matched_ep, src_host_offsets,
-                                   dst_host_offsets, dst_device_offsets,
-                                   copy_sizes));
+    ABSL_ASSIGN_OR_RETURN(auto fut,
+                          sub_managers_[s]->base()->H2dRead(
+                              matched_ep, src_host_offsets, dst_host_offsets,
+                              dst_device_offsets, copy_sizes));
     sub_copy_futures.push_back(std::move(fut));
   }
   // Event-aware join (see D2h/H2d): on TPU the per-shard transfers complete via
@@ -908,8 +1044,8 @@ absl::StatusOr<raiden::PjRtCopyFuture> NumaAwareKVCacheManager::H2dRead(
 absl::Status NumaAwareKVCacheManager::UnlockBlocks(
     const std::vector<int>& block_ids) {
   for (auto& sub : sub_managers_) {
-    if (sub->host_block_manager() != nullptr) {
-      auto status = sub->host_block_manager()->Unlock(block_ids);
+    if (sub->base()->host_block_manager() != nullptr) {
+      auto status = sub->base()->host_block_manager()->Unlock(block_ids);
       if (!status.ok()) return status;
     }
   }
@@ -923,52 +1059,175 @@ std::string NumaAwareKVCacheManager::DumpMetricsToString() const {
   return "[]";
 }
 
-#ifndef WITHOUT_PYTHON
+absl::StatusOr<raiden::PjRtCopyFuture>
+NumaAwareKVCacheManager::D2hWriteToBackend(
+    absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
+    const std::vector<kv_cache::backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& src_device_block_ids,
+    const std::vector<int64_t>& dst_host_block_ids) {
+  if (sub_managers_.empty()) {
+    return absl::InternalError("No sub-managers available");
+  }
+  std::vector<raiden::PjRtCopyFuture> futures;
+  futures.reserve(sub_managers_.size());
+  for (auto& sub_mgr : sub_managers_) {
+    if (sub_mgr != nullptr && sub_mgr->base() != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(auto fut, sub_mgr->base()->D2hWriteToBackend(
+                                          backends, block_keys,
+                                          src_device_block_ids,
+                                          dst_host_block_ids));
+      futures.push_back(std::move(fut));
+    }
+  }
+  return raiden::JoinPjRtCopyFutures(futures);
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture>
+NumaAwareKVCacheManager::H2dReadFromBackend(
+    absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
+    const std::vector<kv_cache::backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& src_host_block_ids,
+    const std::vector<int64_t>& dst_device_block_ids) {
+  if (sub_managers_.empty()) {
+    return absl::InternalError("No sub-managers available");
+  }
+  std::vector<raiden::PjRtCopyFuture> futures;
+  futures.reserve(sub_managers_.size());
+  for (auto& sub_mgr : sub_managers_) {
+    if (sub_mgr != nullptr && sub_mgr->base() != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(auto fut, sub_mgr->base()->H2dReadFromBackend(
+                                          backends, block_keys,
+                                          src_host_block_ids,
+                                          dst_device_block_ids));
+      futures.push_back(std::move(fut));
+    }
+  }
+  return raiden::JoinPjRtCopyFutures(futures);
+}
+
+std::shared_ptr<kv_cache::backends::KVBackend>
+NumaAwareKVCacheManager::GetKVBackend(absl::string_view backend_name) const {
+  for (const auto& sub_mgr : sub_managers_) {
+    if (sub_mgr != nullptr && sub_mgr->base() != nullptr) {
+      auto backend = sub_mgr->base()->GetKVBackend(backend_name);
+      if (backend != nullptr) {
+        return backend;
+      }
+    }
+  }
+  return nullptr;
+}
+
 KVCacheManager::KVCacheManager(
+    std::unique_ptr<NumaAwareKVCacheManager> numa_manager)
+    : numa_manager_(std::move(numa_manager)) {}
+
+#ifndef WITHOUT_PYTHON
+absl::StatusOr<std::unique_ptr<KVCacheManager>> KVCacheManager::Create(
     nb::list device_arrays, std::optional<int> local_port,
     std::optional<int> host_blocks_to_allocate, bool unsafe_skip_buffer_lock,
     int parallelism, int raiden_worker_port,
     std::optional<std::string> raiden_controller_address,
-    std::optional<std::string> worker_id, int64_t node_id)
-    : numa_manager_(std::make_unique<NumaAwareKVCacheManager>(
+    std::optional<std::string> worker_id, int64_t node_id, bool enable_shm) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<NumaAwareKVCacheManager> numa_manager,
+      NumaAwareKVCacheManager::Create(
           std::move(device_arrays), local_port, host_blocks_to_allocate,
-          unsafe_skip_buffer_lock, parallelism, node_id)) {
-  StartGrpcServer(raiden_worker_port, raiden_controller_address, worker_id);
+          unsafe_skip_buffer_lock, parallelism, node_id, enable_shm));
+  auto manager = absl::WrapUnique(new KVCacheManager(std::move(numa_manager)));
+  ABSL_RETURN_IF_ERROR(manager->StartGrpcServer(
+      raiden_worker_port, std::move(raiden_controller_address),
+      std::move(worker_id)));
+  return manager;
 }
 
-KVCacheManager::KVCacheManager(
+absl::StatusOr<std::unique_ptr<KVCacheManager>>
+KVCacheManager::CreateWithNodeId(
     nanobind::list kv_caches, int64_t node_id, int64_t local_control_port,
     int64_t max_blocks, int64_t num_slots, double timeout_s,
     bool unsafe_skip_buffer_lock, int parallelism, int raiden_worker_port,
     std::optional<std::string> raiden_controller_address,
-    std::optional<std::string> worker_id)
-    : numa_manager_(std::make_unique<NumaAwareKVCacheManager>(
-          std::move(kv_caches), node_id, local_control_port, max_blocks,
-          num_slots, timeout_s, unsafe_skip_buffer_lock, parallelism)) {
-  StartGrpcServer(raiden_worker_port, raiden_controller_address, worker_id);
+    std::optional<std::string> worker_id, bool enable_shm) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<NumaAwareKVCacheManager> numa_manager,
+                        NumaAwareKVCacheManager::Create(
+                            std::move(kv_caches), node_id, local_control_port,
+                            max_blocks, num_slots, timeout_s,
+                            unsafe_skip_buffer_lock, parallelism, enable_shm));
+  auto manager = absl::WrapUnique(new KVCacheManager(std::move(numa_manager)));
+  ABSL_RETURN_IF_ERROR(manager->StartGrpcServer(
+      raiden_worker_port, std::move(raiden_controller_address),
+      std::move(worker_id)));
+  return manager;
 }
 #endif
 
-KVCacheManager::KVCacheManager(
+absl::StatusOr<std::unique_ptr<KVCacheManager>> KVCacheManager::Create(
+    const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
+    std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
+    bool unsafe_skip_buffer_lock, int parallelism, int raiden_worker_port,
+    std::optional<std::string> raiden_controller_address,
+    std::optional<std::string> worker_id, int64_t node_id) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<NumaAwareKVCacheManager> numa_manager,
+                        NumaAwareKVCacheManager::Create(
+                            device_buffers, local_port, host_blocks_to_allocate,
+                            unsafe_skip_buffer_lock, parallelism, node_id));
+  auto manager = absl::WrapUnique(new KVCacheManager(std::move(numa_manager)));
+  ABSL_RETURN_IF_ERROR(manager->StartGrpcServer(
+      raiden_worker_port, std::move(raiden_controller_address),
+      std::move(worker_id)));
+  return manager;
+}
+
+absl::StatusOr<std::unique_ptr<KVCacheManager>>
+KVCacheManager::CreateFromPjRtBuffers(
+    const std::vector<std::vector<xla::PjRtBuffer*>>& device_buffers,
+    int64_t node_id, int64_t local_control_port, int64_t max_blocks,
+    int64_t num_slots, double timeout_s, bool unsafe_skip_buffer_lock,
+    int parallelism, int raiden_worker_port,
+    std::optional<std::string> raiden_controller_address,
+    std::optional<std::string> worker_id) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<NumaAwareKVCacheManager> numa_manager,
+      NumaAwareKVCacheManager::Create(
+          device_buffers, node_id, local_control_port, max_blocks, num_slots,
+          timeout_s, unsafe_skip_buffer_lock, parallelism));
+  auto manager = absl::WrapUnique(new KVCacheManager(std::move(numa_manager)));
+  ABSL_RETURN_IF_ERROR(manager->StartGrpcServer(
+      raiden_worker_port, std::move(raiden_controller_address),
+      std::move(worker_id)));
+  return manager;
+}
+
+absl::StatusOr<std::unique_ptr<KVCacheManager>> KVCacheManager::Create(
     size_t num_layers, size_t num_shards, size_t slice_byte_size,
     std::optional<int> local_port, std::optional<int> host_blocks_to_allocate,
     int parallelism, int raiden_worker_port,
     std::optional<std::string> raiden_controller_address,
-    std::optional<std::string> worker_id)
-    : numa_manager_(std::make_unique<NumaAwareKVCacheManager>(
-          num_layers, num_shards, slice_byte_size, local_port,
-          host_blocks_to_allocate, parallelism)) {
-  StartGrpcServer(raiden_worker_port, raiden_controller_address, worker_id);
+    std::optional<std::string> worker_id) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<NumaAwareKVCacheManager> numa_manager,
+                        NumaAwareKVCacheManager::Create(
+                            num_layers, num_shards, slice_byte_size, local_port,
+                            host_blocks_to_allocate, parallelism));
+  auto manager = absl::WrapUnique(new KVCacheManager(std::move(numa_manager)));
+  ABSL_RETURN_IF_ERROR(manager->StartGrpcServer(
+      raiden_worker_port, std::move(raiden_controller_address),
+      std::move(worker_id)));
+  return manager;
 }
 
-KVCacheManager::KVCacheManager(
+absl::StatusOr<std::unique_ptr<KVCacheManager>> KVCacheManager::Create(
     std::vector<std::unique_ptr<KVCacheManagerWithTransfer>> sub_managers,
     int raiden_worker_port,
     std::optional<std::string> raiden_controller_address,
-    std::optional<std::string> worker_id)
-    : numa_manager_(
-          std::make_unique<NumaAwareKVCacheManager>(std::move(sub_managers))) {
-  StartGrpcServer(raiden_worker_port, raiden_controller_address, worker_id);
+    std::optional<std::string> worker_id) {
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<NumaAwareKVCacheManager> numa_manager,
+      NumaAwareKVCacheManager::Create(std::move(sub_managers)));
+  auto manager = absl::WrapUnique(new KVCacheManager(std::move(numa_manager)));
+  ABSL_RETURN_IF_ERROR(manager->StartGrpcServer(
+      raiden_worker_port, std::move(raiden_controller_address),
+      std::move(worker_id)));
+  return manager;
 }
 
 KVCacheManager::~KVCacheManager() {
@@ -978,13 +1237,13 @@ KVCacheManager::~KVCacheManager() {
   controller::WorkerServiceServer::GetInstance().SetTransferManager(nullptr);
 }
 
-void KVCacheManager::StartGrpcServer(
+absl::Status KVCacheManager::StartGrpcServer(
     int raiden_worker_port,
     std::optional<std::string> raiden_controller_address,
     std::optional<std::string> worker_id) {
   if (!raiden_controller_address.has_value() ||
       raiden_controller_address->empty()) {
-    return;
+    return absl::OkStatus();
   }
 
   bool use_private_server = false;
@@ -1009,7 +1268,7 @@ void KVCacheManager::StartGrpcServer(
   }
 
   if (!status.ok()) {
-    throw std::runtime_error(absl::StrCat(
+    return absl::InternalError(absl::StrCat(
         "Failed to start gRPC server in KVCacheManager: ", status.message()));
   }
 
@@ -1060,6 +1319,7 @@ void KVCacheManager::StartGrpcServer(
                 << "]) with controller at " << *raiden_controller_address;
     }
   }
+  return absl::OkStatus();
 }
 
 int KVCacheManager::GetRaidenWorkerPort() const {

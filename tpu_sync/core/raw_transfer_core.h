@@ -17,33 +17,30 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <iterator>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"  // IWYU pragma: keep
 #include "absl/types/span.h"
 #include "xla/future.h"
 #include "xla/layout.h"
-#include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_external.h"
-#include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
-#include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/raw_buffer.h"
+#include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "tpu_sync/common/trace.h"
+#include "tpu_sync/core/xla_compat.h"
+#include "tpu_sync/transport/block_transport_delegate.h"
 
 namespace raiden {
 
@@ -81,18 +78,6 @@ inline absl::Status PjrtErrorToStatusLocal(const PJRT_Api* c_api,
   da.error = error;
   c_api->PJRT_Error_Destroy(&da);
   return absl::InternalError(msg);
-}
-
-inline const PJRT_RawBuffer_Extension* GetRawBufferExtension(
-    const xla::PjRtBuffer* buffer, const PJRT_Api** out_c_api = nullptr) {
-  auto* capi_buffer = dynamic_cast<const xla::PjRtCApiBuffer*>(buffer);
-  if (!capi_buffer) return nullptr;
-  if (out_c_api) *out_c_api = capi_buffer->pjrt_c_api();
-  auto* capi_client = dynamic_cast<xla::PjRtCApiClient*>(
-      const_cast<xla::PjRtClient*>(capi_buffer->client()));
-  if (!capi_client) return nullptr;
-  return capi_client->FindExtension<PJRT_RawBuffer_Extension>(
-      PJRT_Extension_Type::PJRT_Extension_Type_RawBuffer);
 }
 
 inline int64_t GetMajorSliceByteSize(const xla::Shape& shape) {
@@ -145,6 +130,36 @@ inline int64_t GetMajorSliceByteSize(const xla::Shape& shape) {
   return stride * itemsize;
 }
 
+// Bytes of one major-dimension slice of `shape` as laid out on the device,
+// given the buffer's on-device size.
+//
+// For whole-byte element types this is the shape-only size above. XLA packs
+// the 4-bit types (F4E2M1FN, S4, U4) two per byte, but
+// ShapeUtil::ByteSizeOfPrimitiveType cannot report less than one byte per
+// element, so for them the shape-only size is twice the physical one and the
+// chunk offsets it would produce land on the wrong slices. Their slice is the
+// on-device size over the major dimension, which the callers have established
+// as the outermost physical dimension.
+inline int64_t GetMajorSliceByteSize(const xla::Shape& shape,
+                                     int64_t physical_size) {
+  if (shape.dimensions_size() == 0 || physical_size <= 0) {
+    return GetMajorSliceByteSize(shape);
+  }
+  const xla::PrimitiveType type = shape.element_type();
+  const bool sub_byte =
+      type != xla::PRED && xla::primitive_util::BitWidth(type) < 8;
+  if (!sub_byte) {
+    return GetMajorSliceByteSize(shape);
+  }
+  const int64_t major = shape.dimensions(0);
+  if (major <= 0 || physical_size % major != 0) {
+    throw std::invalid_argument(absl::StrCat(
+        "sub-byte buffer of ", physical_size,
+        " bytes is not a whole number of ", major, " major-dimension slices"));
+  }
+  return physical_size / major;
+}
+
 struct RaidenBufferHandle {
   xla::PjRtBuffer* buffer =
       nullptr;  // ABSL_DEPRECATED("Use shape/device or raw handles instead")
@@ -154,8 +169,8 @@ struct RaidenBufferHandle {
   bool is_common_buffer = false;
 
   // For CommonPjRtBuffer:
-  tsl::RCReference<xla::PjRtRawBufferInterface> common_raw_buffer;
-  std::shared_ptr<xla::CommonPjRtBuffer::ScopedHold> common_hold;
+  RawBufferRef common_raw_buffer;
+  ScopedHold common_hold;
 
   // For PjRtCApiBuffer:
   PJRT_RawBuffer* c_raw_buffer = nullptr;
@@ -172,52 +187,42 @@ struct RaidenBufferHandle {
       result.device = buf->device();
     }
 
-    auto* common_buf = dynamic_cast<xla::CommonPjRtBuffer*>(buf);
-    auto* capi_buf = dynamic_cast<xla::PjRtCApiBuffer*>(buf);
-
-    if (common_buf) {
-      result.is_common_buffer = true;
-      auto hold = common_buf->GetBufferWithHold(
-          xla::CommonPjRtBuffer::ScopedHold::kUsage);
-      if (!hold.ok()) {
-        return hold.status();
-      }
-      // Workaround for OSS type discrepancies.
-      result.common_raw_buffer = tsl::FormRef<xla::PjRtRawBufferInterface>(
-          reinterpret_cast<xla::PjRtRawBufferInterface*>(
-              hold.buffer()->raw_buffer().get()));
-      if (!unsafe_skip_buffer_lock) {
-        result.common_hold =
-            std::make_shared<xla::CommonPjRtBuffer::ScopedHold>(
-                std::move(hold));
-      }
-      return result;
-    }
-
-    if (capi_buf) {
-      result.is_common_buffer = false;
-      if (!extension) {
-        extension = GetRawBufferExtension(buf, &c_api);
-        if (!extension) {
-          return absl::InternalError("RawBuffer extension missing");
+    switch (ClassifyBuffer(buf)) {
+      case BufferKind::kCommon: {
+        auto acquisition = AcquireCommonRawBuffer(buf, unsafe_skip_buffer_lock);
+        if (!acquisition.ok()) {
+          return acquisition.status();
         }
+        result.is_common_buffer = true;
+        result.common_raw_buffer = std::move(acquisition->raw_buffer);
+        result.common_hold = std::move(acquisition->hold);
+        return result;
       }
-      auto status_or_raw = pjrt::PjRtCApiBuffer_CreateRawAliasOfBuffer(
-          c_api, extension, capi_buf->c_buffer());
-      if (!status_or_raw.ok()) {
-        return status_or_raw.status();
+      case BufferKind::kCApi: {
+        result.is_common_buffer = false;
+        if (!extension) {
+          extension = GetRawBufferExtension(buf, &c_api);
+          if (!extension) {
+            return absl::InternalError("RawBuffer extension missing");
+          }
+        }
+        auto raw_buffer = CreateCApiRawAlias(buf, c_api, extension);
+        if (!raw_buffer.ok()) {
+          return raw_buffer.status();
+        }
+        result.c_raw_buffer = raw_buffer.value();
+        result.c_hold = std::make_shared<RawBufferHolder>(c_api, extension,
+                                                          result.c_raw_buffer);
+        return result;
       }
-      result.c_raw_buffer = status_or_raw.value();
-      result.c_hold = std::make_shared<RawBufferHolder>(c_api, extension,
-                                                        result.c_raw_buffer);
-      return result;
+      case BufferKind::kUnsupported:
+        return absl::InvalidArgumentError("Unsupported PjRtBuffer type");
     }
-
     return absl::InvalidArgumentError("Unsupported PjRtBuffer type");
   }
 
   static absl::StatusOr<RaidenBufferHandle> AcquireFromRaw(
-      xla::PjRtRawBufferInterface* raw_buf, const xla::Shape& shape,
+      RawBuffer* raw_buf, const xla::Shape& shape,
       bool unsafe_skip_buffer_lock = false) {
     RaidenBufferHandle result;
     result.shape = shape;
@@ -316,9 +321,22 @@ struct RaidenBufferHandle {
 
 using BufferHoldAndAlias = RaidenBufferHandle;
 
+// Distinct NUMA nodes (in first-seen order) of the devices backing
+// |layer_buffers|. Devices whose NUMA node cannot be resolved are skipped.
+std::vector<int> DetectNumaNodes(
+    const std::vector<std::vector<RaidenBufferHandle>>& layer_buffers);
+
+// Placement of each shard of |layer_buffers| (one entry per
+// `layer_buffers[0]` element, in shard order): `local_index` is the shard's
+// position, `numa_node` the NUMA node of its device (-1 when it cannot be
+// resolved) and `global_index` is left unknown (-1). Returns an empty vector
+// when |layer_buffers| is empty.
+std::vector<tpu_raiden::transport::ShardInfo> DetectShards(
+    const std::vector<std::vector<RaidenBufferHandle>>& layer_buffers);
+
 struct BufferHolder {
   std::shared_ptr<RawBufferHolder> c_api_hold;
-  std::shared_ptr<xla::CommonPjRtBuffer::ScopedHold> hold;
+  ScopedHold hold;
   std::shared_ptr<xla::PjRtBuffer::ExternalReference> ext_hold;
   std::shared_ptr<void> user_hold;
 };
@@ -328,7 +346,7 @@ using BufferHolders = std::vector<BufferHolder>;
 inline xla::Future<BufferHolder> CreateBufferFuture(
     std::vector<xla::Future<>> futures,
     std::shared_ptr<RawBufferHolder> c_api_hold = nullptr,
-    std::shared_ptr<xla::CommonPjRtBuffer::ScopedHold> hold = nullptr,
+    ScopedHold hold = nullptr,
     std::shared_ptr<xla::PjRtBuffer::ExternalReference> ext_hold = nullptr,
     std::shared_ptr<void> user_hold = nullptr) {
   auto join_future = xla::JoinFutures(futures);
@@ -464,7 +482,7 @@ struct PjRtCopyFuture {
         ra.is_ready = false;
         PJRT_Error* rerr = b->c_api->PJRT_Event_IsReady(&ra);
         if (rerr) {
-          status = PjrtErrorToStatusLocal(b->c_api, rerr);
+          status.Update(PjrtErrorToStatusLocal(b->c_api, rerr));
           continue;
         }
         if (!ra.is_ready) continue;  // pending: no error to report yet
@@ -473,41 +491,64 @@ struct PjRtCopyFuture {
         ee.extension_start = nullptr;
         ee.event = e;
         PJRT_Error* eerr = b->c_api->PJRT_Event_Error(&ee);
-        if (eerr) status = PjrtErrorToStatusLocal(b->c_api, eerr);
+        if (eerr) status.Update(PjrtErrorToStatusLocal(b->c_api, eerr));
       }
     }
     if (future.IsValid() && future.IsReady()) {
-      tsl::AsyncValue* av = future.async_value();
-      if (av && av->IsError()) status = av->GetError();
+      // IsReady() is true, so Await() returns the stored status immediately
+      // without blocking.
+      status.Update(future.Await());
     }
     return status;
   }
 
+  // Carries one PJRT event's completion into its own promise. The bundle
+  // reference keeps the event alive -- the bundle destructor destroys it --
+  // until the callback has run.
+  struct EventPromiseCtx {
+    xla::Promise<> promise;
+    std::shared_ptr<PjRtEventBundle> bundle;
+  };
+
   template <typename F>
   void OnReady(F&& f) {
     if (!future.IsValid() && !event_bundles.empty()) {
-      auto [promise, fut] = xla::MakePromise();
-      future = fut;
-      std::thread([promise = std::move(promise),
-                   bundles = event_bundles]() mutable {
-        for (const auto& b : bundles) {
-          if (!b || !b->c_api) continue;
-          for (PJRT_Event* e : b->events) {
-            if (e != nullptr) {
-              PJRT_Event_Await_Args aw;
-              aw.struct_size = PJRT_Event_Await_Args_STRUCT_SIZE;
-              aw.extension_start = nullptr;
-              aw.event = e;
-              PJRT_Error* err = b->c_api->PJRT_Event_Await(&aw);
-              if (err != nullptr) {
-                promise.Set(PjrtErrorToStatusLocal(b->c_api, err));
-                return;
-              }
+      // One PJRT completion callback per event, joined into a single future.
+      // Callbacks run on PJRT completion threads, so no thread is held per
+      // in-flight copy.
+      std::vector<xla::Future<>> event_futures;
+      for (const auto& b : event_bundles) {
+        if (!b || !b->c_api) continue;
+        for (PJRT_Event* e : b->events) {
+          if (e == nullptr) continue;
+          auto [promise, fut] = xla::MakePromise();
+          event_futures.push_back(std::move(fut));
+          auto* ctx = new EventPromiseCtx{std::move(promise), b};
+          PJRT_Event_OnReady_Args oa;
+          oa.struct_size = PJRT_Event_OnReady_Args_STRUCT_SIZE;
+          oa.extension_start = nullptr;
+          oa.event = e;
+          oa.user_arg = ctx;
+          oa.callback = +[](PJRT_Error* error, void* user_arg) {
+            std::unique_ptr<EventPromiseCtx> cb_ctx(
+                static_cast<EventPromiseCtx*>(user_arg));
+            if (error != nullptr) {
+              cb_ctx->promise.Set(
+                  PjrtErrorToStatusLocal(cb_ctx->bundle->c_api, error));
+            } else {
+              cb_ctx->promise.Set();
             }
+          };
+          PJRT_Error* rerr = b->c_api->PJRT_Event_OnReady(&oa);
+          if (rerr != nullptr) {
+            // The callback will never fire for this event.
+            ctx->promise.Set(PjrtErrorToStatusLocal(b->c_api, rerr));
+            delete ctx;
           }
         }
-        promise.Set();
-      }).detach();
+      }
+      // With no live events this is an already-successful future.
+      future = xla::JoinFutures(event_futures);
     }
 
     if (future.IsValid()) {
@@ -521,17 +562,13 @@ struct PjRtCopyFuture {
       });
       return;
     }
-    // Event-only (offload) path: callers normally poll via IsReady/Await;
-    // resolve synchronously here for the rare OnReady caller.
-    absl::Status s = Await();
-    if (s.ok()) {
-      std::forward<F>(f)(absl::StatusOr<BufferHolders>(holds));
-    } else {
-      std::forward<F>(f)(absl::StatusOr<BufferHolders>(s));
-    }
+    // Reached only with no future and no events, i.e. nothing to complete
+    // against: run the callback with the buffers the caller already holds.
+    std::forward<F>(f)(absl::StatusOr<BufferHolders>(holds));
   }
 
   absl::Status Await() {
+    RAIDEN_TRACE("RawTransfer::CopyFutureAwait");
     absl::Status status = absl::OkStatus();
     for (const auto& b : event_bundles) {
       if (!b || !b->c_api) continue;
@@ -542,7 +579,7 @@ struct PjRtCopyFuture {
         aw.event = e;
         PJRT_Error* err = b->c_api->PJRT_Event_Await(&aw);
         if (err) {
-          status = PjrtErrorToStatusLocal(b->c_api, err);
+          status.Update(PjrtErrorToStatusLocal(b->c_api, err));
           continue;
         }
         PJRT_Event_Error_Args ee;
@@ -550,16 +587,11 @@ struct PjRtCopyFuture {
         ee.extension_start = nullptr;
         ee.event = e;
         PJRT_Error* eerr = b->c_api->PJRT_Event_Error(&ee);
-        if (eerr) status = PjrtErrorToStatusLocal(b->c_api, eerr);
+        if (eerr) status.Update(PjrtErrorToStatusLocal(b->c_api, eerr));
       }
     }
     if (future.IsValid()) {
-      future.BlockUntilReady(
-          static_cast<void (*)(tsl::AsyncValue*)>(tsl::BlockUntilReady));
-      tsl::AsyncValue* av = future.async_value();
-      if (av->IsError()) {
-        status = av->GetError();
-      }
+      status.Update(future.Await());
     }
     return status;
   }
@@ -624,6 +656,8 @@ struct H2dCopy {
 // xla::Future path. `copies` offsets are already in bytes.
 inline absl::StatusOr<PjRtCopyFuture> IssueD2hShard(
     const BufferHoldAndAlias& hold, const std::vector<D2hCopy>& copies) {
+  RAIDEN_TRACE_FN("RawTransfer::IssueD2hShard",
+                  [&]() { return absl::StrCat("copies=", copies.size()); });
   BufferHolders holds{
       BufferHolder{hold.c_hold, hold.common_hold, nullptr, nullptr}};
   if (!hold.is_common_buffer && hold.c_hold == nullptr) {
@@ -652,6 +686,8 @@ inline absl::StatusOr<PjRtCopyFuture> IssueD2hShard(
 
 inline absl::StatusOr<PjRtCopyFuture> IssueH2dShard(
     const BufferHoldAndAlias& hold, const std::vector<H2dCopy>& copies) {
+  RAIDEN_TRACE_FN("RawTransfer::IssueH2dShard",
+                  [&]() { return absl::StrCat("copies=", copies.size()); });
   BufferHolders holds{
       BufferHolder{hold.c_hold, hold.common_hold, nullptr, nullptr}};
   if (!hold.is_common_buffer && hold.c_hold == nullptr) {

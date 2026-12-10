@@ -53,6 +53,7 @@ git_override(
         "//:third_party/xla/future_sfinae.patch",
         "//:third_party/xla/attribute_map_static_assert.patch",
         "//:third_party/xla/attribute_map_cc_static_assert.patch",
+        "//:third_party/xla/external_dma_access.patch",
     ],
     remote = "https://github.com/openxla/xla.git",
 )

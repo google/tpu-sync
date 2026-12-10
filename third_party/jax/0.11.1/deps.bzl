@@ -30,6 +30,7 @@ DEPS = {
         "third_party/xla/future_sfinae.patch",
         "third_party/xla/attribute_map_static_assert.patch",
         "third_party/xla/attribute_map_cc_static_assert.patch",
+        "third_party/xla/external_dma_access.patch",
     ],
     "rules_ml_toolchain_repo": "https://github.com/google-ml-infra/rules_ml_toolchain",
     "rules_ml_toolchain_commit": "73cb731fed3ccf7551beac710bf1c5dbeb8be298",

@@ -101,6 +101,12 @@ constexpr int32_t kMaxPlacementTargets = 4;
 // kMaxEvictBatchBlocks because a step is one metadata RPC, not a transfer.
 constexpr size_t kMaxRepublishBatchBlocks = 512;
 
+bool DirectStorageEnabledFromEnv() {
+  const char* env = std::getenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  return env != nullptr &&
+         (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+}
+
 // Bind-and-advertise address for this store's RaidenController.
 //
 // Empty ip preserves the legacy behaviour (RaidenController binds the wildcard
@@ -680,6 +686,7 @@ KVCacheStore::KVCacheStore(
       raiden_controller_(std::move(raiden_controller)),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v = ValidateConstructionRules(
@@ -751,6 +758,7 @@ KVCacheStore::KVCacheStore(
     : raiden_id_(raiden_id),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v = ValidateConstructionRules(store_server_ip, num_shards);
@@ -817,6 +825,7 @@ KVCacheStore::KVCacheStore(
       raiden_controller_(std::move(raiden_controller)),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v =
@@ -1597,6 +1606,11 @@ void KVCacheStore::LoadFromSecondaryBackend(
   // SHARED_STORAGE block is recalled from backends_[1], regardless of the
   // backend name carried in its slice.
   const std::shared_ptr<KVCacheStoreBackend>& secondary_backend = backends_[1];
+  if (enable_direct_storage_ && IsSecondaryDirectStorage()) {
+    LoadFromDirectStorageBackend(secondary_backend, block_hashes,
+                                 device_block_ids);
+    return;
+  }
   const RecallClock::time_point start_ts = RecallClock::now();
 
   // Host staging blocks for the recall. May evict UNPINNED entries if short,
@@ -1700,6 +1714,26 @@ void KVCacheStore::LoadFromSecondaryBackend(
                      start_ts);
     }
   });
+}
+
+bool KVCacheStore::IsSecondaryDirectStorage() const {
+  return backends_.size() >= 2 && backends_[1] != nullptr &&
+         backends_[1]->SupportsDirectStorage();
+}
+
+void KVCacheStore::LoadFromDirectStorageBackend(
+    const std::shared_ptr<KVCacheStoreBackend>& secondary_backend,
+    absl::Span<const std::string> block_hashes,
+    absl::Span<const int> /*device_block_ids*/) {
+  // TODO(b/553525109): Wire Direct Storage recall RPC.
+  const RecallClock::time_point start_ts = RecallClock::now();
+  LOG(WARNING) << "Direct Storage recall for backend '"
+               << secondary_backend->name() << "' is not implemented yet.";
+  absl::MutexLock lock(mutex_);
+  MarkRecallFailed(load_tracker_, dp_rank_str_,
+                   telemetry::metric_labels::kTierSharedStorage,
+                   telemetry::metric_labels::kOutcomeTransferFailed,
+                   block_hashes, start_ts);
 }
 
 absl::Status KVCacheStore::Load(absl::Span<const std::string> block_hashes,

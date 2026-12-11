@@ -63,9 +63,9 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   // Creates an active pull-based receive session from |specs| using non-owning
   // |client| (must be non-null and outlive the session) and
   // |host_buffer_provider| to resolve destination host buffers for each
-  // (layer_idx, dst_shard_idx). |specs| must be non-empty.
-  // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
-  // passing more than one bundle returns UnimplementedError.
+  // (buffer_id, dst_shard_idx). |specs| must be non-empty, share a single
+  // non-negative uuid, have unique bundle_ids, and map disjoint buffer_id
+  // values across bundles.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePullReceiveSession(GrpcTransportClient* client,
                            const std::vector<WeightTransferSpec>& specs,
@@ -73,17 +73,17 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
                            WeightReceiveSessionOptions options = {});
 
   // Creates a passive push-based receive session from |specs|, tracking
-  // expected chunk batches per layer from |expected_layer_chunk_counts()|.
-  // |specs| must be non-empty. Admits incoming pushes and data only after
-  // Start(); Start() takes only session-internal leaf locks and neither blocks
-  // nor calls back into the manager.
-  // TODO(justinlu): Support multiple bundles in WeightReceiveSession. For now,
-  // passing more than one bundle returns UnimplementedError.
+  // expected chunk batches per buffer from |expected_layer_chunk_counts()|.
+  // |specs| must be non-empty, share a single non-negative uuid, have unique
+  // bundle_ids, and map disjoint buffer_id values across bundles. Admits
+  // incoming pushes and data only after Start(); Start() takes only
+  // session-internal leaf locks and neither blocks nor calls back into the
+  // manager.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePushReceiveSession(const std::vector<WeightTransferSpec>& specs,
                            WeightReceiveSessionOptions options = {});
 
-  ~WeightReceiveSession() override = default;
+  ~WeightReceiveSession() override;
 
   uint64_t uuid() const { return uuid_; }
 
@@ -103,9 +103,10 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   std::chrono::steady_clock::time_point deadline() const override;
 
  protected:
-  WeightReceiveSession(uint64_t uuid,
-                       absl::flat_hash_map<uint64_t, size_t> expected_per_layer,
-                       size_t total_expected_batches,
+  using BufferCountsPerBundle =
+      absl::flat_hash_map<uint64_t, absl::flat_hash_map<uint64_t, size_t>>;
+
+  WeightReceiveSession(uint64_t uuid, BufferCountsPerBundle expected_per_bundle,
                        std::chrono::steady_clock::time_point deadline,
                        OnLayerReceivedCallback on_layer_received = nullptr);
 
@@ -137,10 +138,54 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   tsl::Promise<> done_promise_ ABSL_GUARDED_BY(mu_);
   tsl::Future<> done_future_;
 
-  mutable absl::Mutex progress_mu_;
-  absl::flat_hash_map<uint64_t, size_t> remaining_per_layer_
-      ABSL_GUARDED_BY(progress_mu_);
-  size_t total_remaining_ ABSL_GUARDED_BY(progress_mu_) = 0;
+ private:
+  // Tracks per-buffer chunk batch progress and buffer completion for a single
+  // bundle, fulfilling its promise once all expected buffers complete (or
+  // settling it on early session termination). Thread-safe.
+  class BundleTracker {
+   public:
+    explicit BundleTracker(
+        absl::flat_hash_map<uint64_t, size_t> expected_per_buffer);
+
+    BundleTracker(const BundleTracker&) = delete;
+    BundleTracker& operator=(const BundleTracker&) = delete;
+
+    // Returns the bundle's readiness future generated from |promise_|
+    // (lock-free).
+    tsl::Future<> GetReadyFuture() const { return promise_.future(); }
+
+    // Records arrival of one chunk batch for |buffer_id|. When |buffer_id|'s
+    // remaining batch count reaches zero, invokes |on_buffer_received| (if
+    // non-null) unlocked; if it succeeds and this was the final buffer in the
+    // bundle, fulfills |promise_| with OkStatus (unlocked).
+    absl::Status RecordBufferBatch(
+        uint64_t buffer_id, const OnLayerReceivedCallback& on_buffer_received);
+
+    // Aborts the bundle with non-OK |status| (unlocked) if not already
+    // completed.
+    void Abort(const absl::Status& status);
+
+   private:
+    // Records completion of one buffer in this bundle. Returns true when the
+    // final buffer completes.
+    bool OnBufferCompletedLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+    tsl::PromiseOnce<> promise_;
+    absl::Mutex mu_;
+    absl::flat_hash_map<uint64_t, size_t> remaining_per_buffer_
+        ABSL_GUARDED_BY(mu_);
+    size_t remaining_buffers_ ABSL_GUARDED_BY(mu_) = 0;
+  };
+
+  // Aborts any still-incomplete bundle trackers (outside locks) and resolves
+  // |done_promise| with |terminal_status|.
+  void AbortPendingBundlesAndComplete(tsl::Promise<> done_promise,
+                                      const absl::Status& terminal_status);
+
+  // Populated once in the constructor and never mutated; map lookups are
+  // lock-free.
+  absl::flat_hash_map<uint64_t, uint64_t> buffer_to_bundle_;
+  absl::flat_hash_map<uint64_t, std::unique_ptr<BundleTracker>> bundles_;
 };
 
 }  // namespace tpu_raiden::weight_sync

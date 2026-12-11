@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
@@ -28,10 +29,10 @@
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
-#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -49,28 +50,32 @@ struct WeightSendSessionOptions {
 };
 
 // Base class for whole-model weight send sessions implementing TransferSession
-// from a StartTransferRequest spec (host-buffer transfer only; D2H is handled
-// externally). Thread-safe.
+// from per-bundle WeightTransferSpec entries (host-buffer transfer only; D2H
+// is handled externally). Thread-safe.
 class WeightSendSession : public ::tpu_raiden::TransferSession {
  public:
   using ConstHostBufferProvider =
       std::function<absl::StatusOr<absl::Span<const uint8_t>>(
           uint64_t buffer_id, uint32_t shard_id)>;
 
-  // Creates an active push-based send session from |spec| using non-owning
+  // Creates an active push-based send session from |specs| using non-owning
   // |client| (which must outlive the session) and |host_buffer_provider| to
-  // resolve source host buffers for each (layer_idx, src_shard_idx).
+  // resolve source host buffers for each (buffer_id, src_shard_idx). |specs|
+  // must be non-empty, share a single non-negative uuid, have unique
+  // bundle_ids, and map disjoint buffer_id values across bundles.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePushSendSession(GrpcTransportClient* client,
-                        const ::tpu_sync::rpc::StartTransferRequest& spec,
+                        const std::vector<WeightTransferSpec>& specs,
                         ConstHostBufferProvider host_buffer_provider,
                         WeightSendSessionOptions options = {});
 
-  // Creates a passive pull-based send session from |spec| using
-  // |host_buffer_provider| to resolve source host buffers for each (layer_idx,
-  // src_shard_idx).
+  // Creates a passive pull-based send session from |specs| using
+  // |host_buffer_provider| to resolve source host buffers for each
+  // (buffer_id, src_shard_idx). |specs| must be non-empty, share a single
+  // non-negative uuid, have unique bundle_ids, and map disjoint buffer_id
+  // values across bundles.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-  CreatePullSendSession(const ::tpu_sync::rpc::StartTransferRequest& spec,
+  CreatePullSendSession(const std::vector<WeightTransferSpec>& specs,
                         ConstHostBufferProvider host_buffer_provider,
                         WeightSendSessionOptions options = {});
 

@@ -605,14 +605,24 @@ TEST(WeightTransferSessionManagerTest,
       manager.CreateSession(/*session_id=*/1,
                             WeightTransferSessionType::kPushReceive, {}),
       StatusIs(absl::StatusCode::kInvalidArgument));
-  std::vector<WeightTransferSpec> two_specs = {
+  ::tpu_sync::rpc::StartTransferRequest mismatched_req;
+  mismatched_req.set_uuid(402);
+  std::vector<WeightTransferSpec> mismatched_specs = {
       WeightTransferSpec{.bundle_id = 0, .request = req},
-      WeightTransferSpec{.bundle_id = 1, .request = req},
+      WeightTransferSpec{.bundle_id = 1, .request = mismatched_req},
   };
-  EXPECT_THAT(
-      manager.CreateSession(/*session_id=*/1,
-                            WeightTransferSessionType::kPushSend, two_specs),
-      StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(manager.CreateSession(/*session_id=*/1,
+                                    WeightTransferSessionType::kPushSend,
+                                    mismatched_specs),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  std::vector<WeightTransferSpec> duplicate_bundle_specs = {
+      WeightTransferSpec{.bundle_id = 0, .request = req},
+      WeightTransferSpec{.bundle_id = 0, .request = req},
+  };
+  EXPECT_THAT(manager.CreateSession(/*session_id=*/1,
+                                    WeightTransferSessionType::kPushSend,
+                                    duplicate_bundle_specs),
+              StatusIs(absl::StatusCode::kInvalidArgument));
   ::tpu_sync::rpc::StartTransferRequest zero_req;
   zero_req.set_uuid(0);
   EXPECT_THAT(manager.CreateSession(/*session_id=*/1,

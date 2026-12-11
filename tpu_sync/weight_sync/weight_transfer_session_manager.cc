@@ -15,6 +15,7 @@
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
 
 #include <chrono>  // NOLINT(build/c++11)
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -81,22 +82,26 @@ absl::string_view SessionTypeName(WeightTransferSessionType type) {
 // matching PushSendSession's concurrency cap.
 constexpr int kMaxPullReceiveConcurrency = 64;
 
-absl::StatusOr<uint64_t> ExtractSingleSpecUuid(
+absl::StatusOr<uint64_t> ExtractSpecsUuid(
     const std::vector<WeightTransferSpec>& specs, absl::string_view kind) {
   if (specs.empty()) {
     return absl::InvalidArgumentError(
         absl::StrCat(kind, " requires at least one WeightTransferSpec"));
   }
-  if (specs.size() > 1) {
-    return absl::UnimplementedError(
-        absl::StrCat("Multiple bundles are not yet supported in ", kind));
+  const int64_t expected_uuid = specs[0].request.uuid();
+  if (expected_uuid <= 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartTransferRequest uuid must be positive, got ", expected_uuid));
   }
-  if (specs[0].request.uuid() <= 0) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("StartTransferRequest uuid must be positive, got ",
-                     specs[0].request.uuid()));
+  for (size_t i = 1; i < specs.size(); ++i) {
+    if (specs[i].request.uuid() != expected_uuid) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Mismatched StartTransferRequest uuid across bundles: expected ",
+          expected_uuid, ", got ", specs[i].request.uuid(),
+          " for bundle_id=", specs[i].bundle_id));
+    }
   }
-  return static_cast<uint64_t>(specs[0].request.uuid());
+  return static_cast<uint64_t>(expected_uuid);
 }
 
 WeightSendSession::ConstHostBufferProvider MakeConstHostBufferProvider(
@@ -156,13 +161,15 @@ WeightTransferSessionManager::CreateSession(
     const std::vector<WeightTransferSpec>& specs,
     WeightTransferSessionOptions options) {
   ABSL_ASSIGN_OR_RETURN(const uint64_t uuid,
-                        ExtractSingleSpecUuid(specs, SessionTypeName(type)));
+                        ExtractSpecsUuid(specs, SessionTypeName(type)));
   if (type == WeightTransferSessionType::kPullReceive) {
-    const int parallelism = specs[0].request.parallelism();
-    if (parallelism < 0 || parallelism > kMaxPullReceiveConcurrency) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("PullReceiveSession parallelism must be in [0, ",
-                       kMaxPullReceiveConcurrency, "], got ", parallelism));
+    for (const WeightTransferSpec& bundle_spec : specs) {
+      const int parallelism = bundle_spec.request.parallelism();
+      if (parallelism < 0 || parallelism > kMaxPullReceiveConcurrency) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("PullReceiveSession parallelism must be in [0, ",
+                         kMaxPullReceiveConcurrency, "], got ", parallelism));
+      }
     }
   }
 
@@ -201,7 +208,7 @@ WeightTransferSessionManager::CreateSession(
         ABSL_ASSIGN_OR_RETURN(
             session,
             WeightSendSession::CreatePushSendSession(
-                client_, specs[0].request,
+                client_, specs,
                 MakeConstHostBufferProvider(host_buffer_provider_),
                 WeightSendSessionOptions{
                     .deadline = options.deadline,
@@ -215,8 +222,7 @@ WeightTransferSessionManager::CreateSession(
         ABSL_ASSIGN_OR_RETURN(
             session,
             WeightSendSession::CreatePullSendSession(
-                specs[0].request,
-                MakeConstHostBufferProvider(host_buffer_provider_),
+                specs, MakeConstHostBufferProvider(host_buffer_provider_),
                 WeightSendSessionOptions{
                     .deadline = options.deadline,
                     .host_buffer_owner = std::move(options.host_buffer_owner),

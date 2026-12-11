@@ -155,8 +155,8 @@ TEST(WeightGrpcTransportDelegateTest, PushEndToEndWithServerAndSessions) {
   };
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
-      WeightSendSession::CreatePushSendSession(&client, send_spec,
-                                               src_provider);
+      WeightSendSession::CreatePushSendSession(
+          &client, MakeSingleBundleSpecs(send_spec), src_provider);
   ASSERT_THAT(send_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> send_session =
       *std::move(send_or);
@@ -207,7 +207,7 @@ TEST(WeightGrpcTransportDelegateTest, PullEndToEndWithServerAndSessions) {
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
       WeightSendSession::CreatePullSendSession(
-          send_spec,
+          MakeSingleBundleSpecs(send_spec),
           [&](uint64_t, uint32_t) { return absl::MakeConstSpan(*src); },
           WeightSendSessionOptions{.host_buffer_owner = src});
   ASSERT_THAT(send_or, IsOk());

@@ -34,6 +34,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
@@ -44,6 +45,7 @@
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
 #include "tpu_sync/weight_sync/shard_push_entry.h"
+#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -192,6 +194,109 @@ absl::StatusOr<std::vector<int32_t>> SortedSrcShards(
   }
   std::sort(src_shards.begin(), src_shards.end());
   return src_shards;
+}
+
+struct ParsedSendEntry {
+  uint64_t buffer_id = 0;
+  uint32_t src_shard_idx = 0;
+  ShardPushEntry push_entry;
+  absl::Span<const uint8_t> src_buf;
+  std::vector<std::string> peers;
+  std::string entry_ctx;
+};
+
+struct ParsedSendSpecs {
+  uint64_t uuid = 0;
+  std::vector<ParsedSendEntry> entries;
+};
+
+// Validates |host_buffer_provider| and |specs| (non-empty, consistent
+// non-negative uuid, unique bundle_ids, non-negative and cross-bundle disjoint
+// buffer_ids, valid ShardPushEntry protos) and resolves source host buffers for
+// all schedule entries in deterministic shard order.
+absl::StatusOr<ParsedSendSpecs> ParseSendSpecs(
+    absl::string_view session_name,
+    const std::vector<WeightTransferSpec>& specs,
+    const WeightSendSession::ConstHostBufferProvider& host_buffer_provider) {
+  if (!host_buffer_provider) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        session_name, " requires a non-empty ConstHostBufferProvider"));
+  }
+  if (specs.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        session_name, " requires at least one WeightTransferSpec"));
+  }
+  const int64_t expected_uuid = specs[0].request.uuid();
+  if (expected_uuid < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartTransferRequest uuid must be non-negative, got ", expected_uuid));
+  }
+
+  ParsedSendSpecs parsed;
+  parsed.uuid = static_cast<uint64_t>(expected_uuid);
+  absl::flat_hash_set<uint64_t> seen_bundle_ids;
+  seen_bundle_ids.reserve(specs.size());
+  absl::flat_hash_map<uint64_t, uint64_t> seen_buffer_to_bundle;
+
+  for (const WeightTransferSpec& bundle_spec : specs) {
+    const uint64_t bundle_id = bundle_spec.bundle_id;
+    if (!seen_bundle_ids.insert(bundle_id).second) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Duplicate bundle_id ", bundle_id, " in ", session_name));
+    }
+    const ::tpu_sync::rpc::StartTransferRequest& spec = bundle_spec.request;
+    if (spec.uuid() != expected_uuid) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Mismatched StartTransferRequest uuid across bundles: expected ",
+          expected_uuid, ", got ", spec.uuid(), " for bundle_id=", bundle_id));
+    }
+
+    ABSL_ASSIGN_OR_RETURN(std::vector<int32_t> src_shards,
+                          SortedSrcShards(spec));
+    for (int32_t src_shard_idx : src_shards) {
+      const ::tpu_sync::rpc::ShardPushScheduleProto& schedule =
+          spec.shard_push_schedules().at(src_shard_idx);
+      for (int i = 0; i < schedule.entries_size(); ++i) {
+        const ::tpu_sync::rpc::ShardPushEntryProto& entry = schedule.entries(i);
+        const int32_t raw_buffer_id =
+            entry.has_layer_idx() ? entry.layer_idx() : 0;
+        if (raw_buffer_id < 0) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Negative buffer_id ", raw_buffer_id));
+        }
+        const uint64_t buffer_id = static_cast<uint64_t>(raw_buffer_id);
+        const uint32_t src_shard = static_cast<uint32_t>(src_shard_idx);
+
+        auto [bundle_it, inserted] =
+            seen_buffer_to_bundle.emplace(buffer_id, bundle_id);
+        if (!inserted && bundle_it->second != bundle_id) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Buffer ", buffer_id, " appears in multiple bundles (",
+              bundle_it->second, " and ", bundle_id, ")"));
+        }
+
+        ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> src_buf,
+                              host_buffer_provider(buffer_id, src_shard));
+        std::string entry_ctx = absl::StrCat(
+            session_name, " (uuid=", parsed.uuid, ", bundle_id=", bundle_id,
+            ") shard ", src_shard_idx, " entry[", i, "]");
+        ABSL_ASSIGN_OR_RETURN(
+            ShardPushEntry push_entry,
+            ShardPushEntry::FromProto(entry, entry_ctx,
+                                      {.host_size = src_buf.size()}));
+        parsed.entries.push_back(ParsedSendEntry{
+            .buffer_id = buffer_id,
+            .src_shard_idx = src_shard,
+            .push_entry = std::move(push_entry),
+            .src_buf = src_buf,
+            .peers = ExtractEntryPeers(entry),
+            .entry_ctx = std::move(entry_ctx),
+        });
+      }
+    }
+  }
+
+  return parsed;
 }
 
 // Active weight send session that pushes all model weight chunk batches
@@ -617,163 +722,106 @@ absl::Status WeightSendSession::MarkStarted(bool allow_already_succeeded) {
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightSendSession::CreatePushSendSession(
-    GrpcTransportClient* client,
-    const ::tpu_sync::rpc::StartTransferRequest& spec,
+    GrpcTransportClient* client, const std::vector<WeightTransferSpec>& specs,
     ConstHostBufferProvider host_buffer_provider,
     WeightSendSessionOptions options) {
   if (client == nullptr) {
     return absl::InvalidArgumentError(
         "PushSendSession requires a non-null GrpcTransportClient");
   }
-  if (!host_buffer_provider) {
-    return absl::InvalidArgumentError(
-        "PushSendSession requires a non-empty ConstHostBufferProvider");
-  }
-  if (spec.uuid() < 0) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StartTransferRequest uuid must be non-negative, got ", spec.uuid()));
-  }
-  if (spec.parallelism() < 0) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("StartTransferRequest parallelism must be non-negative, "
-                     "got ",
-                     spec.parallelism()));
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      ParsedSendSpecs parsed,
+      ParseSendSpecs("PushSendSession", specs, host_buffer_provider));
 
-  ABSL_ASSIGN_OR_RETURN(std::vector<int32_t> src_shards, SortedSrcShards(spec));
-  const uint64_t uuid = static_cast<uint64_t>(spec.uuid());
+  int max_concurrency = 1;
+  for (const WeightTransferSpec& bundle_spec : specs) {
+    const int32_t parallelism = bundle_spec.request.parallelism();
+    if (parallelism < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("StartTransferRequest parallelism must be non-negative, "
+                       "got ",
+                       parallelism));
+    }
+    if (parallelism > 0) {
+      max_concurrency = std::max(
+          max_concurrency, std::min(parallelism, kMaxPushSendConcurrency));
+    }
+  }
 
   using BatchKey = std::tuple<std::string, uint64_t, uint32_t, uint64_t>;
   absl::flat_hash_map<BatchKey, size_t> task_index_by_key;
   std::vector<PushSendSession::PushTask> tasks;
   size_t total_chunk_items = 0;
 
-  for (int32_t src_shard_idx : src_shards) {
-    const ::tpu_sync::rpc::ShardPushScheduleProto& schedule =
-        spec.shard_push_schedules().at(src_shard_idx);
-    for (int i = 0; i < schedule.entries_size(); ++i) {
-      const ::tpu_sync::rpc::ShardPushEntryProto& entry = schedule.entries(i);
-      const int32_t layer_idx = entry.has_layer_idx() ? entry.layer_idx() : 0;
-      if (layer_idx < 0) {
+  for (const ParsedSendEntry& entry : parsed.entries) {
+    if (entry.peers.empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(entry.entry_ctx, " has no destination peers"));
+    }
+    const uint32_t dst_shard =
+        static_cast<uint32_t>(entry.push_entry.dst_shard_idx());
+    const uint64_t chunk_batch_id = static_cast<uint64_t>(entry.src_shard_idx);
+
+    absl::flat_hash_set<std::string> seen_peers;
+    for (const std::string& peer : entry.peers) {
+      if (peer.empty()) {
         return absl::InvalidArgumentError(
-            absl::StrCat("Negative layer_idx ", layer_idx));
+            absl::StrCat(entry.entry_ctx, " has empty peer"));
       }
-      const uint64_t buffer_id = static_cast<uint64_t>(layer_idx);
-      const uint32_t src_shard = static_cast<uint32_t>(src_shard_idx);
-
-      ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> src_buf,
-                            host_buffer_provider(buffer_id, src_shard));
-      const std::string entry_ctx =
-          absl::StrCat("PushSendSession (uuid=", uuid, ") shard ",
-                       src_shard_idx, " entry[", i, "]");
-      ABSL_ASSIGN_OR_RETURN(
-          ShardPushEntry push_entry,
-          ShardPushEntry::FromProto(entry, entry_ctx,
-                                    {.host_size = src_buf.size()}));
-
-      std::vector<std::string> peers = ExtractEntryPeers(entry);
-      if (peers.empty()) {
-        return absl::InvalidArgumentError(
-            absl::StrCat(entry_ctx, " has no destination peers"));
+      if (!seen_peers.insert(peer).second) {
+        continue;
       }
-      const uint32_t dst_shard =
-          static_cast<uint32_t>(push_entry.dst_shard_idx());
-      const uint64_t chunk_batch_id = static_cast<uint64_t>(src_shard_idx);
-
-      absl::flat_hash_set<std::string> seen_peers;
-      for (const std::string& peer : peers) {
-        if (peer.empty()) {
-          return absl::InvalidArgumentError(
-              absl::StrCat(entry_ctx, " has empty peer"));
-        }
-        if (!seen_peers.insert(peer).second) {
-          continue;
-        }
-        BatchKey key{peer, buffer_id, dst_shard, chunk_batch_id};
-        auto [it, inserted] = task_index_by_key.emplace(key, tasks.size());
-        if (inserted) {
-          PushSendSession::PushTask task;
-          task.peer = peer;
-          task.request.uuid = uuid;
-          task.request.buffer_id = buffer_id;
-          task.request.shard_id = dst_shard;
-          task.request.chunk_batch_id = chunk_batch_id;
-          tasks.push_back(std::move(task));
-        }
-        ABSL_RETURN_IF_ERROR(AppendChunksForEntry(
-            push_entry, src_buf, tasks[it->second].request.chunks,
-            total_chunk_items));
+      BatchKey key{peer, entry.buffer_id, dst_shard, chunk_batch_id};
+      auto [it, task_inserted] = task_index_by_key.emplace(key, tasks.size());
+      if (task_inserted) {
+        PushSendSession::PushTask task;
+        task.peer = peer;
+        task.request.uuid = parsed.uuid;
+        task.request.buffer_id = entry.buffer_id;
+        task.request.shard_id = dst_shard;
+        task.request.chunk_batch_id = chunk_batch_id;
+        tasks.push_back(std::move(task));
       }
+      ABSL_RETURN_IF_ERROR(AppendChunksForEntry(
+          entry.push_entry, entry.src_buf, tasks[it->second].request.chunks,
+          total_chunk_items));
     }
   }
 
-  const int max_concurrency =
-      spec.parallelism() > 0
-          ? std::min(spec.parallelism(), kMaxPushSendConcurrency)
-          : 1;
-  return std::make_shared<PushSendSession>(
-      client, uuid, max_concurrency, std::move(tasks), std::move(options));
+  return std::make_shared<PushSendSession>(client, parsed.uuid, max_concurrency,
+                                           std::move(tasks),
+                                           std::move(options));
 }
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightSendSession::CreatePullSendSession(
-    const ::tpu_sync::rpc::StartTransferRequest& spec,
+    const std::vector<WeightTransferSpec>& specs,
     ConstHostBufferProvider host_buffer_provider,
     WeightSendSessionOptions options) {
-  if (!host_buffer_provider) {
-    return absl::InvalidArgumentError(
-        "PullSendSession requires a non-empty ConstHostBufferProvider");
-  }
-  if (spec.uuid() < 0) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StartTransferRequest uuid must be non-negative, got ", spec.uuid()));
-  }
-
-  ABSL_ASSIGN_OR_RETURN(std::vector<int32_t> src_shards, SortedSrcShards(spec));
-  const uint64_t uuid = static_cast<uint64_t>(spec.uuid());
+  ABSL_ASSIGN_OR_RETURN(
+      ParsedSendSpecs parsed,
+      ParseSendSpecs("PullSendSession", specs, host_buffer_provider));
 
   absl::flat_hash_map<WeightChunkBatchKey, PullSendSession::ServeEntry> entries;
   absl::flat_hash_map<WeightChunkBatchKey, absl::flat_hash_set<std::string>>
       peers_by_key;
   size_t total_chunk_items = 0;
 
-  for (int32_t src_shard_idx : src_shards) {
-    const ::tpu_sync::rpc::ShardPushScheduleProto& schedule =
-        spec.shard_push_schedules().at(src_shard_idx);
-    for (int i = 0; i < schedule.entries_size(); ++i) {
-      const ::tpu_sync::rpc::ShardPushEntryProto& entry = schedule.entries(i);
-      const int32_t layer_idx = entry.has_layer_idx() ? entry.layer_idx() : 0;
-      if (layer_idx < 0) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("Negative layer_idx ", layer_idx));
-      }
-      const uint64_t buffer_id = static_cast<uint64_t>(layer_idx);
-      const uint32_t src_shard = static_cast<uint32_t>(src_shard_idx);
+  for (const ParsedSendEntry& entry : parsed.entries) {
+    WeightChunkBatchKey key{
+        .buffer_id = entry.buffer_id,
+        .shard_id = static_cast<uint32_t>(entry.push_entry.dst_shard_idx()),
+        .chunk_batch_id = static_cast<uint64_t>(entry.src_shard_idx),
+    };
+    PullSendSession::ServeEntry& serve_entry = entries[key];
+    serve_entry.response.owner = options.host_buffer_owner;
+    ABSL_RETURN_IF_ERROR(AppendChunksForEntry(entry.push_entry, entry.src_buf,
+                                              serve_entry.response.chunks,
+                                              total_chunk_items));
 
-      ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> src_buf,
-                            host_buffer_provider(buffer_id, src_shard));
-      const std::string entry_ctx =
-          absl::StrCat("PullSendSession (uuid=", uuid, ") shard ",
-                       src_shard_idx, " entry[", i, "]");
-      ABSL_ASSIGN_OR_RETURN(
-          ShardPushEntry push_entry,
-          ShardPushEntry::FromProto(entry, entry_ctx,
-                                    {.host_size = src_buf.size()}));
-
-      WeightChunkBatchKey key{
-          .buffer_id = buffer_id,
-          .shard_id = static_cast<uint32_t>(push_entry.dst_shard_idx()),
-          .chunk_batch_id = static_cast<uint64_t>(src_shard_idx),
-      };
-      PullSendSession::ServeEntry& serve_entry = entries[key];
-      serve_entry.response.owner = options.host_buffer_owner;
-      ABSL_RETURN_IF_ERROR(AppendChunksForEntry(
-          push_entry, src_buf, serve_entry.response.chunks, total_chunk_items));
-
-      for (const std::string& peer : ExtractEntryPeers(entry)) {
-        if (!peer.empty()) {
-          peers_by_key[key].insert(peer);
-        }
+    for (const std::string& peer : entry.peers) {
+      if (!peer.empty()) {
+        peers_by_key[key].insert(peer);
       }
     }
   }
@@ -788,7 +836,7 @@ WeightSendSession::CreatePullSendSession(
     total_expected += serve_entry.expected_pulls;
   }
 
-  return std::make_shared<PullSendSession>(uuid, std::move(entries),
+  return std::make_shared<PullSendSession>(parsed.uuid, std::move(entries),
                                            total_expected, std::move(options));
 }
 

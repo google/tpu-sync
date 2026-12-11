@@ -522,6 +522,7 @@ cc_library(
     features = ["-use_header_modules"],
     deps = [
         ":shard_push_entry",
+        ":weight_transfer_spec",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "//tpu_sync/transport:transfer_session",
         "//tpu_sync/weight_sync/lib:grpc_transport_client",

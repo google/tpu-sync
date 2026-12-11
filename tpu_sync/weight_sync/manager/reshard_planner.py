@@ -589,6 +589,42 @@ def pair_host_endpoints(
   return {shard: endpoints[0] for shard in shards}
 
 
+def _check_destination_coverage(
+    src_vars_by_unit: Mapping[RaidenId, Sequence[Any]],
+    dst_units: Sequence[RaidenId],
+    dst_vars_by_unit: Mapping[RaidenId, Sequence[Any]],
+) -> None:
+  """Raises ValueError if a destination variable has no source by name.
+
+  The schedule pairs destination variables with source variables by name, so a
+  destination variable that no source unit registers gets no copies: it keeps
+  its previous contents while the transfer still succeeds, publishing a partial
+  update as if it were complete. Variables without a name are skipped.
+
+  Args:
+    src_vars_by_unit: Source variables of each source unit.
+    dst_units: Destination units of the transfer.
+    dst_vars_by_unit: Destination variables of each destination unit; units not
+      in |dst_units| are ignored.
+  """
+  src_names = {
+      v.name for src_vars in src_vars_by_unit.values() for v in src_vars
+  }
+  for unit in dst_units:
+    missing = sorted({
+        v.name
+        for v in dst_vars_by_unit.get(unit, ())
+        if v.name and v.name not in src_names
+    })
+    if missing:
+      raise ValueError(
+          f"Destination unit {unit} has variables that no source unit"
+          f" registers: {missing}. The transfer would leave them unchanged."
+          " Register a source variable with the same name for each, or remove"
+          " them from the destination."
+      )
+
+
 class ReshardPlanner:
   """Computes resharding schedules across registered source and destination JobEntities."""
 
@@ -992,6 +1028,8 @@ class ReshardPlanner:
         if last_phys_mesh is not None:
           with lock:
             computed_phys_meshes[unit] = last_phys_mesh
+
+      _check_destination_coverage(src_vars_by_unit, dst_units, dst_vars_by_unit)
 
       # Compute skip_tiling if not provided
       local_skip_tiling = skip_tiling

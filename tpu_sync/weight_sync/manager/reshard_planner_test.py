@@ -900,6 +900,79 @@ class ReshardPlannerTest(absltest.TestCase):
           **inputs
       )
 
+  def test_destination_variable_without_source_raises(self):
+    """A destination variable that no source registers fails the plan."""
+    src_unit = RaidenId("train", "0", "w", 0)
+    dst_unit = RaidenId("roll", "0", "w", 0)
+    w0 = self._small_variable("w0", 0)
+    w1 = self._small_variable("w1", 1)
+
+    # w1 would get no copies and keep its previous contents.
+    partial = self._build_planner_inputs(
+        src_vars_by_unit={src_unit: [w0]},
+        dst_vars_by_unit={dst_unit: [w0, w1]},
+        src_phys_mesh=[1, 1],
+        dst_phys_mesh=[1, 1],
+        dst_mesh_axes=["x", "y"],
+    )
+    with self.assertRaisesRegex(
+        ValueError, r"no source unit registers: \['w1'\]"
+    ):
+      reshard_planner.ReshardPlanner.compute_transfer_schedule_from_metadata(
+          **partial
+      )
+
+    full = self._build_planner_inputs(
+        src_vars_by_unit={src_unit: [w0, w1]},
+        dst_vars_by_unit={dst_unit: [w0, w1]},
+        src_phys_mesh=[1, 1],
+        dst_phys_mesh=[1, 1],
+        dst_mesh_axes=["x", "y"],
+    )
+    sched = (
+        reshard_planner.ReshardPlanner.compute_transfer_schedule_from_metadata(
+            **full
+        )
+    )
+    self.assertCountEqual(sched.variable_to_plan_id[src_unit], [0, 1])
+
+  def test_check_destination_coverage_skips_unnamed_and_unrequested(self):
+    src_unit = RaidenId("train", "0", "w", 0)
+    dst_unit = RaidenId("roll", "0", "w", 0)
+    # Registered at the same (e.g. remote) controller, not a transfer target.
+    other_unit = RaidenId("other", "0", "w", 0)
+    src_vars_by_unit = {src_unit: [self._small_variable("w0", 0)]}
+    dst_vars_by_unit = {
+        dst_unit: [
+            self._small_variable("w0", 0),
+            self._small_variable("", 1),
+        ],
+        other_unit: [self._small_variable("w9", 0)],
+    }
+
+    reshard_planner._check_destination_coverage(
+        src_vars_by_unit, [dst_unit], dst_vars_by_unit
+    )
+    reshard_planner._check_destination_coverage(
+        src_vars_by_unit, [], dst_vars_by_unit
+    )
+    with self.assertRaisesRegex(ValueError, r"\['w9'\]"):
+      reshard_planner._check_destination_coverage(
+          src_vars_by_unit, [dst_unit, other_unit], dst_vars_by_unit
+      )
+
+  def _small_variable(
+      self, name: str, layer_idx: int
+  ) -> reshard_planner._VariableMetadata:
+    return reshard_planner._VariableMetadata(
+        name=name,
+        shape=[16, 16],
+        mesh_shape=[1, 1],
+        layout=[1, 0],
+        item_size=2,
+        layer_idx=layer_idx,
+    )
+
   def test_pathways_single_unit_multi_host_flat_direct_push_latin_square_shift(
       self,
   ):

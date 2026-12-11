@@ -33,6 +33,11 @@ struct ControlRpcTraits<::tpu_sync::proto::WaitWeightTransferRequest> {
 };
 
 template <>
+struct ControlRpcTraits<::tpu_sync::proto::InstallWeightsRequest> {
+  using Response = ::tpu_sync::proto::InstallWeightsResponse;
+};
+
+template <>
 struct ControlRpcTraits<::tpu_sync::proto::PublishBundlesRequest> {
   using Response = ::tpu_sync::proto::PublishBundlesResponse;
 };

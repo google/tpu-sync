@@ -138,6 +138,23 @@ absl::Status ValidateStartRequest(
   return absl::OkStatus();
 }
 
+absl::Status ValidateInstallWeightsRequest(
+    const ::tpu_sync::proto::InstallWeightsRequest& req) {
+  if (req.uuid() == 0 ||
+      req.uuid() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "InstallWeightsRequest uuid must be in [1, ",
+        std::numeric_limits<int64_t>::max(), "], got ", req.uuid()));
+  }
+  if (req.timeout_ms() < 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("InstallWeightsRequest timeout_ms must be "
+                     "non-negative, got ",
+                     req.timeout_ms()));
+  }
+  return absl::OkStatus();
+}
+
 std::chrono::steady_clock::time_point ComputeDeadline(int64_t timeout_ms) {
   if (timeout_ms == 0) {
     return std::chrono::steady_clock::time_point::max();
@@ -357,6 +374,21 @@ void WeightTransferEngine::RegisterControlHandlers() {
                       req.timeout_ms()));
                 }
                 return absl::OkStatus();
+              }));
+
+  dispatcher.RegisterHandler<::tpu_sync::proto::InstallWeightsRequest>(
+      [this](const ControlContext& /*ctx*/,
+             const ::tpu_sync::proto::InstallWeightsRequest& req)
+          -> absl::StatusOr<::tpu_sync::proto::InstallWeightsResponse> {
+        ABSL_RETURN_IF_ERROR(InstallWeights(req));
+        return ::tpu_sync::proto::InstallWeightsResponse{};
+      },
+      HandlerOptions<::tpu_sync::proto::InstallWeightsRequest>()
+          .WithMaxPayloadBytes(max_payload_bytes)
+          .WithValidator(
+              [](const ControlContext& /*ctx*/,
+                 const ::tpu_sync::proto::InstallWeightsRequest& req) {
+                return ValidateInstallWeightsRequest(req);
               }));
 
   dispatcher.RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
@@ -620,6 +652,35 @@ absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
         timeout_ms, "ms"));
   }
   return result;
+}
+
+absl::Status WeightTransferEngine::InstallWeights(
+    const ::tpu_sync::proto::InstallWeightsRequest& request) {
+  ABSL_RETURN_IF_ERROR(ValidateInstallWeightsRequest(request));
+  absl::MutexLock lock(mu_);
+  if (state_ == State::kStopped) {
+    return absl::FailedPreconditionError(
+        "WeightTransferEngine has been shut down");
+  }
+  if (state_ != State::kStarted) {
+    return absl::FailedPreconditionError(
+        "WeightTransferEngine has not been started");
+  }
+  const std::optional<uint64_t> staged_uuid = host_staging_->uuid();
+  if (!staged_uuid.has_value()) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Cannot install weights for uuid=", request.uuid(),
+                     ": no weights are currently staged in host staging"));
+  }
+  if (*staged_uuid != request.uuid()) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Cannot install weights for uuid=", request.uuid(),
+                     " while host staging holds uuid=", *staged_uuid));
+  }
+  // TODO(justinlu): Execute H2D transfer while preventing concurrent
+  // host_staging_->Reset() until completion.
+  return absl::UnimplementedError(
+      "WeightTransferEngine::InstallWeights is not implemented yet");
 }
 
 absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {

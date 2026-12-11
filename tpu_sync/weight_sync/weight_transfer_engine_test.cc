@@ -1067,6 +1067,76 @@ TEST_P(WeightTransferEngineControlPipeTest,
   receiver->Shutdown();
 }
 
+TEST_P(WeightTransferEngineControlPipeTest,
+       InstallWeightsValidationAndStubBehavior) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({8}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> engine,
+      WeightTransferEngine::Create(
+          store, WeightTransferEngine::Options{
+                     .control_pipe_config = MakeControlConfig(GetParam()),
+                 }));
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+
+  std::unique_ptr<ControlPipeClient> client =
+      CreateControlPipeClient(MakeControlConfig(GetParam()));
+  const std::string addr = LocalAddress(ports.control_port);
+
+  // Invalid uuid (0 and > int64 max) and negative timeout_ms are rejected.
+  {
+    ::tpu_sync::proto::InstallWeightsRequest req;
+    req.set_uuid(0);
+    EXPECT_THAT(client->Call(addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ::tpu_sync::proto::InstallWeightsRequest req;
+    req.set_uuid(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) +
+                 1);
+    EXPECT_THAT(client->Call(addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ::tpu_sync::proto::InstallWeightsRequest req;
+    req.set_uuid(42);
+    req.set_timeout_ms(-1);
+    EXPECT_THAT(client->Call(addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Fails with FailedPrecondition when no weights are staged.
+  {
+    ::tpu_sync::proto::InstallWeightsRequest req;
+    req.set_uuid(42);
+    EXPECT_THAT(client->Call(addr, req),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("no weights are currently staged")));
+  }
+
+  // Fails with FailedPrecondition when staged uuid does not match.
+  store->Reset(/*uuid=*/10);
+  {
+    ::tpu_sync::proto::InstallWeightsRequest req;
+    req.set_uuid(42);
+    EXPECT_THAT(client->Call(addr, req),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("while host staging holds uuid=10")));
+  }
+
+  // Matches staged uuid -> reaches stub and returns UnimplementedError.
+  store->Reset(/*uuid=*/42);
+  {
+    ::tpu_sync::proto::InstallWeightsRequest req;
+    req.set_uuid(42);
+    req.set_timeout_ms(5000);
+    EXPECT_THAT(client->Call(addr, req),
+                StatusIs(absl::StatusCode::kUnimplemented));
+  }
+
+  engine->Shutdown();
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Backends, WeightTransferEngineControlPipeTest,
     ::testing::Values(ControlPipeBackendType::kGrpc,

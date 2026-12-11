@@ -55,6 +55,20 @@ message WaitWeightTransferRequest {
 
 message WaitWeightTransferResponse {}
 
+// Coordinator -> Sampler: synchronously installs staged weights for |uuid|
+// from host staging onto device memory (H2D transfer). Requires |uuid| to be
+// currently staged and blocks until H2D completes while preventing host
+// staging reset.
+message InstallWeightsRequest {
+  // Cluster-wide transfer uuid matching StartWeightTransferRequest.uuid.
+  uint64 uuid = 1;
+  // Maximum H2D install duration in milliseconds; 0 means no request timeout
+  // (bounded by the RPC deadline).
+  int64 timeout_ms = 2;
+}
+
+message InstallWeightsResponse {}
+
 // Trainer / Relay Sampler -> Registry Host: publishes ready bundles.
 message PublishBundlesRequest {
   uint64 uuid = 1;

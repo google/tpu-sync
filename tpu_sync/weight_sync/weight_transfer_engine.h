@@ -129,6 +129,8 @@ class WeightTransferEngine {
       const ::tpu_sync::proto::StartWeightTransferRequest& request);
   absl::Status WaitTransfer(uint64_t uuid, int64_t timeout_ms = 0,
                             absl::Time rpc_deadline = absl::InfiniteFuture());
+  absl::Status InstallWeights(
+      const ::tpu_sync::proto::InstallWeightsRequest& request);
   // Returns the completion future covering all sessions of |uuid| on this
   // engine (or its archived terminal status if evicted by a newer transfer),
   // CancelledError if the engine has shut down, or an immediately ready future

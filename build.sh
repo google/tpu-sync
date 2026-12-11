@@ -304,9 +304,16 @@ PY2
         echo "Error: could not read a 40-hex XLA commit from ${XLA_REVISION_FILE}." >&2
         exit 1
       fi
+      # List XLA patches explicitly rather than globbing third_party/xla/*.patch:
+      # external_dma_access.patch targets older JAX XLA pins whose
+      # PJRT_RawBuffer_FunctionTable ends at schedule_copy_to and conflicts with
+      # torch_tpu 0.3.0's XLA commit (which carries get_external_dma_info at
+      # that vtable slot; callers guard on PJRT_ExternalDmaAccess_STRUCT_SIZE).
       materialize_module "${BAZEL_CACHE_BASE}" \
         "https://github.com/openxla/xla" "${XLA_COMMIT}" \
-        "${WORKSPACE_DIR}"/third_party/xla/*.patch
+        "${WORKSPACE_DIR}/third_party/xla/attribute_map_cc_static_assert.patch" \
+        "${WORKSPACE_DIR}/third_party/xla/attribute_map_static_assert.patch" \
+        "${WORKSPACE_DIR}/third_party/xla/future_sfinae.patch"
       TORCH_XLA_DIR="${MATERIALIZED_DIR}"
     fi
     echo "torch leg xla override: ${TORCH_XLA_DIR}"

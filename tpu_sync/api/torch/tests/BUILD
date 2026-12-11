@@ -59,6 +59,7 @@ py_test(
         "requires-net:external",
     ],
     deps = [
+        "//tpu_sync/api/testing:delta_test_util",
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",
         "//tpu_sync/common/control_pipe:control_pipe_client",
         "//tpu_sync/rpc:raiden_controller",

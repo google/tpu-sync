@@ -1014,6 +1014,28 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
       backends_ ABSL_GUARDED_BY(backends_mu_);
 
   bool InitializeSingleSecondaryBackend(const BackendConfig& config);
+  // Queries PJRT `AcquireExternalDmaAccess` on every `(layer, shard)` device
+  // buffer hold and pre-registers their PCIe BAR2 `dma-buf` ranges with
+  // `backend`. Commits all-or-nothing: any newly acquired HBM pins are
+  // released via `ReleaseExternalDmaAccess()` if any buffer fails acquisition
+  // or backend registration.
+  absl::Status RegisterDeviceBuffersWithBackend(backends::KVBackend* backend);
+
+  // Resolves the on-device TPU HBM slices for `device_block_id` across all
+  // layers and local shards in canonical layer-major order (`layer 0..L-1`,
+  // `shard 0..S-1`). Populates `fd`/`offset` (`ext.offset` plus the block's
+  // offset inside the device buffer) when startup BAR2 registration succeeded;
+  // otherwise `fd` stays `-1`.
+  std::vector<backends::DeviceBufferDescriptor> ResolveDeviceBlockSlices(
+      int64_t device_block_id) const;
+
+  // Transfers `block_keys` directly between TPU HBM slots `device_block_ids`
+  // and `backend` (`is_write = true` for offload, `false` for recall) without
+  // allocating or touching slots in the Host DRAM `StagingArena`.
+  absl::StatusOr<raiden::PjRtCopyFuture> TransferDeviceWithBackend(
+      backends::KVBackend* backend,
+      const std::vector<backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& device_block_ids, bool is_write);
   enum class MappingPhase {
     kUnmapped,
     kMapping,

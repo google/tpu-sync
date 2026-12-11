@@ -3647,6 +3647,18 @@ bool KVCacheManagerBase::InitializeSingleSecondaryBackend(
     LOG(FATAL) << "[Worker] failed to initialize host memory on " << config.type
                << " backend: " << status.message();
   }
+  if (backend->SupportsDirectStorage()) {
+    // Query PJRT `AcquireExternalDmaAccess` on every `(layer, shard)` KV tensor
+    // and pre-register their PCIe BAR2 `dma-buf` apertures with `backend` once
+    // before publishing `backend` into `backends_`. When BAR2 export/mmap is
+    // unavailable (e.g. on XLA CPU or non-BAR2 hosts), `external_dma_info` on
+    // each hold stays empty and device slices carry no `fd`.
+    absl::Status reg_status = RegisterDeviceBuffersWithBackend(backend.get());
+    if (!reg_status.ok()) {
+      LOG(WARNING) << "[Worker] OnDeviceMemoryInitialized on " << config.type
+                   << " failed: " << reg_status;
+    }
+  }
   {
     absl::MutexLock lock(backends_mu_);
     backends_[canonical_name] = std::move(backend);
@@ -3676,10 +3688,70 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::D2hWriteToBackend(
   if (backend == nullptr) {
     return absl::InvalidArgumentError("Secondary backend is null");
   }
+  const size_t num_chunks = block_keys.size();
+  if (src_device_block_ids.size() != num_chunks) {
+    return absl::InvalidArgumentError(
+        "Mismatch between block_keys, src_device_block_ids, and "
+        "dst_host_block_ids sizes");
+  }
+  if (backend->SupportsDirectStorage()) {
+    if (!dst_host_block_ids.empty() &&
+        dst_host_block_ids.size() != num_chunks) {
+      return absl::InvalidArgumentError(
+          "Mismatch between block_keys, src_device_block_ids, and "
+          "dst_host_block_ids sizes");
+    }
+    if (num_chunks == 0) {
+      return raiden::PjRtCopyFuture(raiden::BufferHolders{});
+    }
+    for (int64_t id : dst_host_block_ids) {
+      if (ResolveBlockSlices(static_cast<int>(id)).empty()) {
+        return absl::FailedPreconditionError(
+            absl::StrCat("No host staging block ", id));
+      }
+    }
+    // Direct Storage: write `TPU HBM -> Storage` directly via BAR2 DMA without
+    // staging through Host DRAM. When `dst_host_block_ids` is also provided
+    // (standard `KVCacheStore::Save`), dispatch `TPU HBM -> Host DRAM` in
+    // parallel within this single call so both writes run concurrently.
+    TF_ASSIGN_OR_RETURN(
+        raiden::PjRtCopyFuture storage_fut,
+        TransferDeviceWithBackend(backend.get(), block_keys,
+                                  src_device_block_ids, /*is_write=*/true));
+    if (dst_host_block_ids.empty()) {
+      return storage_fut;
+    }
+    const std::vector<int64_t> copy_sizes(num_chunks, 1);
+    absl::StatusOr<raiden::PjRtCopyFuture> d2h_fut =
+        D2hSyncDispatch(src_device_block_ids, dst_host_block_ids, copy_sizes);
+    if (!d2h_fut.ok()) {
+      // Wait for already-dispatched direct storage writes to settle before
+      // surfacing the dispatch error so device memory stays alive during I/O.
+      storage_fut.Await().IgnoreError();
+      return d2h_fut.status();
+    }
+    // Bridge `d2h_fut` (which may complete via PJRT C-API `event_bundles` on
+    // TPU) into an `xla::Future<>` so the joined future supports both
+    // `Await()` and `OnReady()`.
+    auto [d2h_promise, d2h_done] = xla::MakePromise();
+    raiden::BufferHolders combined_holds = d2h_fut->holds;
+    combined_holds.insert(combined_holds.end(), storage_fut.holds.begin(),
+                          storage_fut.holds.end());
+    d2h_fut->OnReady([promise = std::move(d2h_promise)](
+                         absl::StatusOr<raiden::BufferHolders> status) mutable {
+      promise.Set(status.status());
+    });
+    const xla::Future<> both[] = {std::move(d2h_done),
+                                  std::move(storage_fut.future)};
+    raiden::PjRtCopyFuture joined(xla::JoinFutures(absl::MakeConstSpan(both)),
+                                  std::move(combined_holds));
+    if (storage_fut.keep_alive) {
+      joined.AddKeepAlive(std::move(storage_fut.keep_alive));
+    }
+    return joined;
+  }
 
-  size_t num_chunks = block_keys.size();
-  if (src_device_block_ids.size() != num_chunks ||
-      dst_host_block_ids.size() != num_chunks) {
+  if (dst_host_block_ids.size() != num_chunks) {
     return absl::InvalidArgumentError(
         "Mismatch between block_keys, src_device_block_ids, and "
         "dst_host_block_ids sizes");
@@ -3780,6 +3852,15 @@ absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::H2dReadFromBackend(
   auto backend = backends.empty() ? nullptr : backends.front();
   if (backend == nullptr) {
     return absl::InvalidArgumentError("Secondary backend is null");
+  }
+  // Normally `H2dReadFromBackend` stages through Host DRAM (`Storage -> Host
+  // DRAM StagingArena slot -> TPU HBM`). When `src_host_block_ids` is empty on
+  // a backend that `SupportsDirectStorage()`, bypass the Host DRAM
+  // `StagingArena` and read directly into `dst_device_block_ids` via `backend`.
+  if (src_host_block_ids.empty() && !block_keys.empty() &&
+      backend->SupportsDirectStorage()) {
+    return TransferDeviceWithBackend(backend.get(), block_keys,
+                                     dst_device_block_ids, /*is_write=*/false);
   }
 
   size_t num_chunks = block_keys.size();
@@ -3911,6 +3992,144 @@ KVCacheManagerBase::ResolveBlockSlices(int staging_block_id) const {
       desc.offset = (base_fd >= 0 && base_ptr != nullptr)
                         ? (base_fd_offset + (ptr - base_ptr))
                         : 0;
+      slices.push_back(desc);
+    }
+  }
+  return slices;
+}
+
+// Dispatches a batch of Direct Storage transfers (`HBM -> Storage` when
+// `is_write` is true, `Storage -> HBM` when false) through `backend` without
+// allocating slots from the worker's Host DRAM `StagingArena`.
+//
+// Device synchronization:
+//   - Before offload (`is_write = true`), the caller ensures TPU compute
+//     writing `device_block_ids` has finished before calling `Save()`, and
+//     `backend` completes its BAR2 P2P batch before invoking `done`.
+//   - During recall (`is_write = false`), `backend` completes its BAR2 P2P
+//     read into HBM before invoking `done`, so awaiting the returned
+//     `PjRtCopyFuture` (via `WorkerServiceImpl` -> `PollLoadStatus()`)
+//     guarantees the recalled bytes are visible in TPU HBM before the next TPU
+//     compute step reads them.
+absl::StatusOr<raiden::PjRtCopyFuture>
+KVCacheManagerBase::TransferDeviceWithBackend(
+    backends::KVBackend* backend,
+    const std::vector<backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& device_block_ids, bool is_write) {
+  const size_t num_chunks = block_keys.size();
+  if (device_block_ids.size() != num_chunks) {
+    return absl::InvalidArgumentError(
+        "Mismatch between block_keys and device_block_ids sizes");
+  }
+  // Resolve and bounds-check every block's HBM slices up front so an invalid
+  // `device_block_id` fails synchronously before any async I/O starts.
+  std::vector<std::vector<backends::DeviceBufferDescriptor>> chunk_slices(
+      num_chunks);
+  for (size_t i = 0; i < num_chunks; ++i) {
+    chunk_slices[i] = ResolveDeviceBlockSlices(device_block_ids[i]);
+    if (chunk_slices[i].empty()) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("No device block ", device_block_ids[i]));
+    }
+  }
+
+  auto [promise, aggregate_future] = xla::MakePromise();
+  auto state = std::make_shared<TransferPipelinedState>(
+      num_chunks, std::move(promise), /*holds=*/raiden::BufferHolders{});
+  for (size_t i = 0; i < num_chunks; ++i) {
+    auto done = [state](absl::Status s) {
+      if (!s.ok()) state->SetError(s);
+      state->MarkChunkComplete();
+    };
+    if (is_write) {
+      backend->WriteDeviceAsync(block_keys[i], chunk_slices[i],
+                                std::move(done));
+    } else {
+      backend->ReadDeviceAsync(block_keys[i], chunk_slices[i], std::move(done));
+    }
+  }
+  return raiden::PjRtCopyFuture(std::move(aggregate_future), /*holds=*/{});
+}
+
+// Acquires external DMA access on every `(layer, shard)` hold and registers
+// their BAR2 ranges with `backend` all-or-nothing: if any buffer lacks
+// `AcquireExternalDmaAccess` or fails `OnDeviceMemoryInitialized` (for example,
+// `mmap` fails on `dma_buf_fd`), `rollback` releases every pin newly acquired
+// during this call so no partial HBM pins leak.
+absl::Status KVCacheManagerBase::RegisterDeviceBuffersWithBackend(
+    backends::KVBackend* backend) {
+  std::vector<raiden::BufferHoldAndAlias*> newly_pinned;
+  newly_pinned.reserve(buffer_holds_.size() * num_shards_);
+  auto rollback = absl::MakeCleanup([&newly_pinned]() {
+    for (raiden::BufferHoldAndAlias* hold : newly_pinned) {
+      hold->ReleaseExternalDmaAccess();
+    }
+  });
+  std::vector<backends::DeviceBufferDescriptor> device_regions;
+  device_regions.reserve(buffer_holds_.size() * num_shards_);
+  for (size_t l = 0; l < buffer_holds_.size(); ++l) {
+    for (size_t s = 0; s < buffer_holds_[l].holds.size(); ++s) {
+      raiden::BufferHoldAndAlias& hold = buffer_holds_[l].holds[s];
+      const bool already_pinned = hold.external_dma_info.has_value();
+      absl::Status status = hold.AcquireExternalDmaAccess();
+      if (!status.ok()) {
+        return absl::FailedPreconditionError(
+            absl::StrCat("AcquireExternalDmaAccess failed for layer ", l,
+                         " shard ", s, ": ", status.message()));
+      }
+      if (!already_pinned) {
+        newly_pinned.push_back(&hold);
+      }
+      device_regions.push_back(backends::DeviceBufferDescriptor{
+          .size = hold.external_dma_info->size,
+          .fd = hold.external_dma_info->dma_buf_fd,
+          .offset = static_cast<int64_t>(hold.external_dma_info->offset),
+      });
+    }
+  }
+  ABSL_RETURN_IF_ERROR(backend->OnDeviceMemoryInitialized(device_regions));
+  std::move(rollback).Cancel();
+  return absl::OkStatus();
+}
+
+// Builds the canonical layer-major list of on-device HBM slices (`layer` outer,
+// `shard` inner) for `device_block_id`, or an empty list if the block does not
+// fit inside every layer's device buffer.
+//
+// Offset math for `(layer l, shard s)`:
+//   - Within that PJRT buffer, logical block `device_block_id` occupies
+//     `slice_bytes = block_bytes(l)` bytes starting at `off = device_block_id *
+//     slice_bytes`.
+//   - When startup BAR2 registration succeeded (`holds[s].external_dma_info` is
+//     populated), the PJRT buffer itself begins at byte `ext->offset` inside
+//     the TPU chip's BAR2 `dma_buf_fd`, so this block's slice inside `fd`
+//     starts at `offset = ext->offset + off`.
+//   - Otherwise `fd` stays `-1`, which `backend` rejects.
+std::vector<backends::DeviceBufferDescriptor>
+KVCacheManagerBase::ResolveDeviceBlockSlices(int64_t device_block_id) const {
+  if (device_block_id < 0 || buffer_holds_.size() < num_layers_) return {};
+  const size_t block = static_cast<size_t>(device_block_id);
+  std::vector<backends::DeviceBufferDescriptor> slices;
+  slices.reserve(num_layers_ * num_shards_);
+  for (size_t l = 0; l < num_layers_; ++l) {
+    const LayerDeviceInfo& device_layer = buffer_holds_[l];
+    const size_t slice_bytes = block_bytes(l);
+    // Check against the device buffer itself: `layers_` only describes the
+    // Host DRAM staging layers, which may be fewer than the device layers.
+    // Dividing instead of multiplying keeps a huge block id from overflowing.
+    if (device_layer.holds.size() < num_shards_ || slice_bytes == 0 ||
+        slice_bytes > device_layer.physical_size ||
+        block > (device_layer.physical_size - slice_bytes) / slice_bytes) {
+      return {};
+    }
+    const size_t off = block * slice_bytes;
+    for (size_t s = 0; s < num_shards_; ++s) {
+      backends::DeviceBufferDescriptor desc{.size = slice_bytes};
+      const auto& ext = device_layer.holds[s].external_dma_info;
+      if (ext.has_value()) {
+        desc.fd = ext->dma_buf_fd;
+        desc.offset = static_cast<int64_t>(ext->offset + off);
+      }
       slices.push_back(desc);
     }
   }

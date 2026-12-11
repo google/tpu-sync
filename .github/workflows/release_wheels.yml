@@ -54,7 +54,7 @@ on:
       torch_abis:
         description: "torch releases the torch wheel ships an extension variant for, space-separated, primary first (a single release builds a single-ABI wheel)"
         required: false
-        default: "2.11.0 2.12.0 2.13.0"
+        default: "2.11.0 2.13.0 2.14.0"
         type: string
       use_remote_cache:
         description: "Use the remote bazel cache (--config=ci)?"

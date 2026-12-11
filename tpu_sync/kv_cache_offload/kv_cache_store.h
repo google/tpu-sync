@@ -402,6 +402,10 @@ class KVCacheStore {
     return backend_configs_;
   }
 
+  // Whether Direct Storage transfers are enabled for direct-capable secondary
+  // backends (cached once at construction from `RAIDEN_ENABLE_DIRECT_STORAGE`).
+  bool enable_direct_storage() const { return enable_direct_storage_; }
+
   const std::shared_ptr<KVCacheStoreBackend>& backend() const {
     return backends_[0];
   }
@@ -665,6 +669,7 @@ class KVCacheStore {
   // Monitor and sweep knobs from the tier-0 BackendConfig, with zeros
   // resolved to the built-in defaults in Create.
   StoreMonitorConfig monitor_config_;
+  bool enable_direct_storage_ = false;
   // Pressure-episode state, touched only by SweepOnce on the monitor's
   // thread. One episode = the run of sweep steps from free blocks falling
   // below the low watermark until they recover to the high watermark (or

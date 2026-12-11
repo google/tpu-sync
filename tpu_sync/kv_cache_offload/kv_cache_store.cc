@@ -101,6 +101,12 @@ constexpr int32_t kMaxPlacementTargets = 4;
 // kMaxEvictBatchBlocks because a step is one metadata RPC, not a transfer.
 constexpr size_t kMaxRepublishBatchBlocks = 512;
 
+bool DirectStorageEnabledFromEnv() {
+  const char* env = std::getenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  return env != nullptr &&
+         (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+}
+
 // Bind-and-advertise address for this store's RaidenController.
 //
 // Empty ip preserves the legacy behaviour (RaidenController binds the wildcard
@@ -680,6 +686,7 @@ KVCacheStore::KVCacheStore(
       raiden_controller_(std::move(raiden_controller)),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v = ValidateConstructionRules(
@@ -751,6 +758,7 @@ KVCacheStore::KVCacheStore(
     : raiden_id_(raiden_id),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v = ValidateConstructionRules(store_server_ip, num_shards);
@@ -817,6 +825,7 @@ KVCacheStore::KVCacheStore(
       raiden_controller_(std::move(raiden_controller)),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v =

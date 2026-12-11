@@ -82,6 +82,14 @@ absl::StatusOr<TestPeerController> StartPeerController(
             resp.add_peer_endpoints(peer_addr);
             return resp;
           });
+  pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+          [](const ControlContext& /*ctx*/,
+             const ::tpu_sync::proto::PublishBundlesRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+            return ::tpu_sync::proto::PublishBundlesResponse{};
+          });
   ABSL_ASSIGN_OR_RETURN(const int port, pipe->server()->Start(0));
   return TestPeerController{
       .pipe = std::move(pipe),
@@ -401,6 +409,7 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveWholeModelEndToEnd) {
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
               .controller_address = controller->address,
+              .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_session_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
@@ -471,6 +480,7 @@ TEST(WeightSendSessionTest, PullSendFanoutServesMultipleReceivers) {
         WeightReceiveSessionOptions{
             .control_pipe = controller->pipe.get(),
             .controller_address = controller->address,
+            .publish_peer_endpoint = "127.0.0.1:19011",
         });
   };
 
@@ -806,6 +816,7 @@ TEST(WeightSendSessionTest, PullSendWaitsForDataReadyFutureBeforeServing) {
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
               .controller_address = controller->address,
+              .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
@@ -875,6 +886,7 @@ TEST(WeightSendSessionTest, PullSendFailsOnDataReadyError) {
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
               .controller_address = controller->address,
+              .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_or, IsOk());
   ASSERT_THAT((*recv_or)->Start(), IsOk());
@@ -1347,6 +1359,7 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveMultipleBundlesEndToEnd) {
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
               .controller_address = controller->address,
+              .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_session, IsOk());
 

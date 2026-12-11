@@ -18,6 +18,7 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -30,6 +31,7 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -74,10 +76,57 @@ absl::StatusOr<std::vector<std::string>> GetAvailablePeers(
                                   peer_resp.peer_endpoints().end());
 }
 
+// Publishes availability of (|uuid|, |bundle_id|) at |peer_endpoint| to
+// |controller_address| over |control_pipe|.
+absl::Status PublishBundle(ControlPipe* control_pipe,
+                           absl::string_view controller_address, uint64_t uuid,
+                           uint64_t bundle_id, absl::string_view peer_endpoint,
+                           absl::Duration timeout) {
+  ::tpu_sync::proto::PublishBundlesRequest req;
+  req.set_uuid(uuid);
+  req.add_bundle_ids(bundle_id);
+  req.set_peer_endpoint(std::string(peer_endpoint));
+  return control_pipe->client()
+      ->Call(controller_address, req, timeout)
+      .status();
+}
+
+// Builds a best-effort bundle completion callback that publishes each completed
+// bundle to |controller_address| over |control_pipe|.
+std::function<void(uint64_t)> MakePublishBundleCallback(
+    ControlPipe* control_pipe, std::string controller_address,
+    std::string publish_peer_endpoint, uint64_t uuid,
+    std::chrono::steady_clock::time_point deadline) {
+  return [control_pipe, controller_address = std::move(controller_address),
+          publish_peer_endpoint = std::move(publish_peer_endpoint), uuid,
+          deadline](uint64_t bundle_id) {
+    absl::Duration timeout = absl::ZeroDuration();
+    if (deadline != std::chrono::steady_clock::time_point::max()) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        LOG(WARNING) << "Skipping PublishBundles for uuid=" << uuid
+                     << ", bundle_id=" << bundle_id
+                     << ": session deadline exceeded";
+        return;
+      }
+      timeout = absl::FromChrono(deadline - now);
+    }
+    absl::Status status =
+        PublishBundle(control_pipe, controller_address, uuid, bundle_id,
+                      publish_peer_endpoint, timeout);
+    if (!status.ok()) {
+      LOG(WARNING) << "Failed to publish bundle_id=" << bundle_id
+                   << " for uuid=" << uuid << " at " << publish_peer_endpoint
+                   << " to " << controller_address << ": " << status;
+    }
+  };
+}
+
 // Active weight receive session that pulls model weight chunk batches across
 // one or more bundles, resolving each bundle's source peer via
-// ControlPipe::client() (GetAvailablePeersRequest) and pulling via
-// GrpcTransportClient::PullChunks().
+// ControlPipe::client() (GetAvailablePeersRequest), pulling via
+// GrpcTransportClient::PullChunks(), and publishing completed bundles via
+// PublishBundlesRequest (best-effort).
 class PullReceiveSession final : public WeightReceiveSession {
  public:
   struct PullTask {
@@ -92,9 +141,13 @@ class PullReceiveSession final : public WeightReceiveSession {
                      int max_concurrency, std::vector<PullTask> tasks,
                      BufferCountsPerBundle expected_per_bundle,
                      WeightReceiveSessionOptions options)
-      : WeightReceiveSession(uuid, std::move(expected_per_bundle),
-                             options.deadline,
-                             std::move(options.on_layer_received)),
+      : WeightReceiveSession(
+            uuid, std::move(expected_per_bundle), options.deadline,
+            std::move(options.on_layer_received),
+            MakePublishBundleCallback(options.control_pipe,
+                                      options.controller_address,
+                                      std::move(options.publish_peer_endpoint),
+                                      uuid, options.deadline)),
         client_(client),
         control_pipe_(options.control_pipe),
         controller_address_(std::move(options.controller_address)),
@@ -302,10 +355,12 @@ void WeightReceiveSession::BundleTracker::Abort(const absl::Status& status) {
 WeightReceiveSession::WeightReceiveSession(
     uint64_t uuid, BufferCountsPerBundle expected_per_bundle,
     std::chrono::steady_clock::time_point deadline,
-    OnLayerReceivedCallback on_layer_received)
+    OnLayerReceivedCallback on_layer_received,
+    OnBundleCompletedCallback on_bundle_completed)
     : uuid_(uuid),
       deadline_(deadline),
-      on_layer_received_(std::move(on_layer_received)) {
+      on_layer_received_(std::move(on_layer_received)),
+      on_bundle_completed_(std::move(on_bundle_completed)) {
   auto [promise, future] = tsl::MakePromise<>();
   done_promise_ = std::move(promise);
   done_future_ = std::move(future);
@@ -322,7 +377,15 @@ WeightReceiveSession::WeightReceiveSession(
     }
     auto tracker =
         std::make_unique<BundleTracker>(std::move(expected_per_buffer));
-    bundle_futures.push_back(tracker->GetReadyFuture());
+    tsl::Future<> bundle_done = tracker->GetReadyFuture();
+    if (on_bundle_completed_) {
+      bundle_done = bundle_done.Map([this, bundle_id]() {
+        if (!IsDraining()) {
+          on_bundle_completed_(bundle_id);
+        }
+      });
+    }
+    bundle_futures.push_back(std::move(bundle_done));
     bundles_.emplace(bundle_id, std::move(tracker));
   }
   if (!bundle_futures.empty()) {
@@ -522,6 +585,10 @@ WeightReceiveSession::CreatePullReceiveSession(
   if (options.controller_address.empty()) {
     return absl::InvalidArgumentError(
         "PullReceiveSession requires a non-empty controller_address");
+  }
+  if (options.publish_peer_endpoint.empty()) {
+    return absl::InvalidArgumentError(
+        "PullReceiveSession requires a non-empty publish_peer_endpoint");
   }
   if (!host_buffer_provider) {
     return absl::InvalidArgumentError(

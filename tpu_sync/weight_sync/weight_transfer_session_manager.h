@@ -61,9 +61,11 @@ struct WeightTransferSessionOptions {
 
   // Receive-only (kPushReceive, kPullReceive).
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
-  // Required for kPullReceive: controller address queried via the manager's
-  // ControlPipe.
+  // Required for kPullReceive: controller address queried/published via the
+  // manager's ControlPipe and local data-plane endpoint ("host:port")
+  // published via PublishBundlesRequest as each bundle completes.
   std::string controller_address;
+  std::string publish_peer_endpoint;
 };
 
 // Manages weight transfer sessions keyed by caller-provided session_id, while

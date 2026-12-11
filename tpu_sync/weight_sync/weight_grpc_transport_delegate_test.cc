@@ -239,6 +239,15 @@ TEST(WeightGrpcTransportDelegateTest, PullEndToEndWithServerAndSessions) {
             resp.add_peer_endpoints(peer_addr);
             return resp;
           });
+  (*control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+          [](const ControlContext& /*ctx*/,
+             const ::tpu_sync::proto::PublishBundlesRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+            return ::tpu_sync::proto::PublishBundlesResponse{};
+          });
   absl::StatusOr<int> control_port = (*control_pipe)->server()->Start(0);
   ASSERT_THAT(control_port, IsOkAndHolds(Gt(0)));
 
@@ -251,6 +260,7 @@ TEST(WeightGrpcTransportDelegateTest, PullEndToEndWithServerAndSessions) {
           WeightReceiveSessionOptions{
               .control_pipe = control_pipe->get(),
               .controller_address = absl::StrCat("127.0.0.1:", *control_port),
+              .publish_peer_endpoint = "127.0.0.1:19020",
           });
   ASSERT_THAT(recv_or, IsOk());
   std::shared_ptr<::tpu_raiden::TransferSession> recv_session =

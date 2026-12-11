@@ -29,6 +29,7 @@
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
@@ -52,6 +53,7 @@ using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::Gt;
 using ::testing::NotNull;
+using ::testing::UnorderedElementsAre;
 
 std::vector<WeightTransferSpec> MakeSingleBundleSpecs(
     ::tpu_sync::rpc::StartTransferRequest request, uint64_t bundle_id = 0) {
@@ -344,6 +346,9 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
   ASSERT_THAT(dst1_server.Start(0), IsOkAndHolds(Gt(0)));
   ASSERT_THAT(dst2_server.Start(0), IsOkAndHolds(Gt(0)));
 
+  absl::Mutex pub_mu;
+  std::vector<std::string> published_endpoints;
+
   GrpcTransportClient client;
   absl::StatusOr<std::unique_ptr<ControlPipe>> relay_control_pipe =
       CreateGrpcControlPipe();
@@ -359,6 +364,18 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
             ::tpu_sync::proto::GetAvailablePeersResponse resp;
             resp.add_peer_endpoints(peer_addr);
             return resp;
+          });
+  (*relay_control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+          [&pub_mu, &published_endpoints](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::PublishBundlesRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+            absl::MutexLock lock(pub_mu);
+            published_endpoints.push_back(req.peer_endpoint());
+            return ::tpu_sync::proto::PublishBundlesResponse{};
           });
   absl::StatusOr<int> relay_ctrl_port =
       (*relay_control_pipe)->server()->Start(0);
@@ -380,6 +397,18 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
             ::tpu_sync::proto::GetAvailablePeersResponse resp;
             resp.add_peer_endpoints(peer_addr);
             return resp;
+          });
+  (*dst1_control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+          [&pub_mu, &published_endpoints](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::PublishBundlesRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+            absl::MutexLock lock(pub_mu);
+            published_endpoints.push_back(req.peer_endpoint());
+            return ::tpu_sync::proto::PublishBundlesResponse{};
           });
   absl::StatusOr<int> dst1_ctrl_port = (*dst1_control_pipe)->server()->Start(0);
   ASSERT_THAT(dst1_ctrl_port, IsOkAndHolds(Gt(0)));
@@ -545,6 +574,7 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
                 return absl::OkStatus();
               },
               .controller_address = src_controller_addr,
+              .publish_peer_endpoint = relay_server.address(),
           });
   ABSL_ASSERT_OK(relay_pull_recv);
   ABSL_ASSERT_OK((*relay_pull_recv)->Start());
@@ -562,6 +592,7 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
           dst1_pull_specs,
           WeightTransferSessionOptions{
               .controller_address = relay_controller_addr,
+              .publish_peer_endpoint = dst1_server.address(),
           });
   ABSL_ASSERT_OK(dst1_pull_recv);
   ABSL_ASSERT_OK((*dst1_pull_recv)->Start());
@@ -571,6 +602,12 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
   ABSL_EXPECT_OK((*relay_pull_send)->GetDoneFuture().Await());
   ABSL_EXPECT_OK((*src_pull_send)->GetDoneFuture().Await());
   EXPECT_THAT(dst1_buf, ElementsAre(9, 8, 7, 6));
+  {
+    absl::MutexLock lock(pub_mu);
+    EXPECT_THAT(
+        published_endpoints,
+        UnorderedElementsAre(relay_server.address(), dst1_server.address()));
+  }
 
   src_server.Stop();
   relay_server.Stop();
@@ -599,6 +636,7 @@ TEST(WeightTransferSessionManagerTest,
                             WeightTransferSessionType::kPullReceive, specs,
                             WeightTransferSessionOptions{
                                 .controller_address = "127.0.0.1:9999",
+                                .publish_peer_endpoint = "127.0.0.1:19030",
                             }),
       StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(

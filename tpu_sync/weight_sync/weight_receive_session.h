@@ -44,9 +44,11 @@ struct WeightReceiveSessionOptions {
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
   // Required for pull receive: non-owning |control_pipe| (must outlive the
   // session) whose client queries |controller_address| via
-  // GetAvailablePeersRequest.
+  // GetAvailablePeersRequest and publishes |publish_peer_endpoint| via
+  // PublishBundlesRequest as each bundle completes.
   ControlPipe* control_pipe = nullptr;
   std::string controller_address;
+  std::string publish_peer_endpoint;
 };
 
 // Base class for whole-model weight receive sessions implementing
@@ -105,10 +107,12 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
  protected:
   using BufferCountsPerBundle =
       absl::flat_hash_map<uint64_t, absl::flat_hash_map<uint64_t, size_t>>;
+  using OnBundleCompletedCallback = std::function<void(uint64_t bundle_id)>;
 
   WeightReceiveSession(uint64_t uuid, BufferCountsPerBundle expected_per_bundle,
                        std::chrono::steady_clock::time_point deadline,
-                       OnLayerReceivedCallback on_layer_received = nullptr);
+                       OnLayerReceivedCallback on_layer_received = nullptr,
+                       OnBundleCompletedCallback on_bundle_completed = nullptr);
 
   // Marks the session as started; returns FailedPreconditionError if already
   // started, draining, or done. When |complete_immediately| is true, also marks
@@ -128,6 +132,7 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   const uint64_t uuid_;
   const std::chrono::steady_clock::time_point deadline_;
   OnLayerReceivedCallback on_layer_received_;
+  OnBundleCompletedCallback on_bundle_completed_;
 
   mutable absl::Mutex mu_;
   bool started_ ABSL_GUARDED_BY(mu_) = false;

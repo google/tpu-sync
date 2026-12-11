@@ -137,6 +137,7 @@ py_library(
 py_library(
     name = "raiden_controller",
     srcs = ["raiden_controller.py"],
+    type_checking = False,
     deps = [
         ":controller_service_py_pb2",
         ":raiden_service_py_pb2",
@@ -156,6 +157,7 @@ py_test(
     name = "coordination_helper_test",
     srcs = ["coordination_helper_test.py"],
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":coordination_helper",
         "@com_google_absl_py//absl/testing:absltest",

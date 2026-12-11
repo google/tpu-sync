@@ -370,4 +370,5 @@ py_library(
         "//tpu_sync/kv_cache_offload/global_registry:global_registry_server",
         "//tpu_sync/store_node:kv_cache_host_store_node_main",
     ],
+    type_checking = False,
 )

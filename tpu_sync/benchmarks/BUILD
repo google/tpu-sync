@@ -34,6 +34,7 @@ py_library(
     name = "bap_metrics",
     testonly = True,
     srcs = ["bap_metrics.py"],
+    type_checking = False,
     deps = ["@pypi//tensorflow"],
 )
 
@@ -41,6 +42,7 @@ py_library(
     name = "perf_core",
     testonly = True,
     srcs = ["perf_core.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/frameworks/jax:_tpu_raiden_jax",
@@ -55,6 +57,7 @@ py_binary(
     name = "h2d_d2h_perf_test",
     testonly = True,
     srcs = ["h2d_d2h_perf_test.py"],
+    type_checking = False,
     deps = [
         ":bap_metrics",
         ":perf_core",
@@ -68,6 +71,7 @@ py_binary(
     testonly = True,
     srcs = ["h2d_d2h_benchmark_gating.py"],
     data = [":gating_baselines"],
+    type_checking = False,
     deps = [
         ":bap_metrics",
         ":perf_core",
@@ -84,6 +88,7 @@ py_binary(
     data = [
         "//examples/microbenchmarks:h2h_benchmark_runner",
     ],
+    type_checking = False,
     deps = [
         ":bap_metrics",
         "@com_google_absl_py//absl:app",
@@ -100,6 +105,7 @@ py_binary(
         "h2h_multihost_baselines.json",
         "//examples/microbenchmarks:h2h_benchmark_runner",
     ],
+    type_checking = False,
     deps = [
         ":bap_metrics",
         "@com_google_absl_py//absl:app",

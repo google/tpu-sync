@@ -650,6 +650,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         ":_tpu_raiden_torch",
         "@com_google_absl_py//absl/testing:absltest",
@@ -671,6 +672,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         ":_torch_raw_transfer",
         "@com_google_absl_py//absl/flags",
@@ -691,6 +693,7 @@ py_test(
         "requires-ghostfish:4",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         ":_torch_raw_transfer",
         "@com_google_absl_py//absl/flags",
@@ -712,6 +715,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         "//pyglib/contrib/g3_multiprocessing",
         "//tpu_sync/api/torch:weight_synchronizer_torch_py",
@@ -746,6 +750,7 @@ py_test(
         "requires-ghostlite:8",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:raw_transfer",
         "@com_google_absl_py//absl/testing:absltest",
@@ -765,6 +770,7 @@ py_test(
         "requires-ghostfish:4",
         "requires-net:external",
     ],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/torch:raw_transfer",
         "@com_google_absl_py//absl/testing:absltest",

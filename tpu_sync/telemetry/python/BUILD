@@ -51,6 +51,7 @@ nanobind_extension(
 py_test(
     name = "telemetry_binding_test",
     srcs = ["telemetry_binding_test.py"],
+    type_checking = False,
     deps = [
         ":_telemetry_binding_test_ext",
         "//third_party/py/portpicker",

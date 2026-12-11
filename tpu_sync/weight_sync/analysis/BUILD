@@ -19,12 +19,14 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "roofline_model",
     srcs = ["roofline_model.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
 )
 
 py_library(
     name = "sharding_parser",
     srcs = ["sharding_parser.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":roofline_model",
@@ -34,6 +36,7 @@ py_library(
 py_test(
     name = "roofline_model_test",
     srcs = ["roofline_model_test.py"],
+    type_checking = False,
     deps = [
         ":roofline_model",
         ":sharding_parser",
@@ -44,6 +47,7 @@ py_test(
 py_binary(
     name = "roofline_cli",
     srcs = ["roofline_cli.py"],
+    type_checking = False,
     deps = [
         ":roofline_model",
         "@com_google_absl_py//absl:app",

@@ -25,6 +25,7 @@ py_test(
     tags = [
         "manual",
     ],
+    type_checking = False,
     deps = [
         "//pyglib:resources",
         "@com_google_absl_py//absl/testing:absltest",
@@ -45,6 +46,7 @@ py_test(
     tags = [
         "manual",
     ],
+    type_checking = False,
     deps = [
         "@com_google_absl_py//absl:app",
         "@com_google_absl_py//absl/flags",
@@ -62,6 +64,7 @@ py_test(
     name = "weight_synchronizer_test",
     srcs = ["weight_synchronizer_test.py"],
     tags = [],
+    type_checking = False,
     deps = [
         "//tpu_sync/api/jax:weight_synchronizer_jax_py",
         "//tpu_sync/common/control_pipe:control_pipe_client",

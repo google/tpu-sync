@@ -20,6 +20,7 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "nd_slice_math",
     srcs = ["nd_slice_math.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = ["//tpu_sync/rpc:raiden_service_py_pb2"],
 )
@@ -27,6 +28,7 @@ py_library(
 py_test(
     name = "nd_slice_math_test",
     srcs = ["nd_slice_math_test.py"],
+    type_checking = False,
     deps = [
         ":nd_slice_math",
         "//tpu_sync/rpc:raiden_controller",
@@ -745,6 +747,7 @@ cc_library(
 py_library(
     name = "kv_cache_controller",
     srcs = ["kv_cache_controller.py"],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tpu_sync/rpc:raiden_controller",

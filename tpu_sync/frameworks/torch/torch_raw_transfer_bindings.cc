@@ -93,6 +93,23 @@ void BindTorchRawTransfer(nb::module_& m) {
       .def_prop_ro("data_ptr", &RawHostBuffer::DataPtr)
       .def_prop_ro("is_pjrt_backed", &RawHostBuffer::IsPjRtBacked);
 
+  nb::class_<PinnedHostView>(m, "PinnedHostView")
+      .def(nb::init<const at::Tensor&>(), nb::arg("tpu_tensor"),
+           nb::call_guard<nb::gil_scoped_release>())
+      .def_prop_ro("data_ptr", &PinnedHostView::DataPtr)
+      .def_prop_ro("size_bytes", &PinnedHostView::SizeBytes)
+      .def_prop_ro("layout", &PinnedHostView::Layout)
+      .def_prop_ro("minor_to_major", &PinnedHostView::MinorToMajor)
+      .def_prop_ro("tiles", &PinnedHostView::Tiles)
+      .def_prop_ro("is_closed", &PinnedHostView::IsClosed)
+      .def("close", &PinnedHostView::Close)
+      .def(
+          "__enter__",
+          [](PinnedHostView& self) -> PinnedHostView& { return self; },
+          nb::rv_policy::reference)
+      .def("__exit__", [](PinnedHostView& self, nb::object, nb::object,
+                          nb::object) { self.Close(); });
+
   auto future_cls =
       nb::class_<PjRtCopyFuture>(m, "PjRtCopyFuture")
           .def("Await",

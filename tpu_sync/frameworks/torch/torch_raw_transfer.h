@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
@@ -44,6 +45,36 @@ class RawHostBuffer {
   void* data_ptr_ = nullptr;
   std::unique_ptr<xla::PjRtBuffer> pjrt_buffer_;
   c10::DataPtr data_;
+};
+
+class PinnedHostView {
+ public:
+  explicit PinnedHostView(const at::Tensor& tpu_tensor);
+  ~PinnedHostView() = default;
+
+  PinnedHostView(const PinnedHostView&) = delete;
+  PinnedHostView& operator=(const PinnedHostView&) = delete;
+  PinnedHostView(PinnedHostView&&) = default;
+  PinnedHostView& operator=(PinnedHostView&&) = default;
+
+  uintptr_t DataPtr() const;
+  size_t SizeBytes() const;
+  const std::string& Layout() const;
+  const std::vector<int64_t>& MinorToMajor() const;
+  const std::vector<std::vector<int64_t>>& Tiles() const;
+  bool IsClosed() const;
+  void Close();
+
+ private:
+  uintptr_t data_ptr_ = 0;
+  size_t size_bytes_ = 0;
+  std::string layout_;
+  std::vector<int64_t> minor_to_major_;
+  std::vector<std::vector<int64_t>> tiles_;
+  bool closed_ = false;
+  // Destroy `buffer_` before `buffer_ref_` (matches PreparedTorchRawTransfer).
+  std::optional<torch_tpu::TensorBufferHandle> buffer_ref_;
+  RaidenBufferHandle buffer_;
 };
 
 class PreparedTorchRawTransfer

@@ -251,8 +251,29 @@ struct RaidenBufferHandle {
     if (common_raw_buffer) {
       return common_raw_buffer->GetHostPointer();
     }
+    if (c_hold && c_raw_buffer) {
+      const PJRT_RawBuffer_Extension* extension = c_hold->extension;
+      if (extension == nullptr ||
+          extension->base.struct_size < PJRT_RawBuffer_Extension_STRUCT_SIZE ||
+          extension->PJRT_RawBuffer_GetHostPointer == nullptr) {
+        throw std::runtime_error(
+            "PJRT RawBuffer extension does not support GetHostPointer");
+      }
+      PJRT_RawBuffer_GetHostPointer_Args args{};
+      args.struct_size = PJRT_RawBuffer_GetHostPointer_Args_STRUCT_SIZE;
+      args.extension_start = nullptr;
+      args.buffer = c_raw_buffer;
+      args.host_pointer = nullptr;
+      PJRT_Error* err = extension->PJRT_RawBuffer_GetHostPointer(&args);
+      if (err != nullptr) {
+        absl::Status status = PjrtErrorToStatusLocal(c_hold->c_api, err);
+        throw std::runtime_error(absl::StrCat(
+            "PJRT_RawBuffer_GetHostPointer failed: ", status.message()));
+      }
+      return args.host_pointer;
+    }
     throw std::runtime_error(
-        "GetHostPointer not implemented for legacy C-API buffer handle");
+        "GetHostPointer called on an empty RaidenBufferHandle");
   }
 
   xla::Future<> CopyRawHostToDevice(const void* src, int64_t device_offset,

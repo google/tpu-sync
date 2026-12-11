@@ -20,22 +20,26 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "run_in_tpu_env",
     srcs = ["run_in_tpu_env.py"],
+    type_checking = False,
 )
 
 py_test(
     name = "run_in_tpu_env_test",
     srcs = ["run_in_tpu_env_test.py"],
+    type_checking = False,
     deps = [":run_in_tpu_env"],
 )
 
 py_library(
     name = "pack_jax_wheel",
     srcs = ["pack_jax_wheel.py"],
+    type_checking = False,
 )
 
 py_test(
     name = "pack_jax_wheel_test",
     srcs = ["pack_jax_wheel_test.py"],
+    type_checking = False,
     deps = [":pack_jax_wheel"],
 )
 

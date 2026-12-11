@@ -22,16 +22,19 @@ package(default_visibility = ["//visibility:public"])
 py_library(
     name = "golden_commit_lib",
     srcs = ["golden_commit.py"],
+    type_checking = False,
 )
 
 py_binary(
     name = "golden_commit",
     srcs = ["golden_commit.py"],
+    type_checking = False,
     deps = [":golden_commit_lib"],
 )
 
 py_test(
     name = "golden_commit_test",
     srcs = ["golden_commit_test.py"],
+    type_checking = False,
     deps = [":golden_commit_lib"],
 )

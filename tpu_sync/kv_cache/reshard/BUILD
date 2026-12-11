@@ -245,6 +245,38 @@ cc_test(
 )
 
 cc_test(
+    name = "reshard_staging_deadlock_test",
+    size = "medium",
+    srcs = ["reshard_staging_deadlock_test.cc"],
+    copts = RESHARD_COPTS,
+    features = ["-use_header_modules"],
+    linkstatic = True,
+    deps = [
+        ":declaration_types",
+        ":reshard_coordinator",
+        ":reshard_service",
+        "//tpu_sync/common:raiden_id",
+        "//tpu_sync/common/control_pipe:control_pipe_interfaces",
+        "//tpu_sync/common/control_pipe:control_pipe_types",
+        "//tpu_sync/kv_cache:kv_cache_manager_base",
+        "//tpu_sync/kv_cache:pool_layout",
+        "//tpu_sync/proto:control_pipe_cc_proto",
+        "//tpu_sync/rpc:controller_service_cc_proto",
+        "//tpu_sync/rpc:raiden_service_cc_proto",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "reshard_control_pipe_test",
     srcs = ["reshard_control_pipe_test.cc"],
     copts = RESHARD_COPTS,

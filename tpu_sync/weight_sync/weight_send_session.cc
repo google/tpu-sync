@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <tuple>
@@ -694,7 +695,7 @@ tsl::Future<> WeightSendSession::GetDataReadyFuture(
 
 absl::optional<std::shared_ptr<const ::tpu_raiden::TransferPlan>>
 WeightSendSession::plan() const {
-  return absl::nullopt;
+  return std::nullopt;
 }
 
 std::chrono::steady_clock::time_point WeightSendSession::deadline() const {
@@ -787,6 +788,16 @@ WeightSendSession::CreatePushSendSession(
           total_chunk_items));
     }
   }
+
+  // Order push tasks by buffer_id (layer_idx) first so all source shards of an
+  // earlier layer are dispatched before workers block on a later layer's
+  // staging readiness future during layer-pipelined transfers.
+  std::stable_sort(
+      tasks.begin(), tasks.end(),
+      [](const PushSendSession::PushTask& a,
+         const PushSendSession::PushTask& b) {
+        return a.request.buffer_id < b.request.buffer_id;
+      });
 
   return std::make_shared<PushSendSession>(client, parsed.uuid, max_concurrency,
                                            std::move(tasks),

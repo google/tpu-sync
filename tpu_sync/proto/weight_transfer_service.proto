@@ -43,6 +43,18 @@ message StartWeightTransferRequest {
 
 message StartWeightTransferResponse {}
 
+// Coordinator -> Trainer/Sampler: waits for all transfer sessions of |uuid| on
+// this host to reach a terminal state or until timeout_ms elapses.
+message WaitWeightTransferRequest {
+  // Cluster-wide transfer uuid matching StartWeightTransferRequest.uuid.
+  uint64 uuid = 1;
+  // Maximum wait duration in milliseconds; 0 waits up to the RPC deadline (or
+  // server maximum wait duration) until completion or engine shutdown.
+  int64 timeout_ms = 2;
+}
+
+message WaitWeightTransferResponse {}
+
 // Trainer / Relay Sampler -> Registry Host: publishes ready bundles.
 message PublishBundlesRequest {
   uint64 uuid = 1;

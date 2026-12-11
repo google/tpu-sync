@@ -15,6 +15,7 @@
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
@@ -33,8 +35,11 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
@@ -61,6 +66,9 @@ constexpr int kMaxPort = 65535;
 constexpr size_t kMaxControlPayloadBytes = 100 * 1024 * 1024;
 constexpr int kMaxBundleIdsPerRequest = 65536;
 constexpr size_t kMaxEndpointLength = 1024;
+// Hard upper bound on a single WaitWeightTransfer wait duration even when no
+// finite request timeout or ControlPipe deadline is present.
+constexpr absl::Duration kMaxWaitDuration = absl::Minutes(10);
 
 ControlPipeConfig ResolveControlPipeConfig(
     const std::optional<ControlPipeConfig>& override_config) {
@@ -292,6 +300,7 @@ void WeightTransferEngine::RegisterControlHandlers() {
       ResolveControlPipeConfig(options_.control_pipe_config);
   const size_t max_payload_bytes =
       std::min(kMaxControlPayloadBytes, resolved_config.max_frame_bytes);
+  const absl::Duration default_rpc_timeout = resolved_config.default_timeout;
   absl::MutexLock lock(mu_);
   ControlDispatcher& dispatcher = control_pipe_->server()->dispatcher();
   WeightBundleRegistry* bundle_registry = bundle_registry_.get();
@@ -309,6 +318,45 @@ void WeightTransferEngine::RegisterControlHandlers() {
               [](const ControlContext& /*ctx*/,
                  const ::tpu_sync::proto::StartWeightTransferRequest& req) {
                 return ValidateStartRequest(req);
+              }));
+
+  dispatcher.RegisterHandler<::tpu_sync::proto::WaitWeightTransferRequest>(
+      [this, default_rpc_timeout](
+          const ControlContext& ctx,
+          const ::tpu_sync::proto::WaitWeightTransferRequest& req)
+          -> absl::StatusOr<::tpu_sync::proto::WaitWeightTransferResponse> {
+        absl::Time rpc_deadline = ctx.deadline;
+        if (rpc_deadline == absl::InfiniteFuture() &&
+            ctx.backend_type != ControlPipeBackendType::kGrpc &&
+            default_rpc_timeout > absl::ZeroDuration() &&
+            default_rpc_timeout < absl::InfiniteDuration()) {
+          rpc_deadline = absl::Now() + default_rpc_timeout;
+        }
+        ABSL_RETURN_IF_ERROR(
+            WaitTransfer(req.uuid(), req.timeout_ms(), rpc_deadline));
+        return ::tpu_sync::proto::WaitWeightTransferResponse{};
+      },
+      HandlerOptions<::tpu_sync::proto::WaitWeightTransferRequest>()
+          .WithMaxPayloadBytes(max_payload_bytes)
+          .WithValidator(
+              [](const ControlContext& /*ctx*/,
+                 const ::tpu_sync::proto::WaitWeightTransferRequest& req)
+                  -> absl::Status {
+                if (req.uuid() == 0 ||
+                    req.uuid() > static_cast<uint64_t>(
+                                     std::numeric_limits<int64_t>::max())) {
+                  return absl::InvalidArgumentError(absl::StrCat(
+                      "WaitWeightTransferRequest uuid must be in [1, ",
+                      std::numeric_limits<int64_t>::max(), "], got ",
+                      req.uuid()));
+                }
+                if (req.timeout_ms() < 0) {
+                  return absl::InvalidArgumentError(absl::StrCat(
+                      "WaitWeightTransferRequest timeout_ms must be "
+                      "non-negative, got ",
+                      req.timeout_ms()));
+                }
+                return absl::OkStatus();
               }));
 
   dispatcher.RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
@@ -449,11 +497,129 @@ absl::Status WeightTransferEngine::StartTransfer(
 
 tsl::Future<> WeightTransferEngine::GetTransferDoneFuture(uint64_t uuid) const {
   absl::MutexLock lock(mu_);
-  if (session_manager_ == nullptr) {
-    return tsl::Future<>(absl::NotFoundError(
-        absl::StrCat("No tracked weight transfer for uuid=", uuid)));
+  if (state_ == State::kStopped || session_manager_ == nullptr) {
+    return tsl::Future<>(
+        absl::CancelledError("WeightTransferEngine shut down"));
   }
   return session_manager_->GetTransferDoneFuture(uuid);
+}
+
+absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
+                                                int64_t timeout_ms,
+                                                absl::Time rpc_deadline) {
+  if (uuid == 0 ||
+      uuid > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("WaitWeightTransferRequest uuid must be in [1, ",
+                     std::numeric_limits<int64_t>::max(), "], got ", uuid));
+  }
+  if (timeout_ms < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "WaitWeightTransferRequest timeout_ms must be non-negative, got ",
+        timeout_ms));
+  }
+  tsl::Future<> done_future = GetTransferDoneFuture(uuid);
+  if (done_future.IsReady()) {
+    return done_future.Await();
+  }
+
+  size_t current_waiters = active_waiters_.load(std::memory_order_relaxed);
+  while (true) {
+    if (current_waiters >= max_concurrent_waiters_) {
+      return absl::ResourceExhaustedError(absl::StrCat(
+          "Too many concurrent WaitWeightTransfer requests (limit=",
+          max_concurrent_waiters_, ")"));
+    }
+    if (active_waiters_.compare_exchange_weak(
+            current_waiters, current_waiters + 1, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      break;
+    }
+  }
+  struct WaiterGuard {
+    std::atomic<size_t>* active_waiters;
+    ~WaiterGuard() {
+      active_waiters->fetch_sub(1, std::memory_order_acq_rel);
+    }
+  } waiter_guard{&active_waiters_};
+
+  struct WaitState {
+    absl::Mutex mu;
+    bool done ABSL_GUARDED_BY(mu) = false;
+    absl::Status status ABSL_GUARDED_BY(mu);
+
+    void Complete(absl::Status s) {
+      absl::MutexLock lock(mu);
+      if (!done) {
+        status = std::move(s);
+        done = true;
+      }
+    }
+
+    bool IsDone() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) { return done; }
+  };
+  auto state = std::make_shared<WaitState>();
+
+  absl::StatusOr<CancelScope::Registration> cancel_reg =
+      shutdown_scope_.OnCancel([state]() {
+        state->Complete(absl::CancelledError("WeightTransferEngine shut down"));
+      });
+  if (!cancel_reg.ok()) {
+    if (done_future.IsReady()) {
+      return done_future.Await();
+    }
+    return absl::CancelledError("WeightTransferEngine shut down");
+  }
+
+  done_future.OnReady(
+      [state](const absl::Status& status) { state->Complete(status); });
+
+  absl::Status result;
+  bool completed = false;
+  enum class TimeoutSource { kRequestTimeout, kRpcDeadline, kMaxDuration };
+  TimeoutSource timeout_source = TimeoutSource::kMaxDuration;
+  {
+    absl::MutexLock lock(state->mu);
+    const absl::Condition cond(state.get(), &WaitState::IsDone);
+    const absl::Time now = absl::Now();
+    const absl::Time max_deadline = now + kMaxWaitDuration;
+    absl::Time effective_deadline = max_deadline;
+    if (rpc_deadline <= effective_deadline) {
+      effective_deadline = rpc_deadline;
+      timeout_source = TimeoutSource::kRpcDeadline;
+    }
+    if (timeout_ms > 0 &&
+        absl::Milliseconds(timeout_ms) <= kMaxWaitDuration) {
+      const absl::Time request_deadline =
+          now + absl::Milliseconds(timeout_ms);
+      if (request_deadline <= effective_deadline) {
+        effective_deadline = request_deadline;
+        timeout_source = TimeoutSource::kRequestTimeout;
+      }
+    }
+    completed = state->mu.AwaitWithDeadline(cond, effective_deadline);
+    if (completed) {
+      result = state->status;
+    }
+  }
+  // cancel_reg is destroyed after state->mu is released so ~Registration()
+  // cannot deadlock with a concurrent Shutdown() running the cancel callback.
+  if (!completed) {
+    if (timeout_source == TimeoutSource::kRpcDeadline) {
+      return absl::DeadlineExceededError(absl::StrCat(
+          "Timed out waiting for weight transfer uuid=", uuid,
+          " (RPC deadline exceeded)"));
+    }
+    if (timeout_source == TimeoutSource::kMaxDuration) {
+      return absl::DeadlineExceededError(absl::StrCat(
+          "Timed out waiting for weight transfer uuid=", uuid,
+          " (max wait duration exceeded)"));
+    }
+    return absl::DeadlineExceededError(absl::StrCat(
+        "Timed out waiting for weight transfer uuid=", uuid, " after ",
+        timeout_ms, "ms"));
+  }
+  return result;
 }
 
 absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {
@@ -500,23 +666,27 @@ void WeightTransferEngine::Shutdown() {
     transport_client = std::move(transport_client_);
   }
 
-  // 1. Stop control-plane ingress and drain in-flight RPC handlers while
+  // 1. Cancel any blocking WaitTransfer calls before stopping control-plane
+  //    ingress so control_pipe->server()->Stop() cannot deadlock waiting for
+  //    in-flight WaitWeightTransfer RPC handlers to unwind.
+  shutdown_scope_.Cancel();
+  // 2. Stop control-plane ingress and drain in-flight RPC handlers while
   //    keeping the outbound ControlPipe client and all engine components alive.
   control_pipe->server()->Stop();
-  // 2. Fail pending staging readiness futures so any active send worker or
+  // 3. Fail pending staging readiness futures so any active send worker or
   //    suspended pull RPC wakes immediately before session/server teardown.
   host_staging_
       ->FailPending(absl::CancelledError("WeightTransferEngine shut down"))
       .IgnoreError();
-  // 3. Cancel and drain active sessions while data transport and outbound
+  // 4. Cancel and drain active sessions while data transport and outbound
   //    ControlPipe client remain alive.
   session_manager.reset();
-  // 4. Stop inbound data transport ingress and await active RPCs before
+  // 5. Stop inbound data transport ingress and await active RPCs before
   //    destroying the delegate.
   if (transport_server != nullptr) {
     transport_server->Stop();
   }
-  // 5. Clear registry and destroy remaining components in reverse order.
+  // 6. Clear registry and destroy remaining components in reverse order.
   bundle_registry->Clear();
   control_pipe.reset();
   bundle_registry.reset();

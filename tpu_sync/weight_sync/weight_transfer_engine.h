@@ -15,6 +15,8 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_ENGINE_H_
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_ENGINE_H_
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -25,7 +27,9 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
@@ -100,9 +104,10 @@ class WeightTransferEngine {
   // their bound ports.
   absl::StatusOr<BoundPorts> Start();
 
-  // Idempotently stops control-plane ingress, fails pending staging readiness
-  // futures, cancels active sessions, stops data transport ingress, clears the
-  // registry, and destroys owned components in reverse dependency order.
+  // Idempotently cancels blocking WaitTransfer calls, stops control-plane
+  // ingress, fails pending staging readiness futures, cancels active sessions,
+  // stops data transport ingress, clears the registry, and destroys owned
+  // components in reverse dependency order.
   void Shutdown();
 
  private:
@@ -122,9 +127,12 @@ class WeightTransferEngine {
   void RegisterControlHandlers();
   absl::Status StartTransfer(
       const ::tpu_sync::proto::StartWeightTransferRequest& request);
+  absl::Status WaitTransfer(uint64_t uuid, int64_t timeout_ms = 0,
+                            absl::Time rpc_deadline = absl::InfiniteFuture());
   // Returns the completion future covering all sessions of |uuid| on this
-  // engine (or its archived terminal status if evicted by a newer transfer), or
-  // an immediately ready future with NotFoundError if unknown or evicted.
+  // engine (or its archived terminal status if evicted by a newer transfer),
+  // CancelledError if the engine has shut down, or an immediately ready future
+  // with NotFoundError if unknown or evicted.
   tsl::Future<> GetTransferDoneFuture(uint64_t uuid) const;
 
   const Options options_;
@@ -133,6 +141,14 @@ class WeightTransferEngine {
   // Thread-safe plan cache with no teardown dependencies; outlives RPC handlers
   // until destruction so StartTransfer can invoke plan_provider outside mu_.
   TransferPlanCache plan_cache_;
+  // Cancelled in Shutdown() before stopping control-plane ingress so in-flight
+  // blocking WaitTransfer RPC handlers unwind without deadlocking Stop().
+  CancelScope shutdown_scope_;
+  // Bounds concurrent blocking WaitTransfer calls to prevent handler thread
+  // exhaustion under stalled sessions or repeated client retries.
+  static constexpr size_t kDefaultMaxConcurrentWaiters = 64;
+  size_t max_concurrent_waiters_ = kDefaultMaxConcurrentWaiters;
+  std::atomic<size_t> active_waiters_{0};
 
   // Explicit reverse-order teardown runs in Shutdown().
   mutable absl::Mutex mu_;

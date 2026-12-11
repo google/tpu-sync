@@ -106,6 +106,19 @@ class BlockTransport final {
     return peregrine_adapter_ == nullptr ? 0 : peregrine_adapter_->local_port();
   }
 
+  // Registers or unregisters a contiguous host buffer with the Peregrine
+  // transport (no-op when the Peregrine transport is not running).
+  absl::Status RegisterMemory(void* addr, size_t length) {
+    return peregrine_adapter_ == nullptr
+               ? absl::OkStatus()
+               : peregrine_adapter_->RegisterMemory(addr, length);
+  }
+  absl::Status UnregisterMemory(const void* addr) {
+    return peregrine_adapter_ == nullptr
+               ? absl::OkStatus()
+               : peregrine_adapter_->UnregisterMemory(addr);
+  }
+
   // Closes the idle pooled connections to `peer` (lib::ConnPool::CloseIdle).
   // In-flight streams keep their sockets; the next push to `peer` dials
   // afresh. Returns how many connections were closed.

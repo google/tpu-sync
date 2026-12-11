@@ -14,6 +14,7 @@
 
 #include "tpu_sync/core/raiden_manager_base.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -137,9 +138,122 @@ void RaidenManagerBase::StopTransportServer() {
     absl::MutexLock lock(server_init_mu_);
     server = std::move(server_);
   }
+  std::vector<const void*> registered_addrs;
+  {
+    // Wait for any in-progress Register/UnregisterStagingHostBuffers() before
+    // destroying `server` below; `server_init_mu_` is already released so
+    // transport callbacks cannot ABBA deadlock.
+    absl::MutexLock lock(host_buffers_reg_mu_);
+    registered_addrs = std::move(registered_host_buffers_);
+    registered_host_buffers_.clear();
+  }
+  if (server != nullptr) {
+    // Teardown cannot return errors; log warnings on failure, and destroying
+    // `server` below joins engines and unpins any remaining MRs.
+    // TODO(b/574258832): Quiesce/drain in-flight RDMA sends before
+    // unregistering MRs on teardown.
+    for (auto it = registered_addrs.rbegin(); it != registered_addrs.rend();
+         ++it) {
+      if (absl::Status status = server->UnregisterMemory(*it); !status.ok()) {
+        LOG(WARNING) << "Failed to unregister staging host buffer at " << *it
+                     << " during teardown: " << status;
+      }
+    }
+  }
   // ~BlockTransport joins the transport's threads, whose receive callbacks may
   // take server_init_mu_; destroy it unlocked.
   server.reset();
+}
+
+// Registers each unique allocated `layers_` buffer with Peregrine, rolling back
+// only newly registered buffers if any registration fails. Releases
+// `server_init_mu_` before calling into `server` so transport callbacks that
+// acquire `server_init_mu_` cannot ABBA deadlock.
+absl::Status RaidenManagerBase::RegisterStagingHostBuffers() {
+  absl::MutexLock reg_lock(host_buffers_reg_mu_);
+  tpu_raiden::transport::BlockTransport* server = nullptr;
+  {
+    absl::MutexLock server_lock(server_init_mu_);
+    server = server_.get();
+  }
+  // No-op when no transport server is running or only the default socket
+  // transport is active (Peregrine disabled); callers invoke this
+  // unconditionally during init, mirror growth, and pointer rebinding.
+  if (server == nullptr || server->peregrine_local_port() == 0) {
+    return absl::OkStatus();
+  }
+  // Collect unique `(host_ptr, max_host_size)` pairs across `layers_` in
+  // deterministic layer/shard order before registering, so if multiple shards
+  // share a base pointer with different sizes the largest span is registered.
+  std::vector<std::pair<const uint8_t*, size_t>> to_register;
+  for (size_t l = 0; l < layers_.size(); ++l) {
+    for (const ShardBufferInfoBase& shard : layers_[l].shards) {
+      if (shard.host_ptr == nullptr || shard.host_size == 0 ||
+          absl::c_linear_search(registered_host_buffers_, shard.host_ptr)) {
+        continue;
+      }
+      auto existing =
+          absl::c_find_if(to_register, [&](const auto& entry) {
+            return entry.first == shard.host_ptr;
+          });
+      if (existing != to_register.end()) {
+        existing->second = std::max(existing->second, shard.host_size);
+      } else {
+        to_register.emplace_back(shard.host_ptr, shard.host_size);
+      }
+    }
+  }
+  const size_t initial_count = registered_host_buffers_.size();
+  for (const auto& [host_ptr, host_size] : to_register) {
+    absl::Status status =
+        server->RegisterMemory(const_cast<uint8_t*>(host_ptr), host_size);
+    if (!status.ok()) {
+      // Roll back only the buffers newly registered by this call.
+      while (registered_host_buffers_.size() > initial_count) {
+        const void* addr = registered_host_buffers_.back();
+        if (absl::Status unreg = server->UnregisterMemory(addr); !unreg.ok()) {
+          LOG(WARNING) << "Failed to roll back staging host buffer at " << addr
+                       << ": " << unreg;
+          break;
+        }
+        registered_host_buffers_.pop_back();
+      }
+      return status;
+    }
+    registered_host_buffers_.push_back(host_ptr);
+  }
+  return absl::OkStatus();
+}
+
+// Unregisters tracked buffers from the back (O(1) `pop_back()`), removing each
+// only after `UnregisterMemory()` succeeds. Returns on the first error with all
+// still-registered buffers kept for retry; already-unregistered buffers stay
+// valid host RAM and are not re-pinned (retry unregistration once drained, or
+// call `RegisterStagingHostBuffers()` to re-pin). Releases `server_init_mu_`
+// before calling into `server` to avoid ABBA deadlock with transport callbacks.
+absl::Status RaidenManagerBase::UnregisterStagingHostBuffers() {
+  absl::MutexLock reg_lock(host_buffers_reg_mu_);
+  tpu_raiden::transport::BlockTransport* server = nullptr;
+  {
+    absl::MutexLock server_lock(server_init_mu_);
+    server = server_.get();
+  }
+  // Transport already stopped (e.g., repeated `StopTransportServer()`): no
+  // live transport or MRs remain.
+  if (server == nullptr) {
+    registered_host_buffers_.clear();
+    return absl::OkStatus();
+  }
+  while (!registered_host_buffers_.empty()) {
+    const void* addr = registered_host_buffers_.back();
+    if (absl::Status status = server->UnregisterMemory(addr); !status.ok()) {
+      LOG(WARNING) << "Failed to unregister staging host buffer at " << addr
+                   << ": " << status;
+      return status;
+    }
+    registered_host_buffers_.pop_back();
+  }
+  return absl::OkStatus();
 }
 
 grpc::Service* RaidenManagerBase::peregrine_control_service() {
@@ -395,6 +509,15 @@ absl::StatusOr<absl::Span<uint8_t>> RaidenManagerBase::GetHostBuffer(
 void RaidenManagerBase::SetExternalHostPointers(
     const std::vector<const uint8_t*>& host_ptrs,
     const std::vector<size_t>& host_sizes) {
+  // Unregister before overwriting `host_ptr`/`host_size` so old MRs are not
+  // leaked, freed-and-reused virtual addresses do not collide with stale
+  // registrations, and rebinding the same pointer with a new size re-registers.
+  // Fail fast if any MR still has an in-flight RDMA send (transport returns
+  // `FailedPreconditionError`) instead of replacing live DMA buffers.
+  // TODO(b/574258832): Return `absl::Status` from `SetExternalHostPointers()`
+  // instead of `CHECK_OK` so callers can handle transient registration /
+  // unregistration failures.
+  CHECK_OK(UnregisterStagingHostBuffers());
   size_t idx = 0;
   for (size_t l = 0; l < layers_.size(); ++l) {
     for (size_t sh = 0; sh < layers_[l].shards.size(); ++sh) {
@@ -407,6 +530,7 @@ void RaidenManagerBase::SetExternalHostPointers(
       }
     }
   }
+  CHECK_OK(RegisterStagingHostBuffers());
 }
 
 absl::StatusOr<std::vector<int>> RaidenManagerBase::H2hWriteDirect(

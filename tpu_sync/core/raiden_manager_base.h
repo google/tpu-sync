@@ -256,6 +256,15 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   tpu_raiden::transport::BlockTransport* InitTransportServer(
       std::vector<HostNicAddress> host_nics = {});
 
+  // Registers or unregisters all allocated `layers_` host staging buffers
+  // (`host_ptr != nullptr && host_size > 0`) with `server_` when Peregrine is
+  // active, so RDMA transports can pin them for zero-copy transfers.
+  absl::Status RegisterStagingHostBuffers();
+  // Returns non-OK (e.g., `FailedPrecondition` while an RDMA send is in flight)
+  // and keeps any still-registered addresses tracked so callers do not free or
+  // rebind live DMA memory.
+  absl::Status UnregisterStagingHostBuffers();
+
   // Protects `server_` transitions in InitTransportServer() and
   // StopTransportServer() and the teardown-safe accessors below.
   //
@@ -281,6 +290,19 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   // because the running-transport accessors read it unlocked by contract.
   mutable absl::Mutex server_init_mu_;
   std::unique_ptr<tpu_raiden::transport::BlockTransport> server_;
+  // Serializes staging host buffer registration/unregistration and guards
+  // `registered_host_buffers_`. Never acquired by transport callbacks (unlike
+  // `server_init_mu_`), so holding it across blocking transport registration
+  // calls cannot ABBA deadlock with engine callback threads.
+  // Lock order: `host_buffers_reg_mu_` -> `server_init_mu_` (brief pointer
+  // snapshot only; `server_init_mu_` is never held across transport calls).
+  absl::Mutex host_buffers_reg_mu_;
+  // Base addresses of `layers_` host staging slabs currently registered with
+  // `server_`. Tracked here to deduplicate shared shard pointers and pass the
+  // exact base pointers to `UnregisterMemory()` on rebind, reallocation,
+  // rollback, or teardown.
+  std::vector<const void*> registered_host_buffers_
+      ABSL_GUARDED_BY(host_buffers_reg_mu_);
 
   StagingArena layers_;
 

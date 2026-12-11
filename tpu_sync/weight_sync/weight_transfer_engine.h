@@ -15,16 +15,21 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_ENGINE_H_
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_ENGINE_H_
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
@@ -46,6 +51,13 @@ class WeightTransferEngine {
     int control_port = 0;
   };
 
+  // Lazy provider invoked by TransferPlanCache::GetOrCompute on a plan_id cache
+  // miss (runs under TransferPlanCache's lock without holding the engine lock).
+  // Must not re-enter WeightTransferEngine.
+  using PlanProvider =
+      std::function<absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>(
+          uint64_t plan_id)>;
+
   struct Options {
     // Data plane.
     // Port to bind the data transport server on; 0 selects an ephemeral port.
@@ -60,6 +72,12 @@ class WeightTransferEngine {
     // Optional ControlPipeConfig override; when unset, defaults to gRPC without
     // legacy framing.
     std::optional<ControlPipeConfig> control_pipe_config;
+
+    // Transfer planning.
+    // Optional provider used to lazily populate TransferPlanCache via
+    // GetOrCompute(plan_id, ...). When unset, StartWeightTransfer RPCs fail
+    // with FailedPreconditionError.
+    PlanProvider plan_provider;
   };
 
   // Creates an engine backed by non-null |host_staging|.
@@ -88,6 +106,8 @@ class WeightTransferEngine {
   void Shutdown();
 
  private:
+  friend class WeightTransferEngineTestPeer;
+
   enum class State {
     kCreated,
     kStarted,
@@ -99,13 +119,25 @@ class WeightTransferEngine {
       absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
       absl_nonnull std::unique_ptr<ControlPipe> control_pipe);
 
+  void RegisterControlHandlers();
+  absl::Status StartTransfer(
+      const ::tpu_sync::proto::StartWeightTransferRequest& request);
+  // Returns the completion future covering all sessions of |uuid| on this
+  // engine (or its archived terminal status if evicted by a newer transfer), or
+  // an immediately ready future with NotFoundError if unknown or evicted.
+  tsl::Future<> GetTransferDoneFuture(uint64_t uuid) const;
+
   const Options options_;
   // Outlives all transport, session, and control-plane components.
   const std::shared_ptr<HostStagingStore> host_staging_;
+  // Thread-safe plan cache with no teardown dependencies; outlives RPC handlers
+  // until destruction so StartTransfer can invoke plan_provider outside mu_.
+  TransferPlanCache plan_cache_;
 
   // Explicit reverse-order teardown runs in Shutdown().
   mutable absl::Mutex mu_;
   State state_ ABSL_GUARDED_BY(mu_) = State::kCreated;
+  uint64_t next_session_id_ ABSL_GUARDED_BY(mu_) = 1;
 
   // Data plane.
   // TODO(justinlu): Unify transport_client_, transport_delegate_, and
@@ -124,7 +156,6 @@ class WeightTransferEngine {
   // Host state & sessions.
   // Non-null until Shutdown() moves owned components out for teardown.
   std::unique_ptr<WeightBundleRegistry> bundle_registry_ ABSL_GUARDED_BY(mu_);
-  std::unique_ptr<TransferPlanCache> plan_cache_ ABSL_GUARDED_BY(mu_);
   std::unique_ptr<WeightTransferSessionManager> session_manager_
       ABSL_GUARDED_BY(mu_);
 };

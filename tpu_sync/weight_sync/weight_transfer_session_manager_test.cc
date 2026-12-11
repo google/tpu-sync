@@ -809,5 +809,121 @@ TEST(WeightTransferSessionManagerTest,
   ABSL_EXPECT_OK(reentrant_status);
 }
 
+TEST(WeightTransferSessionManagerTest,
+     HasActiveSessionAndGetTransferDoneFutureJoinAndArchive) {
+  std::vector<uint8_t> buf(4, 0);
+  auto provider = [&](uint64_t,
+                      uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
+    return absl::MakeSpan(buf);
+  };
+  GrpcTransportClient client;
+  WeightTransferSessionManager manager(&client, /*delegate=*/nullptr, provider,
+                                       /*control_pipe=*/nullptr);
+
+  EXPECT_FALSE(manager.HasActiveSession());
+  tsl::Future<> unknown = manager.GetTransferDoneFuture(999);
+  EXPECT_TRUE(unknown.IsReady());
+  EXPECT_THAT(unknown.Await(), StatusIs(absl::StatusCode::kNotFound));
+
+  // Multiple concurrent sessions for uuid=801: GetTransferDoneFuture waits for
+  // all of them and returns the first error once all settle.
+  ::tpu_sync::rpc::StartTransferRequest recv_req;
+  recv_req.set_uuid(801);
+  (*recv_req.mutable_expected_layer_chunk_counts())[0] = 1;
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv =
+      manager.CreateSession(/*session_id=*/1,
+                            WeightTransferSessionType::kPushReceive,
+                            MakeSingleBundleSpecs(recv_req));
+  ABSL_ASSERT_OK(recv);
+  EXPECT_TRUE(manager.HasActiveSession());
+  EXPECT_FALSE(manager.HasActiveSession(/*exclude_session_id=*/1));
+
+  ::tpu_sync::rpc::StartTransferRequest send_req;
+  send_req.set_uuid(801);
+  send_req.set_is_sender(true);
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send1 =
+      manager.CreateSession(/*session_id=*/2,
+                            WeightTransferSessionType::kPushSend,
+                            MakeSingleBundleSpecs(send_req));
+  ABSL_ASSERT_OK(send1);
+  EXPECT_TRUE(manager.HasActiveSession(/*exclude_session_id=*/1));
+
+  // Rolling back a failed sibling via DeleteSession must not poison uuid=801.
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> rolled_back =
+      manager.CreateSession(/*session_id=*/3,
+                            WeightTransferSessionType::kPushSend,
+                            MakeSingleBundleSpecs(send_req));
+  ABSL_ASSERT_OK(rolled_back);
+  ABSL_ASSERT_OK(
+      manager.DeleteSession(/*session_id=*/3,
+                            absl::FailedPreconditionError("rollback")));
+
+  tsl::Future<> joined = manager.GetTransferDoneFuture(801);
+  EXPECT_FALSE(joined.IsReady());
+
+  // Fail recv while send1 is still active; joined must wait for send1 to settle
+  // before resolving with recv's error.
+  (*recv)->Finish(absl::DataLossError("recv failed"));
+  EXPECT_FALSE(joined.IsReady());
+
+  // Starting another sibling session for uuid=801 GCs the failed recv session
+  // while preserving its error for GetTransferDoneFuture(801).
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send2 =
+      manager.CreateSession(/*session_id=*/4,
+                            WeightTransferSessionType::kPushSend,
+                            MakeSingleBundleSpecs(send_req));
+  ABSL_ASSERT_OK(send2);
+  tsl::Future<> joined_after_gc = manager.GetTransferDoneFuture(801);
+  EXPECT_FALSE(joined_after_gc.IsReady());
+
+  (*send1)->Finish(absl::OkStatus());
+  EXPECT_TRUE(joined.IsReady());
+  EXPECT_THAT(joined.Await(), StatusIs(absl::StatusCode::kDataLoss));
+  EXPECT_FALSE(joined_after_gc.IsReady());
+
+  (*send2)->Finish(absl::OkStatus());
+  EXPECT_TRUE(joined_after_gc.IsReady());
+  EXPECT_THAT(joined_after_gc.Await(), StatusIs(absl::StatusCode::kDataLoss));
+  EXPECT_FALSE(manager.HasActiveSession());
+
+  // Settled uuid=801 remains queryable before GC and after uuid=802 triggers
+  // GC.
+  EXPECT_THAT(manager.GetTransferDoneFuture(801).Await(),
+              StatusIs(absl::StatusCode::kDataLoss));
+
+  ::tpu_sync::rpc::StartTransferRequest next_req;
+  next_req.set_uuid(802);
+  next_req.set_is_sender(true);
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> next =
+      manager.CreateSession(/*session_id=*/5,
+                            WeightTransferSessionType::kPushSend,
+                            MakeSingleBundleSpecs(next_req));
+  ABSL_ASSERT_OK(next);
+  tsl::Future<> archived_801 = manager.GetTransferDoneFuture(801);
+  EXPECT_TRUE(archived_801.IsReady());
+  EXPECT_THAT(archived_801.Await(), StatusIs(absl::StatusCode::kDataLoss));
+
+  // Complete > 256 subsequent transfers to verify bounded FIFO eviction while
+  // the current active transfer remains queryable.
+  (*next)->Finish(absl::OkStatus());
+  for (uint64_t u = 803; u < 803 + 260; ++u) {
+    ::tpu_sync::rpc::StartTransferRequest req;
+    req.set_uuid(static_cast<int64_t>(u));
+    req.set_is_sender(true);
+    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> s =
+        manager.CreateSession(/*session_id=*/u,
+                              WeightTransferSessionType::kPushSend,
+                              MakeSingleBundleSpecs(req));
+    ABSL_ASSERT_OK(s);
+    if (u < 803 + 259) {
+      (*s)->Finish(absl::OkStatus());
+    }
+  }
+  EXPECT_THAT(manager.GetTransferDoneFuture(801).Await(),
+              StatusIs(absl::StatusCode::kNotFound));
+  ABSL_EXPECT_OK(manager.GetTransferDoneFuture(803 + 258).Await());
+  EXPECT_FALSE(manager.GetTransferDoneFuture(803 + 259).IsReady());
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync

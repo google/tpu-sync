@@ -14,6 +14,7 @@
 
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
 
+#include <algorithm>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
@@ -142,6 +144,9 @@ WeightTransferSessionManager::~WeightTransferSessionManager() {
     sessions_.clear();
     active_transfer_uuid_.reset();
     active_receive_session_id_.reset();
+    active_transfer_evicted_status_ = absl::OkStatus();
+    completed_transfer_order_.clear();
+    completed_transfer_outcomes_.clear();
   }
 
   const absl::Status cancel_status =
@@ -268,6 +273,16 @@ WeightTransferSessionManager::CreateSession(
       }
     }
 
+    if (!active_transfer_uuid_.has_value()) {
+      active_transfer_evicted_status_ = absl::OkStatus();
+      if (completed_transfer_outcomes_.erase(uuid) > 0) {
+        auto order_it = std::find(completed_transfer_order_.begin(),
+                                  completed_transfer_order_.end(), uuid);
+        if (order_it != completed_transfer_order_.end()) {
+          completed_transfer_order_.erase(order_it);
+        }
+      }
+    }
     sessions_.emplace(session_id, session);
     active_transfer_uuid_ = uuid;
     if (IsReceiveType(type)) {
@@ -286,6 +301,46 @@ WeightTransferSessionManager::GetSession(uint64_t session_id) const {
         "No active weight transfer session for session_id=", session_id));
   }
   return it->second;
+}
+
+bool WeightTransferSessionManager::HasActiveSession(
+    absl::optional<uint64_t> exclude_session_id) const {
+  absl::MutexLock lock(mu_);
+  for (const auto& [session_id, session] : sessions_) {
+    if (exclude_session_id.has_value() && session_id == *exclude_session_id) {
+      continue;
+    }
+    if (!session->GetDoneFuture().IsReady()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+tsl::Future<> WeightTransferSessionManager::GetTransferDoneFuture(
+    uint64_t uuid) const {
+  std::vector<tsl::Future<>> futures;
+  {
+    absl::MutexLock lock(mu_);
+    if (active_transfer_uuid_.has_value() && *active_transfer_uuid_ == uuid) {
+      futures.reserve(sessions_.size() +
+                      (active_transfer_evicted_status_.ok() ? 0 : 1));
+      for (const auto& [session_id, session] : sessions_) {
+        futures.push_back(session->GetDoneFuture());
+      }
+      if (!active_transfer_evicted_status_.ok()) {
+        futures.push_back(tsl::Future<>(active_transfer_evicted_status_));
+      }
+    } else {
+      auto it = completed_transfer_outcomes_.find(uuid);
+      if (it != completed_transfer_outcomes_.end()) {
+        return tsl::Future<>(it->second);
+      }
+      return tsl::Future<>(absl::NotFoundError(
+          absl::StrCat("No weight transfer found for uuid=", uuid)));
+    }
+  }
+  return tsl::JoinFutures(futures);
 }
 
 absl::Status WeightTransferSessionManager::DeleteSession(
@@ -314,6 +369,7 @@ absl::Status WeightTransferSessionManager::DeleteSession(
     sessions_.erase(it);
     if (sessions_.empty()) {
       active_transfer_uuid_.reset();
+      active_transfer_evicted_status_ = absl::OkStatus();
     }
   }
   return absl::OkStatus();
@@ -345,6 +401,8 @@ void WeightTransferSessionManager::GarbageCollectSessions(
     std::vector<std::shared_ptr<::tpu_raiden::TransferSession>>& evicted) {
   for (auto it = sessions_.begin(); it != sessions_.end();) {
     if (it->second->GetDoneFuture().IsReady()) {
+      active_transfer_evicted_status_.Update(
+          it->second->GetDoneFuture().Await());
       UnregisterFromDelegateIfMatching(delegate_, active_transfer_uuid_,
                                        it->second);
       if (active_receive_session_id_ == it->first) {
@@ -357,7 +415,32 @@ void WeightTransferSessionManager::GarbageCollectSessions(
     }
   }
   if (sessions_.empty()) {
+    if (active_transfer_uuid_.has_value()) {
+      RecordCompletedTransferOutcomeLocked(*active_transfer_uuid_,
+                                           active_transfer_evicted_status_);
+    }
     active_transfer_uuid_.reset();
+    active_transfer_evicted_status_ = absl::OkStatus();
+  }
+}
+
+void WeightTransferSessionManager::RecordCompletedTransferOutcomeLocked(
+    uint64_t uuid, absl::Status status) {
+  auto [it, inserted] =
+      completed_transfer_outcomes_.insert_or_assign(uuid, std::move(status));
+  if (!inserted) {
+    auto order_it = std::find(completed_transfer_order_.begin(),
+                              completed_transfer_order_.end(), uuid);
+    if (order_it != completed_transfer_order_.end()) {
+      completed_transfer_order_.erase(order_it);
+    }
+  }
+  completed_transfer_order_.push_back(uuid);
+  while (completed_transfer_outcomes_.size() > kMaxCompletedTransferOutcomes &&
+         !completed_transfer_order_.empty()) {
+    uint64_t oldest_uuid = completed_transfer_order_.front();
+    completed_transfer_order_.pop_front();
+    completed_transfer_outcomes_.erase(oldest_uuid);
   }
 }
 

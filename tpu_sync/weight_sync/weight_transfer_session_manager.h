@@ -18,6 +18,7 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -100,17 +101,34 @@ class WeightTransferSessionManager {
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> GetSession(
       uint64_t session_id) const;
 
+  // Returns true if any session (other than |exclude_session_id| if provided)
+  // is still unsettled.
+  bool HasActiveSession(
+      absl::optional<uint64_t> exclude_session_id = absl::nullopt) const;
+
+  // Returns a completion future covering all sessions of |uuid| on this host
+  // (or its archived terminal status if |uuid| was evicted by a newer
+  // transfer), or an immediately ready NotFoundError future if unknown or
+  // evicted from completed-transfer history.
+  tsl::Future<> GetTransferDoneFuture(uint64_t uuid) const;
+
   absl::Status DeleteSession(uint64_t session_id, const absl::Status& status);
 
  private:
+  static constexpr size_t kMaxCompletedTransferOutcomes = 256;
+
   // Finishes sessions whose deadline has passed outside |mu_| so a subsequent
   // GarbageCollectSessions() can evict them.
   void ExpireTimedOutSessions() ABSL_LOCKS_EXCLUDED(mu_);
 
   // Moves settled sessions out of |sessions_| into |evicted| so callers can
-  // destroy them after releasing |mu_|.
+  // destroy them after releasing |mu_|, archiving the terminal transfer status
+  // when all sessions of |active_transfer_uuid_| have settled.
   void GarbageCollectSessions(
       std::vector<std::shared_ptr<::tpu_raiden::TransferSession>>& evicted)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+  void RecordCompletedTransferOutcomeLocked(uint64_t uuid, absl::Status status)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   GrpcTransportClient* const client_;
@@ -127,6 +145,15 @@ class WeightTransferSessionManager {
   absl::optional<uint64_t> active_receive_session_id_ ABSL_GUARDED_BY(mu_);
   absl::flat_hash_map<uint64_t, std::shared_ptr<::tpu_raiden::TransferSession>>
       sessions_ ABSL_GUARDED_BY(mu_);
+  // First non-OK terminal status observed among settled sessions of
+  // |active_transfer_uuid_| that were evicted while sibling sessions remained.
+  absl::Status active_transfer_evicted_status_ ABSL_GUARDED_BY(mu_);
+  // Bounded FIFO of recent completed transfer outcomes retained after GC so
+  // uuid-based waiters can inspect terminal status even after a newer transfer
+  // starts.
+  std::deque<uint64_t> completed_transfer_order_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<uint64_t, absl::Status> completed_transfer_outcomes_
+      ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace tpu_raiden::weight_sync

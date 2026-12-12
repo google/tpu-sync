@@ -93,13 +93,74 @@ xla::Layout LayoutOf(nb::handle layout) {
   return result;
 }
 
+#if RAIDEN_JAX >= 1201
+// From jax 0.12.1 on, PjRtRawBuffer replaced virtual memory_space() with
+// c_memory_space(), so memory_space() always goes through
+// PjRtMemorySpace::FromC and returns null when jaxlib and this extension are
+// separate shared libraries (.so) in OSS builds. Try it first (works in
+// single-binary builds), then fall back to reading PjRtBuffer::device() from
+// jaxlib's PyArray layout.
+struct PyArrayStorage_0_12_1 {
+  char skipped[32];  // py_client, next, prev, thread_id_bucket, committed,
+                     // weak_type, mu
+  PyObject* aval;
+  char skipped2[48];  // dtype, shape, sharding, npy_value
+  xla::ifrt::ArrayRef ifrt_array;
+};
+static_assert(offsetof(PyArrayStorage_0_12_1, ifrt_array) == 88);
+
+struct PyArrayObject_0_12_1 {
+  PyObject_HEAD;
+  bool initialized;
+  PyArrayStorage_0_12_1 storage;
+};
+
+xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer, PyObject* shard_data) {
+  if (xla::PjRtMemorySpace* memory_space = raw_buffer->memory_space();
+      memory_space != nullptr && !memory_space->devices().empty()) {
+    return memory_space->devices()[0];
+  }
+  nb::object array_impl = nb::module_::import_("jaxlib._jax").attr("ArrayImpl");
+  if (shard_data == nullptr || !PyType_Check(array_impl.ptr()) ||
+      !PyObject_TypeCheck(
+          shard_data, reinterpret_cast<PyTypeObject*>(array_impl.ptr())) ||
+      Py_TYPE(shard_data)->tp_basicsize <
+          static_cast<Py_ssize_t>(sizeof(PyArrayObject_0_12_1))) {
+    throw std::runtime_error("Expected a jaxlib._jax.ArrayImpl shard");
+  }
+  auto* py_array =
+      std::launder(reinterpret_cast<PyArrayObject_0_12_1*>(shard_data));
+  if (!py_array->initialized) {
+    throw std::runtime_error("PyArrayObject not initialized");
+  }
+  PyObject* aval = PyObject_GetAttrString(shard_data, "aval");
+  const bool layout_matches = aval != nullptr && aval == py_array->storage.aval;
+  Py_XDECREF(aval);  // Storage keeps its own reference.
+  if (!layout_matches) {
+    PyErr_Clear();
+    throw std::runtime_error("PyArray layout mismatch with the running jaxlib");
+  }
+  xla::ifrt::Array* ifrt_array = py_array->storage.ifrt_array.get();
+  if (ifrt_array == nullptr ||
+      ifrt_array->client()->runtime_type() != "pjrt_ifrt") {
+    throw std::runtime_error("Not a PjRt compatible array");
+  }
+  auto buffers = static_cast<xla::ifrt::PjRtCompatibleArray*>(ifrt_array)
+                     ->pjrt_buffers();
+  if (buffers.empty() || buffers.front() == nullptr ||
+      buffers.front()->device() == nullptr) {
+    throw std::runtime_error("Raw buffer has no device");
+  }
+  return buffers.front()->device();
+}
+#else  // RAIDEN_JAX < 1201
 // The device a buffer from unsafe_raw_buffer() lives on. Not RawBuffer's own
 // memory_space(): that goes through PjRtMemorySpace::FromC, whose lookup is
 // keyed by the calling DSO, so for a buffer jaxlib created it returns null
 // here. The C++ PjRtRawBuffer underneath (what CreateRawAliasOfBuffer always
 // builds) answers through its vtable; this is down_cast() minus its equally
 // DSO-local vtable check.
-xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer) {
+xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer, PyObject* /*shard_data*/) {
   auto* cpp_buffer = static_cast<xla::PjRtRawBuffer*>(
       static_cast<PJRT_RawBuffer*>(raw_buffer));
   xla::PjRtMemorySpace* memory_space = cpp_buffer->memory_space();
@@ -108,6 +169,7 @@ xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer) {
   }
   return memory_space->devices()[0];
 }
+#endif  // RAIDEN_JAX >= 1201
 
 #else  // RAIDEN_JAX < 1101
 
@@ -268,7 +330,7 @@ RaidenBufferHandle AcquireShardBuffer(PyObject* shard_data,
       RaidenBufferHandle::AcquireFromRaw(raw_buffer, shape,
                                          unsafe_skip_buffer_lock);
   // AcquireFromRaw resolved the device through FromC; see DeviceOf.
-  if (handle.ok()) handle->device = DeviceOf(raw_buffer);
+  if (handle.ok()) handle->device = DeviceOf(raw_buffer, shard_data);
 #else
   // Older jaxlibs expose no raw buffer: go through the PjRtBuffer that the
   // PyArray mirror above reaches.

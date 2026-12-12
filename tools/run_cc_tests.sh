@@ -58,6 +58,7 @@ source "${SCRIPT_DIR}/jax/module_overrides.sh"
 DEFAULT_JAX_VERSION="$(raiden_jax_default_version "${WORKSPACE_DIR}")"
 JAX_VERSION="${RAIDEN_JAX_VERSION:-${DEFAULT_JAX_VERSION}}"
 raiden_jax_validate_version "${WORKSPACE_DIR}" "${JAX_VERSION}"
+RAIDEN_JAX_DEP_STDLIB=""
 eval "$(raiden_jax_read_deps "${WORKSPACE_DIR}" "${JAX_VERSION}")"
 VERSION_FLAGS=()
 if [[ "${JAX_VERSION}" != "${DEFAULT_JAX_VERSION}" ]]; then
@@ -73,6 +74,9 @@ if [[ "${JAX_VERSION}" != "${DEFAULT_JAX_VERSION}" ]]; then
     VERSION_FLAGS+=("${VERSION_MODULE_FLAGS[@]}")
   fi
 fi
+if [[ "${RAIDEN_JAX_DEP_STDLIB}" == "libc++" ]]; then
+  VERSION_FLAGS+=(--config=jax_libcxx)
+fi
 
 # --config=oss compiles with the host clang, which finds libstdc++ by guessing
 # the newest gcc directory under /usr/lib/gcc. On a machine where that guess
@@ -80,9 +84,10 @@ fi
 # empty gcc-14 directory when only libstdc++-13-dev is present -- every C++
 # compile fails with "'algorithm' file not found". Point clang at a gcc that
 # does have headers instead of requiring a machine change.
+# Skip when the JAX version selects a hermetic libc++ toolchain.
 CLANG_FIX=()
 CLANG_BIN="$(command -v clang-18 || true)"
-if [[ -n "${CLANG_BIN}" ]] &&
+if [[ "${RAIDEN_JAX_DEP_STDLIB}" != "libc++" ]] && [[ -n "${CLANG_BIN}" ]] &&
   ! echo '#include <algorithm>' | "${CLANG_BIN}" -x c++ -fsyntax-only - 2> /dev/null; then
   for gcc_version in $(ls -1 /usr/include/c++ 2> /dev/null | sort -rV); do
     gcc_dir="/usr/lib/gcc/x86_64-linux-gnu/${gcc_version}"

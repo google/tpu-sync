@@ -16,9 +16,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 
 #include "absl/status/status.h"
@@ -125,13 +127,29 @@ absl::Status ConsumePjrtError(const PJRT_Api* c_api, PJRT_Error* error) {
   return absl::Status(status_code, message);
 }
 
+// Static libc++abi (used by jaxlib >= 0.12.1) compares type_info by pointer
+// identity, so dynamic_cast returns null when jaxlib and this extension live in
+// separate shared libraries (.so) with hidden RTTI. Fall back to exact mangled
+// type name comparison for PJRT C-API classes (PjRtCApiClient, PjRtCApiBuffer).
+template <typename Derived, typename Base>
+Derived* PjRtCApiDynamicCast(Base* ptr) {
+  static_assert(
+      std::is_base_of_v<std::remove_cv_t<Base>, std::remove_cv_t<Derived>>);
+  if (ptr == nullptr) return nullptr;
+  if (auto* direct = dynamic_cast<Derived*>(ptr)) return direct;
+  if (std::strcmp(typeid(*ptr).name(), typeid(Derived).name()) == 0) {
+    return static_cast<Derived*>(ptr);
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 BufferKind ClassifyBuffer(const xla::PjRtBuffer* buffer) {
   if (dynamic_cast<const xla::CommonPjRtBuffer*>(buffer) != nullptr) {
     return BufferKind::kCommon;
   }
-  if (dynamic_cast<const xla::PjRtCApiBuffer*>(buffer) != nullptr) {
+  if (PjRtCApiDynamicCast<const xla::PjRtCApiBuffer>(buffer) != nullptr) {
     return BufferKind::kCApi;
   }
   return BufferKind::kUnsupported;
@@ -161,7 +179,7 @@ absl::StatusOr<CommonBufferAcquisition> AcquireCommonRawBuffer(
 absl::StatusOr<PJRT_RawBuffer*> CreateCApiRawAlias(
     xla::PjRtBuffer* buffer, const PJRT_Api* c_api,
     const PJRT_RawBuffer_Extension* extension) {
-  auto* capi_buffer = dynamic_cast<xla::PjRtCApiBuffer*>(buffer);
+  auto* capi_buffer = PjRtCApiDynamicCast<xla::PjRtCApiBuffer>(buffer);
   if (capi_buffer == nullptr) {
     return absl::InvalidArgumentError("Not a PjRtCApiBuffer");
   }
@@ -171,10 +189,10 @@ absl::StatusOr<PJRT_RawBuffer*> CreateCApiRawAlias(
 
 const PJRT_RawBuffer_Extension* GetRawBufferExtension(
     const xla::PjRtBuffer* buffer, const PJRT_Api** out_c_api) {
-  auto* capi_buffer = dynamic_cast<const xla::PjRtCApiBuffer*>(buffer);
+  auto* capi_buffer = PjRtCApiDynamicCast<const xla::PjRtCApiBuffer>(buffer);
   if (capi_buffer == nullptr) return nullptr;
   if (out_c_api != nullptr) *out_c_api = capi_buffer->pjrt_c_api();
-  auto* capi_client = dynamic_cast<xla::PjRtCApiClient*>(
+  auto* capi_client = PjRtCApiDynamicCast<xla::PjRtCApiClient>(
       const_cast<xla::PjRtClient*>(capi_buffer->client()));
   if (capi_client == nullptr) return nullptr;
   return capi_client->FindExtension<PJRT_RawBuffer_Extension>(
@@ -182,7 +200,8 @@ const PJRT_RawBuffer_Extension* GetRawBufferExtension(
 }
 
 absl::string_view PjRtClientPlatformName(const xla::PjRtClient* client) {
-  const auto* capi_client = dynamic_cast<const xla::PjRtCApiClient*>(client);
+  const auto* capi_client =
+      PjRtCApiDynamicCast<const xla::PjRtCApiClient>(client);
   if (capi_client == nullptr) {
     return "";
   }
@@ -212,7 +231,7 @@ absl::string_view PjRtClientPlatformName(const xla::PjRtClient* client) {
 
 bool PjRtClientSupportsDma(const xla::PjRtClient* client) {
   return client != nullptr &&
-         dynamic_cast<const xla::PjRtCApiClient*>(client) != nullptr &&
+         PjRtCApiDynamicCast<const xla::PjRtCApiClient>(client) != nullptr &&
          PjRtClientPlatformName(client) != "cpu";
 }
 
@@ -221,7 +240,7 @@ absl::Status PjRtClientDmaMap(xla::PjRtClient* client, void* data,
   if (client == nullptr) {
     return absl::InvalidArgumentError("PjRtClient is null in PjRtClientDmaMap");
   }
-  auto* capi_client = dynamic_cast<xla::PjRtCApiClient*>(client);
+  auto* capi_client = PjRtCApiDynamicCast<xla::PjRtCApiClient>(client);
   if (capi_client == nullptr) {
     return absl::UnimplementedError("DMA mapping requires a PJRT C-API client");
   }
@@ -246,7 +265,7 @@ absl::Status PjRtClientDmaUnmap(xla::PjRtClient* client, void* data) {
     return absl::InvalidArgumentError(
         "PjRtClient is null in PjRtClientDmaUnmap");
   }
-  auto* capi_client = dynamic_cast<xla::PjRtCApiClient*>(client);
+  auto* capi_client = PjRtCApiDynamicCast<xla::PjRtCApiClient>(client);
   if (capi_client == nullptr) {
     return absl::UnimplementedError(
         "DMA unmapping requires a PJRT C-API client");
@@ -273,7 +292,7 @@ absl::StatusOr<xla::Layout> PjRtClientDefaultLayout(
     return absl::InvalidArgumentError(
         "PjRtClient is null in PjRtClientDefaultLayout");
   }
-  auto* capi_client = dynamic_cast<xla::PjRtCApiClient*>(client);
+  auto* capi_client = PjRtCApiDynamicCast<xla::PjRtCApiClient>(client);
   if (capi_client == nullptr) {
     return absl::UnimplementedError(
         "Default device layouts require a PJRT C-API client");

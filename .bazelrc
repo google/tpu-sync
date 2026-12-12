@@ -23,3 +23,17 @@ build --host_cxxopt=-std=c++20
 # causing Bazel's linux-sandbox to enter a network namespace and call
 # ioctl(SIOCSIFFLAGS) on lo, which fails with ENOTTY on sandboxed CI runners.
 build --modify_execution_info=Bootstrap.*=-block-network,Cc.*MakeRule=-block-network
+
+# Hermetic LLVM 22 + static libc++ toolchain matching Linux jaxlib >= 0.12.1 wheels.
+build:jax_libcxx --extra_toolchains=@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64
+build:jax_libcxx --repo_env=LLVM_VERSION=22
+build:jax_libcxx --repo_env=SYSROOT_DIST=linux_glibc_2_27
+build:jax_libcxx --@rules_ml_toolchain//common:stdlib=libc++
+build:jax_libcxx --@rules_ml_toolchain//common:static_libcxx=True
+build:jax_libcxx --@llvm-project//llvm:use_libunwind_for_eh_frame_registration=True
+build:jax_libcxx --per_file_copt=external/peregrine.*@-idirafter/usr/include
+build:jax_libcxx --extra_toolchains=@rules_foreign_cc//toolchains:preinstalled_pkgconfig_toolchain
+# Disable rules_ml_toolchain's implicit -xc/-xc++ flags: rules_foreign_cc
+# forwards CFLAGS/CXXFLAGS to link commands where -xc breaks on .o inputs.
+build:jax_libcxx --features=-language
+build:jax_libcxx --host_features=-language

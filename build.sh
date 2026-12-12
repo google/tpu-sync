@@ -164,6 +164,7 @@ if [ "${SKIP_SERVER_BINARIES}" = false ]; then
 fi
 DEFINE_FLAGS=" --define raiden_wheel_build=true"
 BAZEL_MODULE_FLAGS=()
+JAX_TOOLCHAIN_FLAGS=()
 TORCH_REPO_ENV_FLAGS=()
 VISIBILITY_FLAGS=()
 
@@ -193,7 +194,16 @@ if [ "$BUILD_JAX" = true ]; then
   DEFAULT_JAX_VERSION="$(raiden_jax_default_version "${WORKSPACE_DIR}")"
   RAIDEN_JAX_VERSION="${RAIDEN_JAX_VERSION:-${DEFAULT_JAX_VERSION}}"
   raiden_jax_validate_version "${WORKSPACE_DIR}" "${RAIDEN_JAX_VERSION}"
+  RAIDEN_JAX_DEP_STDLIB=""
   eval "$(raiden_jax_read_deps "${WORKSPACE_DIR}" "${RAIDEN_JAX_VERSION}")"
+  if [[ "${RAIDEN_JAX_DEP_STDLIB}" == "libc++" ]]; then
+    if [[ "${BUILD_TORCH}" == true ]]; then
+      echo "Error: JAX ${RAIDEN_JAX_VERSION} requires static libc++, which is" \
+           "ABI-incompatible with libstdc++ Torch; build 'jax' and 'torch' separately." >&2
+      exit 1
+    fi
+    JAX_TOOLCHAIN_FLAGS=(--config=jax_libcxx)
+  fi
 
   # Selects the C++ gate in the compat layer. A --define rather than a --copt:
   # a copt would land on the command line of every XLA and gRPC compile, whereas
@@ -394,6 +404,7 @@ printf 'module override: %s\n' "${BAZEL_MODULE_FLAGS[@]#--override_module=}"
   --repo_env=PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring" \
   --repo_env=PIP_CONFIG_FILE="/dev/null" \
   "${BAZEL_MODULE_FLAGS[@]}" \
+  "${JAX_TOOLCHAIN_FLAGS[@]+"${JAX_TOOLCHAIN_FLAGS[@]}"}" \
   "${TORCH_REPO_ENV_FLAGS[@]}" \
   "${VISIBILITY_FLAGS[@]}" \
   "${BAZEL_TARGETS[@]}" \

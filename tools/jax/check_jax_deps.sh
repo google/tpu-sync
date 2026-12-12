@@ -69,7 +69,15 @@ done
 
 for version in "${VERSIONS[@]}"; do
   deps_dir="$(raiden_jax_deps_dir "${WORKSPACE_DIR}" "${version}")"
+  RAIDEN_JAX_DEP_STDLIB=""
   eval "$(raiden_jax_read_deps "${WORKSPACE_DIR}" "${version}")" || exit 2
+
+  case "${RAIDEN_JAX_DEP_STDLIB}" in
+    ""|"libstdc++"|"libc++") ;;
+    *)
+      fail "${version}: unsupported stdlib='${RAIDEN_JAX_DEP_STDLIB}' (expected 'libstdc++' or 'libc++')"
+      ;;
+  esac
 
   [[ "${RAIDEN_JAX_DEP_JAX_VERSION}" == "${version}" ]] ||
     fail "${version}: deps.bzl says jax_version=${RAIDEN_JAX_DEP_JAX_VERSION}"

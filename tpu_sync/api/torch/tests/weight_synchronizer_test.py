@@ -16,6 +16,7 @@ import asyncio
 import gc
 import os
 import socket
+import struct
 import threading
 import time
 
@@ -27,6 +28,7 @@ import torch_tpu  # pylint: disable=unused-import
 
 from tpu_sync.api.torch import weight_synchronizer as ws_lib
 from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
+from tpu_sync.api.testing import delta_test_util
 from tpu_sync.common.control_pipe import control_pipe_client
 from tpu_sync.rpc import raiden_controller
 from tpu_sync.rpc import raiden_service_pb2
@@ -62,6 +64,20 @@ _BITS_DTYPE = {
     torch.int32: torch.int32,
     torch.int8: torch.int8,
 }
+
+
+# Delta test layers: a 1-byte [8, 16] weight the sender splits 4x4 (2x4
+# elements per sender shard) and a 4-byte [8, 8] weight sent in full.
+_DELTA_I8_SHAPE = (8, 16)
+_DELTA_F32_SHAPE = (8, 8)
+_DELTA_SENDER_SHARDS = [4, 4]
+_DELTA_CAPACITY = 64
+_DELTA_I8_BYTES = 8 * 16
+_DELTA_F32_BYTES = 8 * 8 * 4
+
+
+def _write_host_bytes(buf: torch.Tensor, data: bytes) -> None:
+  buf[: len(data)] = torch.frombuffer(bytearray(data), dtype=torch.uint8)
 
 
 def _random_weights(
@@ -1756,6 +1772,375 @@ class WeightSynchronizerTorchTest(parameterized.TestCase):
     self._join_driver(driver_ok, errors_ok)
     ws_dst.h2d()
     self._assert_bit_exact(dst_tensors, expected, "rebound_after_mismatch")
+
+
+class WeightSynchronizerDeltaTest(parameterized.TestCase):
+  """Delta weight sync on the PyTorch `WeightSynchronizer`."""
+
+  def setUp(self):
+    super().setUp()
+    self.device = torch.device("tpu")
+
+  def _make_delta_tensors(
+      self, i8_fill: int, f32_fill: float
+  ) -> list[list[torch.Tensor]]:
+    tensors = [
+        [torch.full(_DELTA_I8_SHAPE, i8_fill, dtype=torch.int8)],
+        [torch.full(_DELTA_F32_SHAPE, f32_fill, dtype=torch.float32)],
+    ]
+    tensors = [[t.to(self.device) for t in shards] for shards in tensors]
+    torch.accelerator.synchronize()
+    return tensors
+
+  def _delta_spec(self, **overrides) -> dict[int, dict[str, object]]:
+    spec = {
+        "patch_capacity": _DELTA_CAPACITY,
+        "sender_shards": _DELTA_SENDER_SHARDS,
+        "global_shape": list(_DELTA_I8_SHAPE),
+        "shard_offsets": [[0, 0]],
+    }
+    spec.update(overrides)
+    return {0: spec}
+
+  def _send_control_request(
+      self, port: int, request: raiden_service_pb2.ControlRequest
+  ) -> raiden_service_pb2.ControlResponse:
+    pipe_client = control_pipe_client.ControlPipeClient(
+        backend=control_pipe_client.ControlPipeBackendType.GRPC
+    )
+    try:
+      response_bytes = pipe_client.send_raw_bytes_sync(
+          f"localhost:{port}",
+          request.SerializeToString(),
+          timeout=10.0,
+          message_type="tpu_sync.rpc.ControlRequest",
+      )
+    finally:
+      pipe_client.close()
+    response = raiden_service_pb2.ControlResponse()
+    response.ParseFromString(response_bytes)
+    return response
+
+  def _run_layer_transfer(
+      self,
+      ws_source: WeightSynchronizer,
+      ws_dest: WeightSynchronizer,
+      uuid: int,
+      layer_bytes: tuple[tuple[int, int], ...],
+  ) -> None:
+    """Pushes whole single-shard layers `(layer_idx, bytes)` from source to dest."""
+    resp = self._send_control_request(
+        ws_dest.listener_port,
+        raiden_service_pb2.ControlRequest(
+            command=raiden_service_pb2.ControlRequest.COMMAND_START_TRANSFER,
+            start_transfer_request=raiden_service_pb2.StartTransferRequest(
+                is_sender=False,
+                uuid=uuid,
+                expected_block_count=len(layer_bytes),
+                expected_layer_chunk_counts={
+                    layer_idx: 1 for layer_idx, _ in layer_bytes
+                },
+            ),
+        ),
+    )
+    self.assertTrue(resp.success, resp.message)
+    request = raiden_service_pb2.StartTransferRequest(
+        is_sender=True, uuid=uuid, skip_d2h=True
+    )
+    for layer_idx, size_bytes in layer_bytes:
+      entry = request.shard_push_schedules[0].entries.add()
+      entry.dst_peer = f"127.0.0.1:{ws_dest.local_port}"
+      entry.dst_shard_idx = 0
+      entry.src_offset_bytes = 0
+      entry.dst_offset_bytes = 0
+      entry.size_bytes = size_bytes
+      entry.count = 1
+      entry.layer_idx = layer_idx
+    resp = self._send_control_request(
+        ws_source.listener_port,
+        raiden_service_pb2.ControlRequest(
+            command=raiden_service_pb2.ControlRequest.COMMAND_START_TRANSFER,
+            start_transfer_request=request,
+        ),
+    )
+    self.assertTrue(resp.success, resp.message)
+    ws_dest.wait_for_transfer_completion(uuid)
+
+  def test_delta_layers_metadata_and_validation(self):
+    tensors = self._make_delta_tensors(0, 0.0)
+
+    # Delta off (None or empty dict): no patch layers, generation stays 0.
+    for empty_delta in (None, {}):
+      ws_off = WeightSynchronizer(
+          tensors, local_port=0, bind_ip="127.0.0.1", delta_layers=empty_delta
+      )
+      self.addCleanup(ws_off.shutdown)
+      self.assertEmpty(ws_off.delta_patch_layers())
+      self.assertEqual(ws_off.num_weight_layers, 2)
+      self.assertEqual(ws_off.num_layers, 2)
+      self.assertEqual(ws_off.staging_generation(0), 0)
+
+    # Delta on for layer 0: one patch layer appended after the weight layers,
+    # holding one segment per sender shard (16) of header + directory + entries.
+    ws = WeightSynchronizer(
+        tensors,
+        local_port=0,
+        bind_ip="127.0.0.1",
+        delta_layers=self._delta_spec(),
+    )
+    self.addCleanup(ws.shutdown)
+    segment_words = delta_test_util.segment_words(_DELTA_CAPACITY)
+    self.assertEqual(
+        ws.delta_patch_layers(),
+        [{
+            "patch_layer_idx": 2,
+            "weight_layer_idx": 0,
+            "patch_capacity": _DELTA_CAPACITY,
+            "segment_words": segment_words,
+            "segments_per_shard": [16],
+        }],
+    )
+    self.assertEqual(ws.num_weight_layers, 2)
+    self.assertEqual(ws.num_layers, 3)
+    self.assertEqual(ws.staging_generation(0), 0)
+    self.assertEqual(ws.staging_generation(1), 0)
+    self.assertEqual(
+        ws.get_host_buffer(layer_idx=2, shard_idx=0).numel(),
+        16 * segment_words * 4,
+    )
+
+    # Integer validation on h2d(uuid), wait_for_transfer_completion(uuid) and
+    # staging_generation(layer_idx).
+    for bad_uuid in (True, False, -1, 1 << 64, 1.5, "1"):
+      with self.assertRaisesRegex(ValueError, "uuid"):
+        ws.h2d(bad_uuid)
+      with self.assertRaisesRegex(ValueError, "uuid"):
+        ws.wait_for_transfer_completion(bad_uuid)
+    for bad_layer_idx in (True, False, -1, 2, 99, 1 << 64, 0.0, "0"):
+      with self.assertRaisesRegex(ValueError, "layer_idx"):
+        ws.staging_generation(bad_layer_idx)
+
+    # Invalid specs rejected by Python validation with ValueError.
+    good = self._delta_spec()[0]
+    py_bad_cases = (
+        ([], "mapping or None"),
+        ({True: good}, "not bool"),
+        ({-1: good}, ">= 0"),
+        ({5: good}, "names layer 5"),
+        ({0: "not_a_mapping"}, "must be a mapping"),
+        ({0: {"patch_capacity": 64}}, "invalid keys"),
+        ({0: {**good, "extra": 3}}, "invalid keys"),
+        (self._delta_spec(patch_capacity=True), "not bool"),
+        (self._delta_spec(patch_capacity=0), ">= 1"),
+        (self._delta_spec(patch_capacity=1 << 32), "<="),
+        (self._delta_spec(sender_shards="44"), "sequence of ints"),
+        (self._delta_spec(sender_shards=[True, 4]), "not bool"),
+        (self._delta_spec(sender_shards=[0, 4]), ">= 1"),
+        (self._delta_spec(sender_shards=[4]), "does not match global_shape"),
+        (self._delta_spec(global_shape=[]), "global_shape is empty"),
+        (self._delta_spec(global_shape=[8, 0]), ">= 1"),
+        (self._delta_spec(shard_offsets="00"), "per-shard offset sequences"),
+        (self._delta_spec(shard_offsets=[]), "0 entries for 1 local shards"),
+        (self._delta_spec(shard_offsets=[[0, 0], [0, 8]]), "2 entries for 1"),
+        (self._delta_spec(shard_offsets=[[0]]), "must have the rank"),
+        (self._delta_spec(shard_offsets=[[0, -1]]), ">= 0"),
+        (self._delta_spec(shard_offsets=[[0, 1]]), "exceeds global dimension"),
+    )
+    for bad_delta, pattern in py_bad_cases:
+      with self.assertRaisesRegex(ValueError, pattern):
+        WeightSynchronizer(
+            tensors, local_port=0, bind_ip="127.0.0.1", delta_layers=bad_delta
+        )
+
+    # Invalid specs rejected by C++ CreateWithDelta (dtype / divisibility /
+    # shard box vs. buffer shape).
+    cpp_bad_cases = (
+        (
+            {1: {**good, "global_shape": list(_DELTA_F32_SHAPE)}},
+            "1-byte or 2-byte",
+        ),
+        (self._delta_spec(sender_shards=[3, 4]), "not evenly divisible"),
+        # A [8, 16] shard at row 1 of a [16, 16] tensor straddles 4-row sender
+        # shards.
+        (
+            self._delta_spec(global_shape=[16, 16], shard_offsets=[[1, 0]]),
+            "not a union of whole trainer shards",
+        ),
+    )
+    for bad_delta, pattern in cpp_bad_cases:
+      with self.assertRaisesRegex(RuntimeError, pattern):
+        WeightSynchronizer(
+            tensors, local_port=0, bind_ip="127.0.0.1", delta_layers=bad_delta
+        )
+
+    # A local shard holding rows [8, 16) of a [16, 16] tensor split 4x4 by the
+    # sender is a union of whole sender shards: 8 segments per shard.
+    ws_part = WeightSynchronizer(
+        tensors,
+        local_port=0,
+        bind_ip="127.0.0.1",
+        delta_layers=self._delta_spec(
+            global_shape=[16, 16], shard_offsets=[[8, 0]]
+        ),
+    )
+    self.addCleanup(ws_part.shutdown)
+    self.assertEqual(ws_part.delta_patch_layers()[0]["segments_per_shard"], [8])
+
+  @parameterized.named_parameters(
+      ("auto_h2d", True),
+      ("explicit_h2d", False),
+  )
+  def test_delta_rebind_full_and_delta_rounds(self, auto_h2d: bool):
+    """Full round, rebind, delta round, rejected stale patch, and d2h reset."""
+    src_tensors = self._make_delta_tensors(7, 5.0)
+    dst_tensors = self._make_delta_tensors(0, 0.0)
+    ws_source = WeightSynchronizer(
+        src_tensors, local_port=0, listener_port=0, bind_ip="127.0.0.1"
+    )
+    self.addCleanup(ws_source.shutdown)
+    ws_dest = WeightSynchronizer(
+        dst_tensors,
+        local_port=0,
+        listener_port=0,
+        bind_ip="127.0.0.1",
+        auto_h2d=auto_h2d,
+        delta_layers=self._delta_spec(),
+    )
+    self.addCleanup(ws_dest.shutdown)
+    self.assertEqual(ws_dest.num_weight_layers, 2)
+    self.assertEqual(ws_dest.num_layers, 3)
+
+    # Round 0: FULL transfer.
+    ws_source.d2h().wait()
+    full_uuid = 92001
+    self._run_layer_transfer(
+        ws_source,
+        ws_dest,
+        full_uuid,
+        ((0, _DELTA_I8_BYTES), (1, _DELTA_F32_BYTES)),
+    )
+    if not auto_h2d:
+      ws_dest.h2d(full_uuid)
+    self.assertEqual(ws_dest.staging_generation(0), full_uuid)
+    self.assertEqual(ws_dest.staging_generation(1), full_uuid)
+    full_metrics = ws_dest.get_metrics()
+    self.assertEqual(full_metrics["last_delta_applied_elements"], 0)
+    self.assertEqual(full_metrics["last_delta_validate_ms"], 0.0)
+    self.assertEqual(full_metrics["last_delta_apply_ms"], 0.0)
+    self.assertEqual(full_metrics["last_delta_h2d_ms"], 0.0)
+    torch.accelerator.synchronize()
+    self.assertTrue(torch.all(dst_tensors[0][0].cpu() == 7))
+    self.assertTrue(torch.all(dst_tensors[1][0].cpu() == 5.0))
+
+    # Round 1 rebind: bind_weights() expects num_weight_layers (2), not
+    # num_layers (3), and preserves staging generations and the patch layer.
+    rebound = self._make_delta_tensors(-1, -1.0)
+    with self.assertRaisesRegex(RuntimeError, "expected 2, got 3"):
+      ws_dest.bind_weights(rebound + [rebound[0]])
+    ws_dest.bind_weights(rebound)
+    self.assertEqual(ws_dest.staging_generation(0), full_uuid)
+    self.assertEqual(ws_dest.staging_generation(1), full_uuid)
+    self.assertLen(ws_dest.delta_patch_layers(), 1)
+    ws_dest.h2d(full_uuid)
+    torch.accelerator.synchronize()
+    self.assertTrue(torch.all(rebound[0][0].cpu() == 7))
+    self.assertTrue(torch.all(rebound[1][0].cpu() == 5.0))
+
+    # Round 1 DELTA transfer: patch layer 0 through patch layer 2 with a
+    # distinct value per segment (sender shard), and send layer 1 in full.
+    delta_uuid = 92002
+    patch_info = ws_dest.delta_patch_layers()[0]
+    patch_layer_idx = patch_info["patch_layer_idx"]
+    segment_words = patch_info["segment_words"]
+    num_segments = patch_info["segments_per_shard"][0]
+    patch_bytes = num_segments * segment_words * 4
+    ws_delta_src = WeightSynchronizer.test_only_create_cpu_instance(
+        num_layers=3,
+        num_shards=1,
+        slice_byte_size=[_DELTA_I8_BYTES, _DELTA_F32_BYTES, patch_bytes],
+        local_port=0,
+        listener_port=0,
+        bind_ip="127.0.0.1",
+    )
+    self.addCleanup(ws_delta_src.shutdown)
+    _write_host_bytes(
+        ws_delta_src.get_host_buffer(layer_idx=1, shard_idx=0),
+        struct.pack(f"<{8 * 8}f", *([9.0] * (8 * 8))),
+    )
+    # 4x4 sender shards of 2x4 elements: segment k patches element 0 of sender
+    # shard (k // 4, k % 4), i.e. global element (2 * (k // 4), 4 * (k % 4)).
+    segments = b"".join(
+        delta_test_util.encode_i8_segment(
+            base_gen=full_uuid,
+            new_gen=delta_uuid,
+            shard_elements=8,
+            capacity=_DELTA_CAPACITY,
+            entries=[(0, 11 + k)],
+        )
+        for k in range(num_segments)
+    )
+    _write_host_bytes(
+        ws_delta_src.get_host_buffer(layer_idx=patch_layer_idx, shard_idx=0),
+        segments,
+    )
+    self._run_layer_transfer(
+        ws_delta_src,
+        ws_dest,
+        delta_uuid,
+        ((1, _DELTA_F32_BYTES), (patch_layer_idx, patch_bytes)),
+    )
+    if not auto_h2d:
+      ws_dest.h2d(delta_uuid)
+    self.assertEqual(ws_dest.staging_generation(0), delta_uuid)
+    self.assertEqual(ws_dest.staging_generation(1), delta_uuid)
+    delta_metrics = ws_dest.get_metrics()
+    self.assertEqual(delta_metrics["last_delta_applied_elements"], num_segments)
+    if not auto_h2d:
+      self.assertEqual(delta_metrics["last_delta_h2d_ms"], 0.0)
+
+    expected_l0 = torch.full(_DELTA_I8_SHAPE, 7, dtype=torch.int8)
+    for k in range(num_segments):
+      expected_l0[2 * (k // 4), 4 * (k % 4)] = 11 + k
+    torch.accelerator.synchronize()
+    self.assertTrue(torch.equal(rebound[0][0].cpu(), expected_l0))
+    self.assertTrue(torch.all(rebound[1][0].cpu() == 9.0))
+    # The Round 0 tensors are no longer bound and stay untouched.
+    self.assertTrue(torch.all(dst_tensors[0][0].cpu() == 7))
+    self.assertTrue(torch.all(dst_tensors[1][0].cpu() == 5.0))
+
+    # A patch against a stale base generation is rejected: the wait raises and
+    # layer 0 keeps its staging generation and device contents.
+    bad_uuid = 92003
+    stale = delta_test_util.encode_i8_segment(
+        base_gen=full_uuid,  # Stale: the receiver now holds delta_uuid.
+        new_gen=bad_uuid,
+        shard_elements=8,
+        capacity=_DELTA_CAPACITY,
+        entries=[(0, 99)],
+    )
+    _write_host_bytes(
+        ws_delta_src.get_host_buffer(layer_idx=patch_layer_idx, shard_idx=0),
+        stale * num_segments,
+    )
+    with self.assertRaisesRegex(RuntimeError, "generation"):
+      self._run_layer_transfer(
+          ws_delta_src, ws_dest, bad_uuid, ((patch_layer_idx, patch_bytes),)
+      )
+    self.assertEqual(ws_dest.staging_generation(0), delta_uuid)
+    torch.accelerator.synchronize()
+    self.assertTrue(torch.equal(rebound[0][0].cpu(), expected_l0))
+
+    ws_dest.reset_metrics()
+    reset_metrics = ws_dest.get_metrics()
+    self.assertEqual(reset_metrics["last_delta_applied_elements"], 0)
+    self.assertEqual(reset_metrics["last_delta_validate_ms"], 0.0)
+    self.assertEqual(reset_metrics["last_delta_apply_ms"], 0.0)
+    self.assertEqual(reset_metrics["last_delta_h2d_ms"], 0.0)
+
+    # An explicit d2h() overwrites host staging and clears the generations.
+    ws_dest.d2h().wait()
+    self.assertEqual(ws_dest.staging_generation(0), 0)
+    self.assertEqual(ws_dest.staging_generation(1), 0)
 
 
 if __name__ == "__main__":

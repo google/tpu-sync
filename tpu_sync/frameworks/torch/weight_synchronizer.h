@@ -69,10 +69,41 @@ class WeightSynchronizer {
       std::optional<std::string> bind_ip = std::nullopt,
       bool unsafe_skip_buffer_lock = true, bool auto_h2d = false,
       std::optional<std::vector<int64_t>> global_shard_indices = std::nullopt);
+  // As Create(), with delta sync turned on as described by `delta` (see
+  // weight_sync::DeltaSyncOptions). An empty `delta` is the same as Create().
+  static absl::StatusOr<std::unique_ptr<WeightSynchronizer>> CreateWithDelta(
+      const std::vector<std::vector<at::Tensor>>& device_tensors,
+      const weight_sync::DeltaSyncOptions& delta,
+      std::optional<int> local_port = std::nullopt, int parallelism = 1,
+      std::optional<int> listener_port = std::nullopt,
+      std::optional<std::string> bind_ip = std::nullopt,
+      bool unsafe_skip_buffer_lock = true, bool auto_h2d = false,
+      std::optional<std::vector<int64_t>> global_shard_indices = std::nullopt);
 
+  // Rebinds `num_weight_layers()` layers (excluding host-only delta patch
+  // layers) of `num_shards()` shards each; an empty `device_tensors` unbinds.
   absl::Status BindWeights(
       const std::vector<std::vector<at::Tensor>>& device_tensors);
 #endif
+  // Creates a device-backed synchronizer from already unpacked PJRT buffers,
+  // optionally enabling delta sync via `delta` (empty leaves delta sync off).
+  // Unlike Create(), it keeps no tensors, so the buffers are not re-resolved
+  // before transfers; the caller keeps them alive and in place.
+  static absl::StatusOr<std::unique_ptr<WeightSynchronizer>>
+  CreateFromLayerBuffers(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+      const weight_sync::DeltaSyncOptions& delta = {},
+      std::optional<int> local_port = std::nullopt, int parallelism = 1,
+      std::optional<int> listener_port = std::nullopt,
+      std::optional<std::string> bind_ip = std::nullopt,
+      bool unsafe_skip_buffer_lock = true, bool auto_h2d = false,
+      std::optional<std::vector<int64_t>> global_shard_indices = std::nullopt);
+  // Rebinds device buffers in-place from unpacked PJRT handles. Expects
+  // `num_weight_layers()` layers (excluding host-only delta patch layers) and
+  // `num_shards()` shards in every layer.
+  absl::Status BindLayerBuffers(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>&
+          layer_buffers);
   // Releases all bound device tensors and TPU HBM buffer holds while keeping
   // the synchronizer (host staging memory, listeners, controller registration)
   // alive for a later BindWeights(). D2h()/H2d() and pushes that must read
@@ -98,6 +129,11 @@ class WeightSynchronizer {
   void DrainPendingH2d();
   absl::Status WaitForTransferCompletion(uint64_t uuid = 0);
 
+  // The patch layers of delta sync, in layer order; empty when it is off.
+  std::vector<weight_sync::DeltaPatchLayerInfo> delta_patch_layers() const;
+  // See WeightSynchronizerBase::StagingGeneration().
+  uint64_t StagingGeneration(size_t layer_idx) const;
+
   weight_sync::WeightSyncMetrics GetMetrics() const;
   void ResetMetrics();
 
@@ -116,6 +152,7 @@ class WeightSynchronizer {
   std::vector<RaidenTransferEndpoint> get_local_endpoints() const;
 
   size_t num_layers() const;
+  size_t num_weight_layers() const;
   size_t num_shards() const;
   size_t slice_byte_size() const;
 
@@ -146,10 +183,27 @@ class WeightSynchronizer {
       double test_only_simulated_ingress_gbps = 0.0);
 
  private:
-  // Used by test_only_create_cpu_instance(); adopts an already constructed
-  // `base`.
+  // Used by test_only_create_cpu_instance() and CreateFromLayerBuffers();
+  // adopts an already constructed `base`.
   explicit WeightSynchronizer(
       std::unique_ptr<weight_sync::WeightSynchronizerBase> base);
+
+  // Creates the base over `layer_buffers`, with delta sync when `delta` is
+  // non-empty, and sets its shard indices. Shared by Create(),
+  // CreateWithDelta() and CreateFromLayerBuffers().
+  static absl::StatusOr<std::unique_ptr<weight_sync::WeightSynchronizerBase>>
+  CreateBase(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+      const weight_sync::DeltaSyncOptions& delta, std::optional<int> local_port,
+      int parallelism, std::optional<int> listener_port,
+      std::optional<std::string> bind_ip, bool unsafe_skip_buffer_lock,
+      bool auto_h2d, std::optional<std::vector<int64_t>> global_shard_indices);
+
+  // Returns InvalidArgument unless `layer_buffers` has `num_weight_layers()`
+  // non-empty layers of `num_shards()` shards each.
+  absl::Status CheckLayerBuffers(
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers)
+      const;
 #ifndef WITHOUT_PYTHON
   // The bound tensors and the handles that pin their device buffers; defined
   // in the .cc file.

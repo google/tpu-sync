@@ -108,6 +108,19 @@ absl::StatusOr<std::unique_ptr<WeightSynchronizer>> WeightSynchronizer::Create(
     std::optional<int> listener_port, std::optional<std::string> bind_ip,
     bool unsafe_skip_buffer_lock, bool auto_h2d,
     std::optional<std::vector<int64_t>> global_shard_indices) {
+  return CreateWithDelta(device_tensors, weight_sync::DeltaSyncOptions{},
+                         local_port, parallelism, listener_port,
+                         std::move(bind_ip), unsafe_skip_buffer_lock, auto_h2d,
+                         std::move(global_shard_indices));
+}
+
+absl::StatusOr<std::unique_ptr<WeightSynchronizer>>
+WeightSynchronizer::CreateWithDelta(
+    const std::vector<std::vector<at::Tensor>>& device_tensors,
+    const weight_sync::DeltaSyncOptions& delta, std::optional<int> local_port,
+    int parallelism, std::optional<int> listener_port,
+    std::optional<std::string> bind_ip, bool unsafe_skip_buffer_lock,
+    bool auto_h2d, std::optional<std::vector<int64_t>> global_shard_indices) {
   try {
     UnpackedTensors unpacked = UnpackTorchTensors(
         device_tensors, unsafe_skip_buffer_lock, kFoldedViews);
@@ -118,17 +131,9 @@ absl::StatusOr<std::unique_ptr<WeightSynchronizer>> WeightSynchronizer::Create(
     }
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<weight_sync::WeightSynchronizerBase> base,
-        weight_sync::WeightSynchronizerBase::Create(
-            unpacked.buffers, local_port, /*external_host_ptrs=*/std::nullopt,
-            unsafe_skip_buffer_lock, parallelism, listener_port,
-            std::move(bind_ip), /*layer_names=*/std::vector<std::string>{},
-            auto_h2d));
-    std::vector<int> local_shard_indices(base->num_shards());
-    std::iota(local_shard_indices.begin(), local_shard_indices.end(), 0);
-    base->SetLocalShardIndices(std::move(local_shard_indices));
-    if (global_shard_indices.has_value()) {
-      base->SetGlobalShardIndices(*std::move(global_shard_indices));
-    }
+        CreateBase(unpacked.buffers, delta, local_port, parallelism,
+                   listener_port, std::move(bind_ip), unsafe_skip_buffer_lock,
+                   auto_h2d, std::move(global_shard_indices)));
     auto bound = std::make_shared<BoundTensors>(unsafe_skip_buffer_lock);
     {
       absl::MutexLock lock(bound->mu);
@@ -160,17 +165,7 @@ absl::Status WeightSynchronizer::BindWeights(
       UnbindWeights();
       return absl::OkStatus();
     }
-    if (layer_buffers.size() != base_->num_weight_layers()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Layer count mismatch in BindWeights: expected ",
-                       base_->num_weight_layers(), ", got ",
-                       layer_buffers.size()));
-    }
-    if (layer_buffers[0].size() != num_shards()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Shard count mismatch in BindWeights: expected ",
-                       num_shards(), ", got ", layer_buffers[0].size()));
-    }
+    ABSL_RETURN_IF_ERROR(CheckLayerBuffers(layer_buffers));
     // `base_->BindWeights` drains any in-flight D2H before taking its resolver
     // lock and invoking `on_rebind`, so `bound_->mu` is never held across a
     // future and concurrent resolves see either the old or new tensors/buffers.
@@ -186,6 +181,84 @@ absl::Status WeightSynchronizer::BindWeights(
   }
 }
 #endif
+
+absl::StatusOr<std::unique_ptr<WeightSynchronizer>>
+WeightSynchronizer::CreateFromLayerBuffers(
+    const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+    const weight_sync::DeltaSyncOptions& delta, std::optional<int> local_port,
+    int parallelism, std::optional<int> listener_port,
+    std::optional<std::string> bind_ip, bool unsafe_skip_buffer_lock,
+    bool auto_h2d, std::optional<std::vector<int64_t>> global_shard_indices) {
+  if (layer_buffers.empty()) {
+    return absl::InvalidArgumentError(
+        "WeightSynchronizer::CreateFromLayerBuffers: no layer buffers");
+  }
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<weight_sync::WeightSynchronizerBase> base,
+      CreateBase(layer_buffers, delta, local_port, parallelism, listener_port,
+                 std::move(bind_ip), unsafe_skip_buffer_lock, auto_h2d,
+                 std::move(global_shard_indices)));
+  return absl::WrapUnique(new WeightSynchronizer(std::move(base)));
+}
+
+absl::StatusOr<std::unique_ptr<weight_sync::WeightSynchronizerBase>>
+WeightSynchronizer::CreateBase(
+    const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
+    const weight_sync::DeltaSyncOptions& delta, std::optional<int> local_port,
+    int parallelism, std::optional<int> listener_port,
+    std::optional<std::string> bind_ip, bool unsafe_skip_buffer_lock,
+    bool auto_h2d, std::optional<std::vector<int64_t>> global_shard_indices) {
+  std::unique_ptr<weight_sync::WeightSynchronizerBase> base;
+  if (delta.layers.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        base, weight_sync::WeightSynchronizerBase::Create(
+                  layer_buffers, local_port,
+                  /*external_host_ptrs=*/std::nullopt, unsafe_skip_buffer_lock,
+                  parallelism, listener_port, std::move(bind_ip),
+                  /*layer_names=*/std::vector<std::string>{}, auto_h2d));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        base, weight_sync::WeightSynchronizerBase::CreateWithDelta(
+                  layer_buffers, delta, local_port, unsafe_skip_buffer_lock,
+                  parallelism, listener_port, std::move(bind_ip),
+                  /*layer_names=*/std::vector<std::string>{}, auto_h2d));
+  }
+  std::vector<int> local_shard_indices(base->num_shards());
+  std::iota(local_shard_indices.begin(), local_shard_indices.end(), 0);
+  base->SetLocalShardIndices(std::move(local_shard_indices));
+  if (global_shard_indices.has_value()) {
+    base->SetGlobalShardIndices(*std::move(global_shard_indices));
+  }
+  return base;
+}
+
+absl::Status WeightSynchronizer::CheckLayerBuffers(
+    const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers)
+    const {
+  if (layer_buffers.empty()) {
+    return absl::InvalidArgumentError(
+        "Empty layer buffers provided to BindWeights");
+  }
+  if (layer_buffers.size() != num_weight_layers()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Layer count mismatch in BindWeights: expected ",
+                     num_weight_layers(), ", got ", layer_buffers.size()));
+  }
+  for (size_t i = 0; i < layer_buffers.size(); ++i) {
+    if (layer_buffers[i].size() != num_shards()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Shard count mismatch in BindWeights at layer ", i, ": expected ",
+          num_shards(), ", got ", layer_buffers[i].size()));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status WeightSynchronizer::BindLayerBuffers(
+    const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers) {
+  ABSL_RETURN_IF_ERROR(CheckLayerBuffers(layer_buffers));
+  return base_->BindWeights(layer_buffers);
+}
 
 void WeightSynchronizer::UnbindWeights() {
   if (base_) {
@@ -239,6 +312,15 @@ absl::Status WeightSynchronizer::WaitForTransferCompletion(uint64_t uuid) {
   return base_->WaitForTransferCompletion(uuid);
 }
 
+std::vector<weight_sync::DeltaPatchLayerInfo>
+WeightSynchronizer::delta_patch_layers() const {
+  return base_->delta_patch_layers();
+}
+
+uint64_t WeightSynchronizer::StagingGeneration(size_t layer_idx) const {
+  return base_->StagingGeneration(layer_idx);
+}
+
 weight_sync::WeightSyncMetrics WeightSynchronizer::GetMetrics() const {
   return base_->GetMetrics();
 }
@@ -280,6 +362,10 @@ std::vector<RaidenTransferEndpoint> WeightSynchronizer::get_local_endpoints()
 }
 
 size_t WeightSynchronizer::num_layers() const { return base_->num_layers(); }
+
+size_t WeightSynchronizer::num_weight_layers() const {
+  return base_->num_weight_layers();
+}
 
 size_t WeightSynchronizer::num_shards() const { return base_->num_shards(); }
 

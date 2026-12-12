@@ -39,3 +39,27 @@ cc_library(
 # Needs a GPU: run with --config=cuda. It is manual so that builds without the
 # CUDA config do not pick it up. Not exported: it links the GPU plugin statically
 # and uses google3 test helpers.
+
+# Raiden's mapping from a DLPack device to a PJRT memory space.
+cc_library(
+    name = "dlpack_device",
+    srcs = ["dlpack_device.cc"],
+    hdrs = ["dlpack_device.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@dlpack",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt:pjrt_common",
+        "@xla//xla/pjrt:pjrt_compiler",
+    ],
+)
+
+# Needs a GPU: run with --config=cuda.

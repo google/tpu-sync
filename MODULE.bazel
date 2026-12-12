@@ -89,6 +89,7 @@ single_version_override(
 third_party = use_extension("@xla//third_party/extensions:third_party.bzl", "third_party_ext")
 use_repo(
     third_party,
+    "dlpack",
     "nanobind",
     "stablehlo",
 )

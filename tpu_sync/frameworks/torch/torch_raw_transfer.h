@@ -54,8 +54,8 @@ class PinnedHostView {
 
   PinnedHostView(const PinnedHostView&) = delete;
   PinnedHostView& operator=(const PinnedHostView&) = delete;
-  PinnedHostView(PinnedHostView&&) = default;
-  PinnedHostView& operator=(PinnedHostView&&) = default;
+  PinnedHostView(PinnedHostView&&) = delete;
+  PinnedHostView& operator=(PinnedHostView&&) = delete;
 
   uintptr_t DataPtr() const;
   size_t SizeBytes() const;

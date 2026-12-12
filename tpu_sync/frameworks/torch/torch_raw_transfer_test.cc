@@ -18,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "ATen/ops/equal.h"
@@ -274,6 +275,11 @@ xla::PjRtMemorySpace* FindPinnedHostMemorySpace(xla::PjRtDevice* device) {
   return nullptr;
 }
 
+static_assert(!std::is_copy_constructible_v<PinnedHostView>);
+static_assert(!std::is_copy_assignable_v<PinnedHostView>);
+static_assert(!std::is_move_constructible_v<PinnedHostView>);
+static_assert(!std::is_move_assignable_v<PinnedHostView>);
+
 TEST_F(TorchRawTransferTest, PinnedHostView1DAnd2DRoundTrip) {
   xla::PjRtMemorySpace* pinned_host = FindPinnedHostMemorySpace(device_);
   ASSERT_NE(pinned_host, nullptr);
@@ -372,7 +378,8 @@ TEST_F(TorchRawTransferTest, RaidenBufferHandleCApiGetHostPointer) {
   };
 
   PJRT_RawBuffer_Extension ext{};
-  ext.base.struct_size = PJRT_RawBuffer_Extension_STRUCT_SIZE;
+  ext.base.struct_size = PJRT_STRUCT_SIZE(PJRT_RawBuffer_Extension,
+                                          PJRT_RawBuffer_GetHostPointer);
   ext.PJRT_RawBuffer_Destroy = +[](PJRT_RawBuffer_Destroy_Args*) -> PJRT_Error* {
     ++destroyed_buffers;
     return nullptr;
@@ -394,7 +401,8 @@ TEST_F(TorchRawTransferTest, RaidenBufferHandleCApiGetHostPointer) {
   EXPECT_THROW((void)make_handle(&ext).GetHostPointer(), std::runtime_error);
 
   ext.PJRT_RawBuffer_GetHostPointer = mock_get;
-  ext.base.struct_size = PJRT_RawBuffer_Extension_STRUCT_SIZE - sizeof(void*);
+  ext.base.struct_size = PJRT_STRUCT_SIZE(PJRT_RawBuffer_Extension,
+                                          PJRT_RawBuffer_CopyRawDeviceToHost);
   EXPECT_THROW((void)make_handle(&ext).GetHostPointer(), std::runtime_error);
   EXPECT_EQ(destroyed_buffers, 5);
 }

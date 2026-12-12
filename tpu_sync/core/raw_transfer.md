@@ -122,6 +122,27 @@ def transfer_h2d_batch(
 - Blocks until all transfers in the batch are complete.
 - Arguments are similar to `transfer_d2h_batch`.
 
+### `PinnedHostView` (Torch)
+
+Thin RAII view that acquires a `RaidenBufferHandle` raw-buffer reference on an existing `pinned_host` TorchTPU tensor (e.g., created via `torch.ops.ao.offload`) and exposes its host virtual address (`GetHostPointer()`) and physical on-device layout without holding a PJRT external-reference buffer lock across compiled executions.
+
+```python
+with raw_transfer.PinnedHostView(tpu_tensor) as view:
+    addr = view.data_ptr                  # int: host virtual address via GetHostPointer()
+    nbytes = view.size_bytes              # int: physical buffer size in bytes (includes tile padding)
+    layout = view.layout                  # str: XLA physical layout string, e.g. "{1,0:T(8,128)}"
+    minor_to_major = view.minor_to_major  # list[int]: physical minor-to-major dimension order
+    tiles = view.tiles                    # list[list[int]]: XLA tile dimensions
+```
+
+- **Constructor**: `PinnedHostView(tpu_tensor)` — materializes and awaits the underlying `PjRtBuffer`, verifies its memory space is `pinned_host` / `PINNED_HOST`, acquires a `RaidenBufferHandle` raw-buffer reference, and retains both `TensorBufferHandle` and `RaidenBufferHandle` until `close()` or destruction. Throws `ValueError` (`std::invalid_argument`) for non-TPU, non-contiguous, partial-view, or non-`pinned_host` tensors (or if the raw buffer returns no host-accessible pointer).
+- **`data_ptr`**: Real CPU virtual address (`int`), or `0` after `close()`.
+- **`size_bytes`**: Physical buffer byte size from `GetOnDeviceSizeInBytes()` (`int`), or `0` after `close()`. Includes any device tile padding.
+- **`layout` / `minor_to_major` / `tiles`**: Physical on-device layout metadata (`""` / `[]` / `[]` after `close()` or if the shape has no layout).
+- **`is_closed` / `close()`**: Idempotently releases the underlying `RaidenBufferHandle` and `TensorBufferHandle` references and clears `data_ptr`, `size_bytes`, and layout fields. Also supports the Python context-manager protocol (`__enter__` / `__exit__`).
+- **Layout & padding**: By default, `pinned_host` buffers (including `torch.ops.ao.offload` tensors) retain their TPU tiled device layout rather than row-major, and `size_bytes` includes tile padding. `tpu_sync` does not convert layout; host code reading or writing `data_ptr` must follow the physical layout reported by the view (or use a 1D page-aligned buffer).
+- **Torch-side writes & donation**: `tpu_sync` cannot prevent PyTorch ops (`copy_`, `zero_`, `fill_`, `load_state_dict`, etc.) or compiled-graph buffer donation from rebinding `tpu_tensor` to a new buffer while `PinnedHostView` keeps the previous raw buffer alive (which would silently split host and model memory). Callers must guarantee `tpu_tensor` is neither overwritten from PyTorch nor donated while the view is active, and call `close()` before tearing down host workers.
+
 ## Requirements & Constraints
 - **Rank**: Array rank must be >= 3 for **partial copies**. Full array copies are supported for lower ranks (e.g., 1D and 2D arrays).
 - **Alignment**: For **partial copies**, the product of all non-major dimensions multiplied by the element size in bytes must be a multiple of the device tile size (typically 4KB). This constraint is relaxed for full array copies.

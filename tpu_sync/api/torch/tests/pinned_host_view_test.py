@@ -22,10 +22,8 @@ import torch
 try:
   import torch_tpu  # noqa: F401  # pylint: disable=g-import-not-at-top,unused-import
   from torch._functorch._activation_offloading import offload_ops  # noqa: F401  # pylint: disable=g-import-not-at-top,unused-import
-  from torch_tpu._internal import sync as tpu_sync  # pylint: disable=g-import-not-at-top
 except ImportError:
   torch_tpu = None
-  tpu_sync = None
 
 from tpu_sync.api.torch import raw_transfer  # pylint: disable=g-import-not-at-top
 
@@ -50,9 +48,9 @@ class PinnedHostViewTest(absltest.TestCase):
 
   def _make_offload(self, shape):
     dev = torch.zeros(shape, dtype=torch.int32, device="tpu")
-    tpu_sync.synchronize([dev], wait=True)
+    torch.accelerator.synchronize()
     off = torch.ops.ao.offload(dev)
-    tpu_sync.synchronize([off], wait=True)
+    torch.accelerator.synchronize()
     return off, dev.device
 
   def test_1d_ao_offload_roundtrip(self):
@@ -72,7 +70,7 @@ class PinnedHostViewTest(absltest.TestCase):
     self.assertEqual(view.data_ptr, 0)
     self.assertEqual(view.layout, "")
     reloaded = torch.ops.ao.reload(off, dev)
-    tpu_sync.synchronize([reloaded], wait=True)
+    torch.accelerator.synchronize()
     self.assertTrue(
         torch.equal(reloaded.cpu(), torch.arange(1000, 1000 + count, dtype=torch.int32))
     )
@@ -95,12 +93,12 @@ class PinnedHostViewTest(absltest.TestCase):
           expected[r, c] = val
 
     reloaded = torch.ops.ao.reload(off, dev)
-    tpu_sync.synchronize([reloaded], wait=True)
+    torch.accelerator.synchronize()
     self.assertTrue(torch.equal(reloaded.cpu(), expected))
 
   def test_rejects_hbm_and_cpu(self):
     hbm = torch.zeros((16, 64), dtype=torch.int32, device="tpu")
-    tpu_sync.synchronize([hbm], wait=True)
+    torch.accelerator.synchronize()
     with self.assertRaises(ValueError):
       raw_transfer.PinnedHostView(hbm)
     with self.assertRaises(ValueError):

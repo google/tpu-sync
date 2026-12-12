@@ -107,8 +107,13 @@ void BindTorchRawTransfer(nb::module_& m) {
           "__enter__",
           [](PinnedHostView& self) -> PinnedHostView& { return self; },
           nb::rv_policy::reference)
-      .def("__exit__", [](PinnedHostView& self, nb::object, nb::object,
-                          nb::object) { self.Close(); });
+      .def(
+          "__exit__",
+          [](PinnedHostView& self, nb::object, nb::object, nb::object) {
+            self.Close();
+          },
+          nb::arg("exc_type").none(), nb::arg("exc_val").none(),
+          nb::arg("exc_tb").none());
 
   auto future_cls =
       nb::class_<PjRtCopyFuture>(m, "PjRtCopyFuture")

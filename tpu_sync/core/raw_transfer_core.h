@@ -254,7 +254,9 @@ struct RaidenBufferHandle {
     if (c_hold && c_raw_buffer) {
       const PJRT_RawBuffer_Extension* extension = c_hold->extension;
       if (extension == nullptr ||
-          extension->base.struct_size < PJRT_RawBuffer_Extension_STRUCT_SIZE ||
+          extension->base.struct_size <
+              PJRT_STRUCT_SIZE(PJRT_RawBuffer_Extension,
+                               PJRT_RawBuffer_GetHostPointer) ||
           extension->PJRT_RawBuffer_GetHostPointer == nullptr) {
         throw std::runtime_error(
             "PJRT RawBuffer extension does not support GetHostPointer");

@@ -198,6 +198,10 @@ class KVCacheManagerWithTransfer {
           std::nullopt,
       BlockLocation source = BlockLocation::kDevice);
 
+  // Withdraws a live host registration before its first pull is admitted.
+  // A successful withdrawal is reported once by the usual completion poll.
+  virtual bool CancelRead(uint64_t uuid);
+
   // Pulls `remote_block_ids` of the producer at `remote_endpoint` into
   // `local_block_ids`. With `destination` kDevice the blocks land in host
   // staging (`local_host_block_ids` when given, else blocks leased from the

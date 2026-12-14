@@ -63,3 +63,31 @@ cc_library(
 )
 
 # Needs a GPU: run with --config=cuda.
+
+cc_library(
+    name = "dlpack_buffer",
+    srcs = ["dlpack_buffer.cc"],
+    hdrs = ["dlpack_buffer.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":device_memory_buffer",
+        ":dlpack_device",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@dlpack",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/python:dlpack_types",
+    ],
+)
+
+# Needs a GPU: run with --config=cuda. It is manual so that builds without the
+# CUDA config do not pick it up.

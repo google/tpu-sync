@@ -631,6 +631,7 @@ NB_MODULE(_tpu_raiden_torch, m) {
       .def("notify_for_read", &KVCacheManager::NotifyForRead, nb::arg("req_id"),
            nb::arg("uuid"), nb::arg("block_ids"),
            nb::arg("source") = tpu_raiden::BlockLocation::kDevice)
+      .def("cancel_read", &KVCacheManager::CancelRead, nb::arg("uuid"))
       .def(
           "start_read",
           [](KVCacheManager& self, const std::string& req_id, uint64_t uuid,

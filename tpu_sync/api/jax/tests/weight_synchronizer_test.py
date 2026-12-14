@@ -23,6 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from tpu_sync.api.jax import weight_synchronizer
+from tpu_sync.api.testing import delta_test_util
 from tpu_sync.common.control_pipe import control_pipe_client
 from tpu_sync.rpc import raiden_service_pb2
 
@@ -49,60 +50,6 @@ def _send_control_request(
   response = raiden_service_pb2.ControlResponse()
   response.ParseFromString(resp_bytes)
   return response
-
-
-_RDLT_MAGIC = 0x544C4452  # "RDLT"
-_RDLT_VERSION = 1
-_RDLT_HEADER_WORDS = 16
-_RDLT_STATUS_OK = 0
-_CRC32C_POLY = 0x82F63B78
-
-
-def _crc32c(data: bytes) -> int:
-  crc = 0xFFFFFFFF
-  for byte in data:
-    crc ^= byte
-    for _ in range(8):
-      crc = (crc >> 1) ^ _CRC32C_POLY if (crc & 1) else (crc >> 1)
-  return crc ^ 0xFFFFFFFF
-
-
-def _encode_i8_segment(
-    *,
-    base_gen: int,
-    new_gen: int,
-    shard_elements: int,
-    capacity: int,
-    entries: list[tuple[int, int]],
-) -> np.ndarray:
-  num_pages = 1
-  words = np.zeros(_RDLT_HEADER_WORDS + num_pages + capacity, dtype=np.uint32)
-  words[0] = _RDLT_MAGIC
-  words[1] = _RDLT_VERSION
-  words[2] = 1  # element_size = 1 byte
-  words[3] = _RDLT_STATUS_OK
-  words[4] = base_gen & 0xFFFFFFFF
-  words[5] = (base_gen >> 32) & 0xFFFFFFFF
-  words[6] = new_gen & 0xFFFFFFFF
-  words[7] = (new_gen >> 32) & 0xFFFFFFFF
-  words[8] = shard_elements & 0xFFFFFFFF
-  words[9] = (shard_elements >> 32) & 0xFFFFFFFF
-  words[10] = capacity
-  words[11] = len(entries)
-  words[12] = len(entries) & 0xFFFFFFFF
-  words[13] = (len(entries) >> 32) & 0xFFFFFFFF
-  words[14] = num_pages
-  words[16] = len(entries)  # directory[0]
-  for i, (idx, val) in enumerate(entries):
-    words[17 + i] = ((idx & 0xFFFFFF) << 8) | (val & 0xFF)
-  crc_bytes = (
-      words[:15].tobytes()
-      + words[
-          _RDLT_HEADER_WORDS : _RDLT_HEADER_WORDS + num_pages + len(entries)
-      ].tobytes()
-  )
-  words[15] = _crc32c(crc_bytes)
-  return words
 
 
 class _StubShard:
@@ -907,14 +854,14 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
             "patch_layer_idx": 2,
             "weight_layer_idx": 0,
             "patch_capacity": 64,
-            "segment_words": _RDLT_HEADER_WORDS + 1 + 64,
+            "segment_words": delta_test_util.segment_words(64),
             "segments_per_shard": [4, 4, 4, 4],
         }],
     )
     self.assertEqual(ws.staging_generation(0), 0)
     self.assertEqual(ws.staging_generation(1), 0)
     patch_buf = ws.get_host_buffer(layer_idx=2, shard_idx=0)
-    self.assertEqual(patch_buf.size, 4 * (_RDLT_HEADER_WORDS + 1 + 64) * 4)
+    self.assertEqual(patch_buf.size, 4 * delta_test_util.segment_words(64) * 4)
 
     # Integer validation traps on h2d(uuid), wait_for_transfer_completion(uuid),
     # and staging_generation(layer_idx), plus numpy.integer parity with FFI.
@@ -955,7 +902,7 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
         ),
         (
             {5: {"patch_capacity": 64, "sender_shards": [4, 4]}},
-            "names array 5",
+            "names layer 5",
         ),
         ({0: "not_a_mapping"}, "must be a mapping"),
         ({0: {"patch_capacity": 64}}, "invalid keys"),
@@ -1133,8 +1080,8 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
               np.full((4, 4), 9.0, dtype=np.float32).view(np.uint8).ravel()
           )
           # Source sender_shards=[4, 4] on [8, 16] => 2*4=8 elems per shard.
-          segs = [
-              _encode_i8_segment(
+          segs = b"".join(
+              delta_test_util.encode_i8_segment(
                   base_gen=full_uuid,
                   new_gen=delta_uuid,
                   shard_elements=8,
@@ -1142,11 +1089,11 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
                   entries=[(0, 11 + 4 * shard_idx + seg_idx)],
               )
               for seg_idx in range(segs_per_shard)
-          ]
+          )
           patch_buf = ws_delta_src.get_host_buffer(
               layer_idx=patch_layer_idx, shard_idx=shard_idx
           )
-          patch_buf[:patch_shard_bytes] = np.concatenate(segs).view(np.uint8)
+          patch_buf[:patch_shard_bytes] = np.frombuffer(segs, dtype=np.uint8)
 
         _run_layer_transfer(
             self,
@@ -1189,7 +1136,7 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
         # layer 0 keeps its prior staging_generation (Pass 1 validation fails
         # before modifying staging).
         bad_uuid = 92003
-        stale_seg = _encode_i8_segment(
+        stale_seg = delta_test_util.encode_i8_segment(
             base_gen=full_uuid,  # Stale: receiver now holds delta_uuid.
             new_gen=bad_uuid,
             shard_elements=8,
@@ -1200,9 +1147,9 @@ class WeightSynchronizerIntegrationTest(absltest.TestCase):
           patch_buf = ws_delta_src.get_host_buffer(
               layer_idx=patch_layer_idx, shard_idx=shard_idx
           )
-          patch_buf[:patch_shard_bytes] = np.tile(
-              stale_seg, segs_per_shard
-          ).view(np.uint8)
+          patch_buf[:patch_shard_bytes] = np.frombuffer(
+              stale_seg * segs_per_shard, dtype=np.uint8
+          )
         with self.assertRaisesRegex(RuntimeError, "base_generation|generation"):
           _run_layer_transfer(
               self,

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -729,6 +730,77 @@ NB_MODULE(_tpu_raiden_torch, m) {
            nb::arg("unsafe_skip_buffer_lock") = true,
            nb::arg("auto_h2d") = false,
            nb::arg("global_shard_indices") = nb::none())
+      // Each element of `delta_layers` describes one delta-encoded weight
+      // layer: (weight_layer_idx, patch_capacity, global_dimensions,
+      // sender_shards_per_dimension, shard_starts, shard_sizes), the last two
+      // with one entry per local shard.
+      .def_static(
+          "create_with_delta",
+          [](const std::vector<std::vector<at::Tensor>>& device_tensors,
+             const std::vector<std::tuple<
+                 size_t, uint32_t, std::vector<int64_t>, std::vector<int64_t>,
+                 std::vector<std::vector<int64_t>>,
+                 std::vector<std::vector<int64_t>>>>& delta_layers,
+             std::optional<int> local_port, int parallelism,
+             std::optional<int> listener_port,
+             std::optional<std::string> bind_ip, bool unsafe_skip_buffer_lock,
+             bool auto_h2d,
+             std::optional<std::vector<int64_t>> global_shard_indices) {
+            tpu_raiden::weight_sync::DeltaSyncOptions delta;
+            delta.layers.reserve(delta_layers.size());
+            for (const auto& [weight_layer_idx, patch_capacity,
+                              global_dimensions, sender_shards, shard_starts,
+                              shard_sizes] : delta_layers) {
+              if (shard_starts.size() != shard_sizes.size()) {
+                throw std::invalid_argument(absl::StrCat(
+                    "delta layer ", weight_layer_idx, ": shard_starts count (",
+                    shard_starts.size(), ") != shard_sizes count (",
+                    shard_sizes.size(), ")"));
+              }
+              tpu_raiden::weight_sync::DeltaLayerOptions layer;
+              layer.weight_layer_idx = weight_layer_idx;
+              layer.patch_capacity = patch_capacity;
+              layer.global_dimensions = global_dimensions;
+              layer.sender_shards_per_dimension = sender_shards;
+              layer.shard_boxes.reserve(shard_starts.size());
+              for (size_t i = 0; i < shard_starts.size(); ++i) {
+                layer.shard_boxes.push_back(
+                    {.start = shard_starts[i], .size = shard_sizes[i]});
+              }
+              delta.layers.push_back(std::move(layer));
+            }
+            return xla::ValueOrThrow(WeightSynchronizer::CreateWithDelta(
+                device_tensors, delta, local_port, parallelism, listener_port,
+                std::move(bind_ip), unsafe_skip_buffer_lock, auto_h2d,
+                std::move(global_shard_indices)));
+          },
+          nb::arg("device_tensors"), nb::arg("delta_layers"),
+          nb::arg("local_port") = nb::none(), nb::arg("parallelism") = 1,
+          nb::arg("listener_port") = nb::none(),
+          nb::arg("bind_ip") = nb::none(),
+          nb::arg("unsafe_skip_buffer_lock") = true,
+          nb::arg("auto_h2d") = false,
+          nb::arg("global_shard_indices") = nb::none())
+      // Returns (patch_layer_idx, weight_layer_idx, patch_capacity,
+      // segment_words, segments_per_shard) per patch layer.
+      .def("delta_patch_layers",
+           [](const WeightSynchronizer& self) {
+             std::vector<tpu_raiden::weight_sync::DeltaPatchLayerInfo> infos =
+                 self.delta_patch_layers();
+             std::vector<std::tuple<size_t, size_t, uint32_t, uint64_t,
+                                    std::vector<size_t>>>
+                 result;
+             result.reserve(infos.size());
+             for (const tpu_raiden::weight_sync::DeltaPatchLayerInfo& info :
+                  infos) {
+               result.emplace_back(info.patch_layer_idx, info.weight_layer_idx,
+                                   info.patch_capacity, info.segment_words,
+                                   info.segments_per_shard);
+             }
+             return result;
+           })
+      .def("staging_generation", &WeightSynchronizer::StagingGeneration,
+           nb::arg("layer_idx"))
       .def("test_only_set_bandwidth_limit",
            &WeightSynchronizer::test_only_set_bandwidth_limit,
            nb::arg("test_only_simulated_egress_gbps") = 0.0,
@@ -822,20 +894,22 @@ NB_MODULE(_tpu_raiden_torch, m) {
           nb::call_guard<nb::gil_scoped_release>())
       .def(
           "H2d",
-          [](WeightSynchronizer& self) {
-            auto status_or_future = self.H2d();
-            if (!status_or_future.ok()) {
+          [](WeightSynchronizer& self, std::optional<uint64_t> uuid) {
+            absl::StatusOr<raiden::PjRtCopyFuture> future =
+                self.H2d(uuid.value_or(0));
+            if (!future.ok()) {
               throw std::runtime_error(
-                  "WeightSynchronizer H2D failed: " +
-                  std::string(status_or_future.status().message()));
+                  absl::StrCat("WeightSynchronizer H2D failed: ",
+                               future.status().message()));
             }
-            absl::Status status = status_or_future.value().Await();
+            absl::Status status = future->Await();
             if (!status.ok()) {
-              throw std::runtime_error("WeightSynchronizer H2D copy failed: " +
-                                       std::string(status.message()));
+              throw std::runtime_error(absl::StrCat(
+                  "WeightSynchronizer H2D copy failed: ", status.message()));
             }
           },
-          nb::call_guard<nb::gil_scoped_release>())
+          nb::call_guard<nb::gil_scoped_release>(),
+          nb::arg("uuid") = nb::none())
       .def(
           "get_host_buffer",
           [](WeightSynchronizer& self, size_t layer_idx, size_t shard_idx)
@@ -872,6 +946,7 @@ NB_MODULE(_tpu_raiden_torch, m) {
              return py_eps;
            })
       .def_prop_ro("num_layers", &WeightSynchronizer::num_layers)
+      .def_prop_ro("num_weight_layers", &WeightSynchronizer::num_weight_layers)
       .def_prop_ro("num_shards", &WeightSynchronizer::num_shards)
       .def_prop_ro("slice_byte_size", &WeightSynchronizer::slice_byte_size)
       .def("get_metrics", &WeightSynchronizer::GetMetrics)

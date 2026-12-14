@@ -38,33 +38,6 @@ get_raiden_metrics_prometheus_text = (
 )
 flush_cloud_logging = _weight_synchronizer.flush_cloud_logging
 
-_DELTA_LAYER_KEYS = frozenset({"patch_capacity", "sender_shards"})
-_UINT32_MAX = (1 << 32) - 1
-_INT64_MAX = (1 << 63) - 1
-_UINT64_MAX = (1 << 64) - 1
-
-
-def _require_int(
-    value: Any,
-    name: str,
-    *,
-    min_value: int = 0,
-    max_value: int | None = None,
-) -> int:
-  """Converts an integer (rejecting bool) within `[min_value, max_value]`."""
-  if isinstance(value, bool) or not isinstance(value, (int, jax.numpy.integer)):
-    raise ValueError(
-        f"{name} must be an int (not bool), got {type(value).__name__}:"
-        f" {value!r}"
-    )
-  int_value = int(value)
-  if int_value < min_value:
-    raise ValueError(f"{name} must be >= {min_value}, got {int_value}")
-  if max_value is not None and int_value > max_value:
-    raise ValueError(f"{name} must be <= {max_value}, got {int_value}")
-  return int_value
-
-
 def _delta_layer_specs(
     jax_arrays: Sequence[Any],
     delta_layers: Mapping[int, Mapping[str, Any]],
@@ -85,57 +58,15 @@ def _delta_layer_specs(
   Raises:
     ValueError: If keys, counts, types, or shard slice steps are invalid.
   """
-  validated_indices: list[int] = []
-  for raw_idx in delta_layers:
-    layer_idx = _require_int(raw_idx, "delta_layers key", min_value=0)
-    if layer_idx >= len(jax_arrays):
-      raise ValueError(
-          f"delta_layers names array {layer_idx}, but there are"
-          f" {len(jax_arrays)} arrays"
-      )
-    validated_indices.append(layer_idx)
-
   specs = []
-  for layer_idx in sorted(validated_indices):
-    spec = delta_layers[layer_idx]
-    if not isinstance(spec, Mapping):
-      raise ValueError(
-          f"delta layer {layer_idx}: spec must be a mapping, got"
-          f" {type(spec).__name__}"
-      )
-    keys = set(spec.keys())
-    if keys != _DELTA_LAYER_KEYS:
-      missing = sorted(_DELTA_LAYER_KEYS - keys, key=repr)
-      extra = sorted(keys - _DELTA_LAYER_KEYS, key=repr)
-      raise ValueError(
-          f"delta layer {layer_idx}: invalid keys (missing={missing},"
-          f" unexpected={extra})"
-      )
-    patch_capacity = _require_int(
-        spec["patch_capacity"],
-        f"delta layer {layer_idx} patch_capacity",
-        min_value=1,
-        max_value=_UINT32_MAX,
+  for layer_idx in weight_sync_common.delta_layer_indices(
+      delta_layers, len(jax_arrays)
+  ):
+    patch_capacity, sender_shards = weight_sync_common.parse_delta_layer_spec(
+        layer_idx, delta_layers[layer_idx]
     )
-    raw_sender_shards = spec["sender_shards"]
-    if isinstance(raw_sender_shards, (str, bytes)) or not isinstance(
-        raw_sender_shards, Sequence
-    ):
-      raise ValueError(
-          f"delta layer {layer_idx}: sender_shards must be a sequence of ints,"
-          f" got {type(raw_sender_shards).__name__}"
-      )
     arr = jax_arrays[layer_idx]
     shape = [int(d) for d in arr.shape]
-    sender_shards = [
-        _require_int(
-            n,
-            f"delta layer {layer_idx} sender_shards[{dim_idx}]",
-            min_value=1,
-            max_value=_INT64_MAX,
-        )
-        for dim_idx, n in enumerate(raw_sender_shards)
-    ]
     if len(sender_shards) != len(shape):
       raise ValueError(
           f"delta layer {layer_idx}: sender_shards {sender_shards} does not"
@@ -213,11 +144,7 @@ class WeightSynchronizer:
         its sender shard count, or a local shard that is not a union of whole
         sender shards.
     """
-    if delta_layers is not None and not isinstance(delta_layers, Mapping):
-      raise ValueError(
-          "delta_layers must be a mapping or None, got"
-          f" {type(delta_layers).__name__}"
-      )
+    weight_sync_common.check_delta_layers_mapping(delta_layers)
     self._has_explicit_global_shard_indices = global_shard_indices is not None
     if global_shard_indices is None:
       if jax_arrays and hasattr(jax_arrays[0], "addressable_shards"):
@@ -349,9 +276,7 @@ class WeightSynchronizer:
       ValueError: If `uuid` is not an int (excluding bool) in `[0, 2**64)`.
       RuntimeError: If the copy fails, including a rejected delta patch.
     """
-    if uuid is not None:
-      uuid = _require_int(uuid, "uuid", min_value=0, max_value=_UINT64_MAX)
-    self._impl.H2d(uuid)
+    self._impl.H2d(weight_sync_common.require_uuid(uuid))
 
   def wait_for_transfer_completion(self, uuid: Optional[int] = None) -> None:
     """Blocks until the transfer finishes ingestion.
@@ -364,9 +289,9 @@ class WeightSynchronizer:
       RuntimeError: If the transfer fails (for example, with delta sync on,
         when a patch is rejected).
     """
-    if uuid is not None:
-      uuid = _require_int(uuid, "uuid", min_value=0, max_value=_UINT64_MAX)
-    self._impl.wait_for_transfer_completion(uuid)
+    self._impl.wait_for_transfer_completion(
+        weight_sync_common.require_uuid(uuid)
+    )
 
   def delta_patch_layers(self) -> list[dict[str, Any]]:
     """Returns the patch layers of delta sync, in layer order (empty when off).
@@ -374,22 +299,9 @@ class WeightSynchronizer:
     Each entry has "patch_layer_idx", "weight_layer_idx", "patch_capacity",
     "segment_words" (32-bit words per patch segment), and "segments_per_shard".
     """
-    return [
-        {
-            "patch_layer_idx": patch_layer_idx,
-            "weight_layer_idx": weight_layer_idx,
-            "patch_capacity": patch_capacity,
-            "segment_words": segment_words,
-            "segments_per_shard": list(segments_per_shard),
-        }
-        for (
-            patch_layer_idx,
-            weight_layer_idx,
-            patch_capacity,
-            segment_words,
-            segments_per_shard,
-        ) in self._impl.delta_patch_layers()
-    ]
+    return weight_sync_common.delta_patch_layers_to_dicts(
+        self._impl.delta_patch_layers()
+    )
 
   def staging_generation(self, layer_idx: int) -> int:
     """Returns the generation held in host staging for a weight layer.
@@ -407,10 +319,9 @@ class WeightSynchronizer:
       ValueError: If `layer_idx` is not an int (excluding bool) in
         `[0, num_weight_layers)`.
     """
-    layer_idx = _require_int(
-        layer_idx, "layer_idx", max_value=self.num_weight_layers - 1
+    return self._impl.staging_generation(
+        weight_sync_common.require_layer_idx(layer_idx, self.num_weight_layers)
     )
-    return self._impl.staging_generation(layer_idx)
 
   def test_only_set_skip_tiling(self, skip: bool | List[bool]) -> None:
     """Sets whether D2H/H2D should skip CPU tiling/detiling (for testing only)."""

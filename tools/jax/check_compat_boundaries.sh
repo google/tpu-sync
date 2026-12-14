@@ -33,6 +33,7 @@ COMPAT_FILES=(
   "tpu_sync/core/xla_compat.cc"
   "tpu_sync/frameworks/jax/jax_compat.h"
   "tpu_sync/frameworks/jax/jax_compat.cc"
+  "tpu_sync/frameworks/dlpack/dlpack_compat.cc"
 )
 
 # Version-fragile XLA and jaxlib headers.

@@ -146,6 +146,7 @@ nanobind_extension(
         "@dlpack",
         "@nanobind",
         "@rules_python//python/cc:current_py_cc_headers",
+        "@xla//xla:future",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt:pjrt_common",
     ],

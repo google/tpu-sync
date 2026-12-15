@@ -25,11 +25,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "nanobind/nanobind.h"
@@ -46,6 +48,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "dlpack/dlpack.h"
+#include "xla/future.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "tpu_sync/core/raw_transfer_core.h"
@@ -75,6 +78,33 @@ template <typename T>
 T ValueOrThrow(absl::StatusOr<T> value) {
   ThrowIfError(value.status());
   return std::move(value).value();
+}
+
+constexpr int kMaxPort = 65535;
+
+void ValidatePort(std::optional<int> port, const char* name) {
+  if (port.has_value() && (*port < 0 || *port > kMaxPort)) {
+    throw std::invalid_argument(absl::StrCat(name, " must be between 0 and ",
+                                             kMaxPort, ", got ", *port));
+  }
+}
+
+void ValidateParallelism(int parallelism) {
+  if (parallelism <= 0) {
+    throw std::invalid_argument(
+        absl::StrCat("parallelism must be positive, got ", parallelism));
+  }
+}
+
+void ValidateGlobalShardIndices(
+    const std::optional<std::vector<int64_t>>& global_shard_indices,
+    size_t num_shards) {
+  if (global_shard_indices.has_value() &&
+      global_shard_indices->size() != num_shards) {
+    throw std::invalid_argument(absl::StrCat(
+        "global_shard_indices length (", global_shard_indices->size(),
+        ") must match num_shards (", num_shards, ")"));
+  }
 }
 
 // Restores the CUDA context of the calling thread when it goes out of scope.
@@ -149,6 +179,14 @@ struct PjrtClient {
 };
 
 // A weight synchronizer with the views and the client that it uses.
+//
+// `FromTensors` and `HostOnly` take the same endpoint arguments as the
+// synchronizer of the torch module. A Raiden controller drives the
+// synchronizer through `listener_port` and plans the transfer from
+// `global_shard_indices`, the global index of each local shard.
+// TODO(b/592773664): Group the endpoint arguments in a struct if more of them
+// are added. Once a PJRT buffer is a first-class Raiden handle, configure the
+// endpoint in one place for all modules instead.
 class DLPackWeightSynchronizer {
  public:
   // `layers[l][s]` is shard `s` of layer `l`: a DLPack capsule, or an object
@@ -156,7 +194,28 @@ class DLPackWeightSynchronizer {
   static std::unique_ptr<DLPackWeightSynchronizer> FromTensors(
       const PjrtClient& client,
       const std::vector<std::vector<nb::object>>& layers,
-      std::optional<int> local_port) {
+      std::optional<int> local_port, std::optional<int> listener_port,
+      int parallelism, std::optional<std::string> bind_ip,
+      std::optional<std::vector<int64_t>> global_shard_indices) {
+    ValidatePort(local_port, "local_port");
+    ValidatePort(listener_port, "listener_port");
+    ValidateParallelism(parallelism);
+    if (layers.empty()) {
+      throw std::invalid_argument("layers must not be empty");
+    }
+    const size_t num_shards = layers[0].size();
+    for (size_t layer_idx = 0; layer_idx < layers.size(); ++layer_idx) {
+      if (layers[layer_idx].empty()) {
+        throw std::invalid_argument(
+            absl::StrCat("layer ", layer_idx, " has no shards"));
+      }
+      if (layers[layer_idx].size() != num_shards) {
+        throw std::invalid_argument(
+            absl::StrCat("layer ", layer_idx, " has ", layers[layer_idx].size(),
+                         " shards, expected ", num_shards));
+      }
+    }
+    ValidateGlobalShardIndices(global_shard_indices, num_shards);
     auto result = std::make_unique<DLPackWeightSynchronizer>();
     result->client_ = client.client;
     std::vector<std::vector<raiden::RaidenBufferHandle>> handles;
@@ -170,20 +229,45 @@ class DLPackWeightSynchronizer {
             raiden::RaidenBufferHandle::Acquire(result->views_.back().get())));
       }
     }
-    result->base_ =
-        ValueOrThrow(WeightSynchronizerBase::Create(handles, local_port));
+    result->base_ = ValueOrThrow(WeightSynchronizerBase::Create(
+        handles, local_port, /*external_host_ptrs=*/std::nullopt,
+        /*unsafe_skip_buffer_lock=*/false, parallelism, listener_port,
+        std::move(bind_ip)));
+    result->ConfigureShardIndices(std::move(global_shard_indices));
     return result;
   }
 
   // A synchronizer with host memory only, such as the receiving side of a
-  // test.
+  // test. `slice_byte_size` is the size of one shard, for all layers or per
+  // layer.
   static std::unique_ptr<DLPackWeightSynchronizer> HostOnly(
-      size_t num_layers, size_t num_shards, size_t slice_byte_size,
-      std::optional<int> local_port) {
+      size_t num_layers, size_t num_shards,
+      std::variant<size_t, std::vector<size_t>> slice_byte_size,
+      std::optional<int> local_port, std::optional<int> listener_port,
+      int parallelism, std::optional<std::string> bind_ip,
+      std::optional<std::vector<int64_t>> global_shard_indices) {
+    ValidatePort(local_port, "local_port");
+    ValidatePort(listener_port, "listener_port");
+    ValidateParallelism(parallelism);
+    ValidateGlobalShardIndices(global_shard_indices, num_shards);
+    std::vector<size_t> slice_byte_sizes;
+    if (std::holds_alternative<size_t>(slice_byte_size)) {
+      slice_byte_sizes.assign(num_layers, std::get<size_t>(slice_byte_size));
+    } else {
+      slice_byte_sizes =
+          std::get<std::vector<size_t>>(std::move(slice_byte_size));
+      if (slice_byte_sizes.size() != num_layers) {
+        throw std::invalid_argument(
+            absl::StrCat("slice_byte_size length (", slice_byte_sizes.size(),
+                         ") must match num_layers (", num_layers, ")"));
+      }
+    }
     auto result = std::make_unique<DLPackWeightSynchronizer>();
     result->base_ = ValueOrThrow(WeightSynchronizerBase::Create(
-        num_layers, num_shards, slice_byte_size, local_port,
-        /*host_blocks_to_allocate=*/1));
+        num_layers, num_shards, std::move(slice_byte_sizes), local_port,
+        /*host_blocks_to_allocate=*/1, parallelism, listener_port,
+        std::move(bind_ip)));
+    result->ConfigureShardIndices(std::move(global_shard_indices));
     return result;
   }
 
@@ -196,8 +280,20 @@ class DLPackWeightSynchronizer {
   }
 
   WeightSynchronizerBase& base() { return *base_; }
+  const WeightSynchronizerBase& base() const { return *base_; }
 
  private:
+  void ConfigureShardIndices(
+      std::optional<std::vector<int64_t>> global_shard_indices) {
+    std::vector<int> local_shard_indices(base_->num_shards());
+    std::iota(local_shard_indices.begin(), local_shard_indices.end(), 0);
+    base_->SetLocalShardIndices(std::move(local_shard_indices));
+    if (global_shard_indices.has_value()) {
+      ValidateGlobalShardIndices(global_shard_indices, base_->num_shards());
+      base_->SetGlobalShardIndices(*std::move(global_shard_indices));
+    }
+  }
+
   static std::unique_ptr<xla::PjRtBuffer> View(xla::PjRtClient* client,
                                                const nb::object& tensor) {
     nb::object capsule = tensor;
@@ -260,26 +356,55 @@ NB_MODULE(_tpu_raiden_dlpack, m) {
       });
 
   nb::class_<DLPackWeightSynchronizer>(m, "WeightSynchronizer")
-      .def_static("from_tensors", &DLPackWeightSynchronizer::FromTensors,
-                  nb::arg("client"), nb::arg("layers"),
-                  nb::arg("local_port") = nb::none(),
-                  nb::call_guard<CudaContextRestorer>(),
-                  "Creates a synchronizer whose device buffers are views of "
-                  "`layers[layer][shard]`, each a DLPack capsule or an object "
-                  "with `__dlpack__()`. The tensors must be on a device of "
-                  "`client`, contiguous, and not written while a transfer "
-                  "reads them. The writes to them must have finished before "
-                  "a push, for example after `torch.cuda.synchronize()`. A "
-                  "tensor that requires gradient is read through `detach()`.")
-      .def_static("host_only", &DLPackWeightSynchronizer::HostOnly,
-                  nb::arg("num_layers"), nb::arg("num_shards"),
-                  nb::arg("slice_byte_size"),
-                  nb::arg("local_port") = nb::none(),
-                  nb::call_guard<CudaContextRestorer>())
+      .def_static(
+          "from_tensors", &DLPackWeightSynchronizer::FromTensors,
+          nb::arg("client"), nb::arg("layers"),
+          nb::arg("local_port") = nb::none(),
+          nb::arg("listener_port") = nb::none(), nb::arg("parallelism") = 1,
+          nb::arg("bind_ip") = nb::none(),
+          nb::arg("global_shard_indices") = nb::none(),
+          nb::call_guard<CudaContextRestorer>(),
+          "Creates a sender-only synchronizer whose device buffers are views "
+          "of `layers[layer][shard]`, each a DLPack capsule or an object with "
+          "`__dlpack__()`. The tensors must be on a device of `client` and "
+          "contiguous. Any writes to them must finish before starting a push "
+          "or controller transfer (for example after "
+          "`torch.cuda.synchronize()`), and the tensors must not be written "
+          "until the transfer completes. A tensor that requires gradient is "
+          "read through `detach()`. With `listener_port`, a Raiden controller "
+          "can drive the synchronizer; register its variables with "
+          "`untiled=True` (or pass `skip_tiling={layer: False, ...}` to "
+          "`start_transfer`) because GPU tensors are row-major rather than "
+          "TPU-tiled. `global_shard_indices` gives the global index of each "
+          "local shard.")
+      .def_static(
+          "host_only", &DLPackWeightSynchronizer::HostOnly,
+          nb::arg("num_layers"), nb::arg("num_shards"),
+          nb::arg("slice_byte_size"), nb::arg("local_port") = nb::none(),
+          nb::arg("listener_port") = nb::none(), nb::arg("parallelism") = 1,
+          nb::arg("bind_ip") = nb::none(),
+          nb::arg("global_shard_indices") = nb::none(),
+          nb::call_guard<CudaContextRestorer>(),
+          "Creates a synchronizer with host memory only. `slice_byte_size` "
+          "is the size of one shard, for all layers or per layer.")
       .def_prop_ro("local_port",
                    [](DLPackWeightSynchronizer& self) {
                      return self.base().local_port();
                    })
+      .def_prop_ro("listener_port",
+                   [](DLPackWeightSynchronizer& self) {
+                     return self.base().listener_port();
+                   })
+      .def(
+          "wait_for_transfer_completion",
+          [](DLPackWeightSynchronizer& self, std::optional<uint64_t> uuid) {
+            ThrowIfError(
+                self.base().WaitForTransferCompletion(uuid.value_or(0)));
+          },
+          nb::arg("uuid") = nb::none(),
+          nb::call_guard<nb::gil_scoped_release, CudaContextRestorer>(),
+          "Waits until the transfer `uuid` (or any transfer when `None`) "
+          "has arrived.")
       .def(
           "push_weights",
           [](DLPackWeightSynchronizer& self,
@@ -292,15 +417,21 @@ NB_MODULE(_tpu_raiden_dlpack, m) {
           "(\"ip:port\" of the receivers).")
       .def(
           "host_buffer",
-          [](DLPackWeightSynchronizer& self, size_t layer_idx,
+          [](const DLPackWeightSynchronizer& self, size_t layer_idx,
              size_t shard_idx) {
-            absl::Span<uint8_t> buffer =
-                ValueOrThrow(self.base().GetHostBuffer(layer_idx, shard_idx));
-            return nb::bytes(reinterpret_cast<const char*>(buffer.data()),
-                             buffer.size());
+            xla::Future<absl::Span<const uint8_t>> future =
+                self.base().GetHostBufferWithLocalIndex(layer_idx, shard_idx);
+            absl::StatusOr<absl::Span<const uint8_t>> buffer;
+            {
+              nb::gil_scoped_release release;
+              buffer = std::move(future).Await();
+            }
+            absl::Span<const uint8_t> span = ValueOrThrow(std::move(buffer));
+            return nb::bytes(reinterpret_cast<const char*>(span.data()),
+                             span.size());
           },
           nb::arg("layer_idx") = 0, nb::arg("shard_idx") = 0,
-          "Returns a copy of the host staging buffer of one shard.");
+          "Returns a copy of the host staging buffer of one local shard.");
 }
 
 }  // namespace tpu_raiden::dlpack

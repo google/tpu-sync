@@ -345,6 +345,12 @@ NB_MODULE(_tpu_raiden_torch, m) {
           },
           nb::arg("uuid"))
       .def(
+          "cancel",
+          [](KVCacheManager& self, uint64_t uuid) {
+            return self.CancelTransferAndCheckSettled(uuid);
+          },
+          nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>())
+      .def(
           "plan_host_blocks",
           [](KVCacheManager& self, uint64_t uuid,
              const std::vector<int64_t>& block_ids) {
@@ -718,6 +724,8 @@ NB_MODULE(_tpu_raiden_torch, m) {
           nb::arg("configs"), "Registers optional backends on this worker.");
   tpu_raiden::torch_bindings::BindPoolApi<tpu_raiden::RaidenFuture>(
       manager_cls);
+  manager_cls.attr("SUPPORTS_CANCEL") = true;
+  m.attr("SUPPORTS_CANCEL") = true;
 
   // =========================================================================
   // 3. Bind WeightSynchronizer

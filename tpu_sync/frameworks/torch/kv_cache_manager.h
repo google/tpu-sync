@@ -278,6 +278,10 @@ class KVCacheManager {
     return torch_manager_->UnregisterActivePlan(uuid);
   }
 
+  bool CancelTransferAndCheckSettled(uint64_t uuid) {
+    return torch_manager_->CancelTransferAndCheckSettled(uuid);
+  }
+
   absl::StatusOr<std::vector<int64_t>> PlanHostBlocks(
       uint64_t uuid, const std::vector<int64_t>& block_ids) {
     return torch_manager_->base()->PlanHostBlocks(uuid, block_ids);

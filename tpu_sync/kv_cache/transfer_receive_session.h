@@ -300,10 +300,11 @@ class TransferReceiveSession
     }
   };
 
-  // Transitions the session into draining/completed state. If |status| is
-  // non-OK and this is the first failure, records |status| and attributes the
-  // failure to |phase| (or infers the current phase via CurrentPhaseLocked()
-  // if |phase| is omitted).
+  // Transitions the session into draining/completed state. No-op once
+  // |done_promise_| is settled so a settled session's terminal status is
+  // immutable. If |status| is non-OK and this is the first failure before
+  // settlement, records |status| and attributes the failure to |phase| (or
+  // infers the current phase via CurrentPhaseLocked() if |phase| is omitted).
   void FinishLocked(const absl::Status& status,
                     std::optional<absl::string_view> phase,
                     DoneSettlement* settlement)

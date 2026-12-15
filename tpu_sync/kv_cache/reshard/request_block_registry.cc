@@ -14,6 +14,7 @@
 
 #include "tpu_sync/kv_cache/reshard/request_block_registry.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -21,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -58,6 +60,18 @@ RequestBlockRegistry::RequestBlockRegistry(WorkUnitDirectory* directory,
       ttl_s_(ttl_s),
       clock_(std::move(clock)) {}
 
+bool RequestBlockRegistry::AllUnitsVoted(const UnitSet& expected,
+                                         const UnitSet& completed) {
+  for (const RaidenId& expected_unit : expected) {
+    if (!completed.contains(expected_unit)) return false;
+  }
+  return true;
+}
+
+bool RequestBlockRegistry::IsClaimedLocked(const LifecycleKey& key) const {
+  return claimed_.find(key) != claimed_.end();
+}
+
 void RequestBlockRegistry::PurgeExpiredRequestBlocksLocked(double now) {
   for (auto it = request_blocks_.begin(); it != request_blocks_.end();) {
     if (it->second.expires_at <= now) {
@@ -69,17 +83,42 @@ void RequestBlockRegistry::PurgeExpiredRequestBlocksLocked(double now) {
 }
 
 void RequestBlockRegistry::PurgeExpiredLifecycleLocked(double now) {
-  for (auto* lifecycle : {&claimed_, &cancelled_}) {
-    for (auto it = lifecycle->begin(); it != lifecycle->end();) {
-      if (it->second <= now) {
-        it = lifecycle->erase(it);
-      } else {
-        ++it;
-      }
+  // An expired claim that still has an owner is kept: only retirement removes
+  // it, so it never reads kUnknown while a transfer may still be moving.
+  size_t expired_owned_claims = 0;
+  for (auto it = claimed_.begin(); it != claimed_.end();) {
+    if (it->second > now) {
+      ++it;
+      continue;
+    }
+    const LifecycleKey& key = it->first;
+    if (auto owner_it = claimed_owners_.find(key);
+        owner_it != claimed_owners_.end() && !owner_it->second.empty()) {
+      ++expired_owned_claims;
+      ++it;
+      continue;
+    }
+    claimed_units_.erase(key);
+    claimed_owners_.erase(key);
+    completed_units_.erase(key);
+    it = claimed_.erase(it);
+  }
+  if (expired_owned_claims > kMaxRetainedClaims) {
+    LOG_EVERY_N_SEC(WARNING, 60)
+        << "Request block registry retains " << expired_owned_claims
+        << " expired claims that are still owned (more than "
+        << kMaxRetainedClaims << ")";
+  }
+  for (auto it = cancelled_.begin(); it != cancelled_.end();) {
+    if (it->second <= now) {
+      it = cancelled_.erase(it);
+    } else {
+      ++it;
     }
   }
   for (auto it = completed_units_.begin(); it != completed_units_.end();) {
-    if (it->second.expires_at <= now) {
+    if (it->second.expires_at <= now &&
+        claimed_.find(it->first) == claimed_.end()) {
       it = completed_units_.erase(it);
     } else {
       ++it;
@@ -278,7 +317,7 @@ absl::Status RequestBlockRegistry::Register(
         "Request block registration was cancelled for req_id=", req_id,
         ", uuid=", uuid));
   }
-  if (claimed_.find(lifecycle_key) != claimed_.end()) {
+  if (IsClaimedLocked(lifecycle_key)) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Request block registration is already claimed for req_id=", req_id,
         ", uuid=", uuid));
@@ -355,17 +394,8 @@ absl::StatusOr<int> RequestBlockRegistry::Complete(const std::string& req_id,
   }
   completion.units.insert(unit);
   completion.expires_at = now + ttl_s_;
-  if (has_expected) {
-    bool all_voted = true;
-    for (const RaidenId& expected_unit : expected_it->second) {
-      if (completion.units.count(expected_unit) == 0) {
-        all_voted = false;
-        break;
-      }
-    }
-    if (all_voted) {
-      return RetireLocked(lifecycle_key);
-    }
+  if (has_expected && AllUnitsVoted(expected_it->second, completion.units)) {
+    return RetireLocked(lifecycle_key);
   }
   return 0;
 }
@@ -385,7 +415,7 @@ absl::StatusOr<bool> RequestBlockRegistry::CancelIfUnclaimed(
   if (cancelled_.find(lifecycle_key) != cancelled_.end()) {
     return true;
   }
-  if (claimed_.find(lifecycle_key) != claimed_.end()) {
+  if (IsClaimedLocked(lifecycle_key)) {
     return false;
   }
   cancelled_[lifecycle_key] = now + ttl_s_;
@@ -418,7 +448,7 @@ RequestBlockRegistry::Status(const std::vector<RequestBlockKey>& keys) {
       statuses.push_back(RequestBlockStatus::kCancelled);
       continue;
     }
-    if (claimed_.find(lifecycle_key) != claimed_.end()) {
+    if (IsClaimedLocked(lifecycle_key)) {
       statuses.push_back(RequestBlockStatus::kClaimed);
       continue;
     }
@@ -450,7 +480,7 @@ RequestBlockRegistry::LookupAndClaim(const std::string& req_id, int64_t uuid,
         "Request block registration was cancelled for req_id=", req_id,
         ", uuid=", uuid));
   }
-  std::set<RaidenId, RaidenIdLess> claimed_units(units.begin(), units.end());
+  UnitSet claimed_units(units.begin(), units.end());
   auto existing_units_it = claimed_units_.find(lifecycle_key);
   if (existing_units_it != claimed_units_.end() &&
       existing_units_it->second != claimed_units) {
@@ -486,14 +516,7 @@ RequestBlockRegistry::LookupAndClaim(const std::string& req_id, int64_t uuid,
   auto completion_it = completed_units_.find(lifecycle_key);
   if (completion_it != completed_units_.end()) {
     completion_it->second.expires_at = now + ttl_s_;
-    bool all_voted = true;
-    for (const RaidenId& unit : claimed_units) {
-      if (completion_it->second.units.count(unit) == 0) {
-        all_voted = false;
-        break;
-      }
-    }
-    if (all_voted) {
+    if (AllUnitsVoted(claimed_units, completion_it->second.units)) {
       RetireLocked(lifecycle_key);
     }
   }
@@ -506,16 +529,16 @@ bool RequestBlockRegistry::AbandonClaim(const std::string& req_id, int64_t uuid,
   absl::MutexLock lock(*mu_);
   auto claimed_it = claimed_.find(lifecycle_key);
   auto owner_it = claimed_owners_.find(lifecycle_key);
-  if (claimed_it == claimed_.end() || owner_it == claimed_owners_.end() ||
-      owner_it->second.erase(claim_owner) == 0) {
-    return false;
+  if (claimed_it != claimed_.end() && owner_it != claimed_owners_.end() &&
+      owner_it->second.erase(claim_owner) > 0) {
+    if (owner_it->second.empty()) {
+      claimed_.erase(lifecycle_key);
+      claimed_units_.erase(lifecycle_key);
+      claimed_owners_.erase(lifecycle_key);
+    }
+    return true;
   }
-  if (owner_it->second.empty()) {
-    claimed_.erase(lifecycle_key);
-    claimed_units_.erase(lifecycle_key);
-    claimed_owners_.erase(lifecycle_key);
-  }
-  return true;
+  return false;
 }
 
 bool RequestBlockRegistry::CancelClaim(const std::string& req_id, int64_t uuid,
@@ -525,13 +548,16 @@ bool RequestBlockRegistry::CancelClaim(const std::string& req_id, int64_t uuid,
   absl::MutexLock lock(*mu_);
   auto claimed_it = claimed_.find(lifecycle_key);
   auto owner_it = claimed_owners_.find(lifecycle_key);
-  if (claimed_it == claimed_.end() || owner_it == claimed_owners_.end() ||
-      owner_it->second.erase(claim_owner) == 0 || !owner_it->second.empty()) {
-    return false;
+  if (claimed_it != claimed_.end() && owner_it != claimed_owners_.end() &&
+      owner_it->second.erase(claim_owner) > 0) {
+    if (!owner_it->second.empty()) {
+      return false;
+    }
+    RetireLocked(lifecycle_key);
+    cancelled_[lifecycle_key] = now + ttl_s_;
+    return true;
   }
-  RetireLocked(lifecycle_key);
-  cancelled_[lifecycle_key] = now + ttl_s_;
-  return true;
+  return false;
 }
 
 bool RequestBlockRegistry::ClaimIsShared(const std::string& req_id,
@@ -550,6 +576,24 @@ void RequestBlockRegistry::InvalidateUnitLocked(const RaidenId& unit) {
     } else {
       ++it;
     }
+  }
+  // A restarted producer unit no longer holds its prior HBM blocks and will
+  // never vote Complete() for old generations. Remove it from every claim's
+  // unit and completion sets (expired-but-owned claims included), retiring any
+  // generation whose remaining live units have all completed (or when no live
+  // units remain).
+  std::vector<LifecycleKey> to_retire;
+  for (auto& [key, units] : claimed_units_) {
+    if (units.erase(unit) == 0) continue;
+    auto comp_it = completed_units_.find(key);
+    if (comp_it != completed_units_.end()) comp_it->second.units.erase(unit);
+    if (units.empty() || (comp_it != completed_units_.end() &&
+                          AllUnitsVoted(units, comp_it->second.units))) {
+      to_retire.push_back(key);
+    }
+  }
+  for (const LifecycleKey& key : to_retire) {
+    RetireLocked(key);
   }
 }
 

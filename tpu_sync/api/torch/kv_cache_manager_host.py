@@ -19,8 +19,13 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
+SUPPORTS_CANCEL = True
+
+
 class HostKVCacheManager:
   """Python adapter around the CPU-only nanobind manager."""
+
+  SUPPORTS_CANCEL = True
 
   def __init__(
       self,

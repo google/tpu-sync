@@ -64,6 +64,9 @@ message TransferEnvelope {
   // sub_plan_index / sub_plan_count, verbatim; both zero = one plan).
   int32 sub_plan_index = 7;
   int32 sub_plan_count = 8;
+  // Pool-reshard sub-transfer chain root uuid (StartTransferRequest.root_uuid,
+  // two's-complement cast; zero for a single-plan request).
+  uint64 root_uuid = 9;
 }
 
 // Generalizes BufferProto-index, pool, and variable address spaces.

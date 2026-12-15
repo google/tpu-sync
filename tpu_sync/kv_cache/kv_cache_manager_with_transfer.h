@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -250,15 +251,23 @@ class KVCacheManagerWithTransfer {
       const ::tpu_sync::rpc::StartTransferRequest& plan,
       absl::Span<const int64_t> chip_block_ids);
 
-  // Cancels the receive prepared for plan |uuid|. Returns true when nothing of
-  // it is still running, false while a push or copy is in flight. A prepare
-  // for |uuid| that is running or arrives later is refused.
+  // Cancels any active or pending pool-reshard receive for |uuid| (including
+  // windowed sub-plans sharing |uuid| as their root_uuid) and records |uuid|
+  // so running or late prepares are refused. Returns true when nothing of it
+  // is still running, false while a prepare, push, or copy is in flight.
   virtual bool CancelPoolReshardRecv(uint64_t uuid);
 
-  // Cancels the send started for plan |uuid|. Returns true when nothing of it
-  // is still running, false while a copy or push is in flight. A start for
-  // |uuid| that is running or arrives later is refused.
+  // Cancels any active or pending pool-reshard send for |uuid| (including
+  // windowed sub-plans sharing |uuid| as their root_uuid) and records |uuid|
+  // so running or late starts are refused. Returns true when nothing of it is
+  // still running, false while setup, copy, or push is in flight.
   virtual bool CancelPoolReshardSend(uint64_t uuid);
+
+  // Cancels any active or pending transfer (send or receive, including
+  // windowed sub-plans sharing |uuid| as their root_uuid) and records |uuid|
+  // so late arrivals are refused. Returns true iff no transfer work for |uuid|
+  // remains in flight. Idempotent: callers may re-invoke until true.
+  virtual bool CancelTransferAndCheckSettled(uint64_t uuid);
 
   virtual absl::Status WaitForPendingWork();
 
@@ -315,13 +324,17 @@ class KVCacheManagerWithTransfer {
     std::shared_ptr<TransferSession> session;
     std::string req_id;
     SessionRole role;
+    // Request-level root uuid for windowed sub-plan chains; equals the
+    // session's own uuid for single-plan transfers (0 means unset).
+    uint64_t root_uuid = 0;
   };
 
-  // Registers |session| under |uuid|, recording |req_id| as its req_id.
+  // Registers |session| under |uuid|, recording |req_id| as its req_id and
+  // |root_uuid| (defaulting to |uuid| when 0) as its chain root uuid.
   absl::Status EmplaceRecvSessionLocked(
       uint64_t uuid, absl::string_view req_id,
-      const std::shared_ptr<TransferReceiveSession>& session)
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+      const std::shared_ptr<TransferReceiveSession>& session,
+      uint64_t root_uuid = 0) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   template <typename SessionT>
   std::shared_ptr<SessionT> FindSessionLocked(uint64_t uuid) const
@@ -348,27 +361,49 @@ class KVCacheManagerWithTransfer {
 
   absl::flat_hash_map<uint64_t, SessionEntry> sessions_ ABSL_GUARDED_BY(mu_);
 
-  absl::flat_hash_set<uint64_t> pending_pool_reshard_recvs_
+  // Receives whose session is being prepared: sub-plan uuid -> chain root uuid.
+  absl::flat_hash_map<uint64_t, uint64_t> pending_pool_reshard_recvs_
       ABSL_GUARDED_BY(mu_);
 
-  // Cancelled plans, each with the time until which its prepare is refused.
-  absl::flat_hash_map<uint64_t, std::chrono::steady_clock::time_point>
-      cancelled_pool_reshard_recvs_ ABSL_GUARDED_BY(mu_);
+  // Sends whose session is being set up: sub-plan uuid -> chain root uuid.
+  absl::flat_hash_map<uint64_t, uint64_t> pending_pool_reshard_sends_
+      ABSL_GUARDED_BY(mu_);
 
-  // True while a cancel of |uuid| is remembered.
-  bool PoolReshardRecvCancelledLocked(uint64_t uuid)
+  static constexpr size_t kMaxCancelledUuids = 4096;
+
+  // Cancelled transfer UUIDs (single bounded FIFO shared by all cancel entry
+  // points); blocks late or in-progress send/receive starts and prepares
+  // matching either |uuid| or |root_uuid|.
+  absl::flat_hash_set<uint64_t> cancelled_uuids_ ABSL_GUARDED_BY(mu_);
+  std::deque<uint64_t> cancelled_uuid_order_ ABSL_GUARDED_BY(mu_);
+
+  void RecordCancelledUuidLocked(uint64_t uuid)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // Sends whose session is being set up.
-  absl::flat_hash_set<uint64_t> pending_pool_reshard_sends_
-      ABSL_GUARDED_BY(mu_);
+  // True while a cancellation of |uuid| (or its chain |root_uuid|) is
+  // remembered in |cancelled_uuids_|.
+  bool IsUuidCancelledLocked(uint64_t uuid, uint64_t root_uuid = 0) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // Cancelled sends, each with the time until which its start is refused.
-  absl::flat_hash_map<uint64_t, std::chrono::steady_clock::time_point>
-      cancelled_pool_reshard_sends_ ABSL_GUARDED_BY(mu_);
+  // True if any pool-reshard receive or send (filtered by |role_filter| when
+  // set) matching |uuid| (by sub-plan uuid or chain root uuid) is currently
+  // pending preparation/setup.
+  bool HasPendingPoolReshardLocked(
+      uint64_t uuid,
+      std::optional<SessionRole> role_filter = std::nullopt) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // True while a send cancel of |uuid| is remembered.
-  bool PoolReshardSendCancelledLocked(uint64_t uuid)
+  // Marks any non-terminal sub-plan chain matching |root_uuid| as failed once
+  // no sibling sub-plan is still pending prepare or actively running.
+  void FailOpenSubPlanChainsForCancelledRootLocked(uint64_t root_uuid,
+                                                   const absl::Status& status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+  // Resolves the request-level root uuid for |plan|: prefers plan.root_uuid()
+  // when set, uses plan.uuid() for single-plan or index-0 sub-plans, and falls
+  // back to the anchored chain entry for legacy sub-plans without root_uuid.
+  uint64_t ResolvePoolReshardRootUuidLocked(
+      const ::tpu_sync::rpc::StartTransferRequest& plan) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   std::chrono::steady_clock::time_point DeadlineFromNow() const;
@@ -399,8 +434,11 @@ class KVCacheManagerWithTransfer {
       ABSL_GUARDED_BY(mu_);
   // A request coordinated as a chain of pool-reshard sub-plans
   // (StartTransferRequest.sub_plan_count > 1) gets one terminal: reported
-  // when its last sub-plan settles, or at its first sub-plan failure (later
-  // sub-plans of a failed request are swallowed until the entry expires).
+  // when its last sub-plan settles, or at its first sub-plan failure once no
+  // registered sibling sub-plan is still actively running (if a sibling is
+  // still in flight, the first failure is held in `pending_failure` until the
+  // last active sibling settles; later sub-plans of a failed request are
+  // swallowed until the entry expires).
   // A chain whose next sub-plan never arrives is failed by the sweep once
   // it has had no session for timeout_s_.
   //
@@ -419,6 +457,13 @@ class KVCacheManagerWithTransfer {
     // Set once sub-plan 0 of the chain has registered here; from then on
     // only sessions in `sub_sessions` belong to this chain.
     bool anchored = false;
+    // Request-level root uuid of this chain (sub-plan 0's uuid or plan's
+    // root_uuid); used as a fallback when a legacy sub-plan omits root_uuid.
+    uint64_t root_uuid = 0;
+    // First sub-plan failure observed while a registered sibling sub-plan was
+    // still active (!Done()); emitted once no registered sibling remains
+    // active.
+    std::optional<TransferDetails> pending_failure;
   };
   absl::flat_hash_map<std::string, SubPlanChainProgress> sub_plan_chains_
       ABSL_GUARDED_BY(mu_);
@@ -427,7 +472,8 @@ class KVCacheManagerWithTransfer {
   void NoteSubPlanRegisteredLocked(
       const std::string& req_id,
       const std::shared_ptr<TransferSession>& session, int32_t sub_plan_index,
-      int32_t sub_plan_count) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+      int32_t sub_plan_count, uint64_t root_uuid = 0)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Records a settled pool-reshard |session| of plan `uuid` (`is_recv` selects
   // the role) into the terminal sets, aggregating per request across its
   // sub-plans.
@@ -447,6 +493,9 @@ class KVCacheManagerWithTransfer {
 
  private:
   class ControlPlaneHandlerImpl;
+
+  bool CancelTransferImpl(uint64_t uuid, std::optional<SessionRole> role_filter,
+                          absl::string_view reason);
 
   void InitializeBaseHooks();
   void InitializeControlPlane();

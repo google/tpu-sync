@@ -390,6 +390,7 @@ void TransferReceiveSession::ReleaseStaging() {
 void TransferReceiveSession::FinishLocked(
     const absl::Status& status, std::optional<absl::string_view> phase,
     DoneSettlement* settlement) {
+  if (!done_promise_) return;
   if (!status.ok() && status_.ok()) {
     status_ = status;
     failed_phase_ = phase.has_value() ? *phase : CurrentPhaseLocked();

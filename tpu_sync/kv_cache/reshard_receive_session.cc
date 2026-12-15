@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -672,6 +673,7 @@ void ReshardReceiveSession::ReleaseStaging() {
 
 void ReshardReceiveSession::FinishLocked(const absl::Status& status,
                                          DoneSettlement* settlement) {
+  if (!done_promise_) return;
   if (!status.ok() && status_.ok()) {
     status_ = status;
   }

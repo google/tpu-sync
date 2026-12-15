@@ -1291,6 +1291,125 @@ TEST_P(WeightTransferEngineControlPipeTest,
   engine->Shutdown();
 }
 
+TEST_P(WeightTransferEngineControlPipeTest, RegisterAndFetchTransferPlan) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> holder_store,
+                       HostStagingStore::CreateAllocated({4, 4}, 2));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> holder,
+      WeightTransferEngine::Create(
+          holder_store,
+          WeightTransferEngine::Options{.control_pipe_config = ctrl_config}));
+
+  // Validation errors on RegisterTransferPlan.
+  EXPECT_THAT(holder->RegisterTransferPlan(/*plan_id=*/1, nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      holder->RegisterTransferPlan(/*plan_id=*/1, MakeTestPlan(2)),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("mismatch")));
+  {
+    auto dup_plan = std::make_shared<CompiledTransferPlan>();
+    dup_plan->plan_id = 1;
+    dup_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 3});
+    dup_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 3});
+    EXPECT_THAT(
+        holder->RegisterTransferPlan(/*plan_id=*/1, dup_plan),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("duplicate")));
+  }
+
+  // Register a receive plan before Start() and reject duplicate plan_id.
+  constexpr uint64_t kRecvPlanId = 42;
+  ABSL_ASSERT_OK(holder->RegisterTransferPlan(
+      kRecvPlanId, MakeTwoLayerPushReceivePlan(kRecvPlanId)));
+  EXPECT_THAT(holder->RegisterTransferPlan(
+                  kRecvPlanId, MakeTwoLayerPushReceivePlan(kRecvPlanId)),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts holder_ports,
+                       holder->Start());
+  const std::string holder_ctrl = LocalAddress(holder_ports.control_port);
+  std::unique_ptr<ControlPipeClient> client =
+      CreateControlPipeClient(ctrl_config);
+
+  // Unknown plan_id returns NOT_FOUND.
+  {
+    ::tpu_sync::proto::FetchTransferPlanRequest req;
+    req.set_plan_id(999);
+    EXPECT_THAT(client->Call(holder_ctrl, req),
+                StatusIs(absl::StatusCode::kNotFound));
+  }
+
+  // Registered plan is served over FetchTransferPlanRequest.
+  {
+    ::tpu_sync::proto::FetchTransferPlanRequest req;
+    req.set_plan_id(kRecvPlanId);
+    TF_ASSERT_OK_AND_ASSIGN(::tpu_sync::proto::FetchTransferPlanResponse resp,
+                         client->Call(holder_ctrl, req));
+    EXPECT_EQ(resp.plan_id(), kRecvPlanId);
+    ASSERT_EQ(resp.bundle_specs_size(), 1);
+    EXPECT_EQ(resp.bundle_specs(0).bundle_id(), 0u);
+    EXPECT_EQ(
+        resp.bundle_specs(0).request().expected_layer_chunk_counts().at(0), 2);
+    EXPECT_EQ(
+        resp.bundle_specs(0).request().expected_layer_chunk_counts().at(1), 1);
+  }
+
+  // Peer engine fetches its receive plan from holder via FetchTransferPlan,
+  // while holder uses its locally registered send plan without setting
+  // transfer_plan_holder.
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> recv_store,
+                       HostStagingStore::CreateAllocated({8, 6}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> receiver,
+                       WeightTransferEngine::Create(
+                           recv_store, WeightTransferEngine::Options{
+                                           .control_pipe_config = ctrl_config,
+                                           .transfer_plan_holder = holder_ctrl,
+                                       }));
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts recv_ports,
+                       receiver->Start());
+  const std::string recv_ctrl = LocalAddress(recv_ports.control_port);
+
+  constexpr uint64_t kSendPlanId = 43;
+  ABSL_ASSERT_OK(holder->RegisterTransferPlan(
+      kSendPlanId, MakeTwoLayerPushSendPlan(
+                       kSendPlanId, LocalAddress(recv_ports.data_port))));
+
+  CopyIntoBuffer(*holder_store, 0, 0, std::vector<uint8_t>{1, 2, 3, 4});
+  CopyIntoBuffer(*holder_store, 0, 1, std::vector<uint8_t>{5, 6, 7, 8});
+  CopyIntoBuffer(*holder_store, 1, 0, std::vector<uint8_t>{10, 20, 30, 40});
+  ABSL_ASSERT_OK(holder_store->MarkReady());
+
+  ::tpu_sync::proto::StartWeightTransferRequest recv_req;
+  recv_req.set_uuid(501);
+  recv_req.set_plan_id(kRecvPlanId);
+  recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+  recv_req.set_timeout_ms(10000);
+  ABSL_ASSERT_OK(client->Call(recv_ctrl, recv_req));
+
+  ::tpu_sync::proto::StartWeightTransferRequest send_req;
+  send_req.set_uuid(501);
+  send_req.set_plan_id(kSendPlanId);
+  send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  send_req.set_timeout_ms(10000);
+  ABSL_ASSERT_OK(client->Call(holder_ctrl, send_req));
+
+  ABSL_EXPECT_OK(
+      WeightTransferEngineTestPeer::GetTransferDoneFuture(*holder, 501)
+          .Await());
+  ABSL_EXPECT_OK(
+      WeightTransferEngineTestPeer::GetTransferDoneFuture(*receiver, 501)
+          .Await());
+  EXPECT_THAT(recv_store->GetBuffer(0, 0),
+              IsOkAndHolds(ElementsAre(1, 2, 3, 4, 5, 6, 7, 8)));
+  EXPECT_THAT(recv_store->GetBuffer(1, 0),
+              IsOkAndHolds(ElementsAre(0, 10, 20, 30, 40, 0)));
+
+  receiver->Shutdown();
+  holder->Shutdown();
+  EXPECT_THAT(holder->RegisterTransferPlan(/*plan_id=*/99, MakeTestPlan(99)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Backends, WeightTransferEngineControlPipeTest,
     ::testing::Values(ControlPipeBackendType::kGrpc,

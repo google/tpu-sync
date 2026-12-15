@@ -73,7 +73,8 @@ class WeightTransferEngine {
     // Transfer planning.
     // Control-plane endpoint ("host:port") of the transfer plan holder queried
     // via FetchTransferPlanRequest on a TransferPlanCache miss. When unset,
-    // StartWeightTransfer RPCs fail with FailedPreconditionError.
+    // StartWeightTransfer RPCs succeed only for plans registered locally via
+    // RegisterTransferPlan() and fail with FailedPreconditionError on a miss.
     std::string transfer_plan_holder;
   };
 
@@ -92,6 +93,15 @@ class WeightTransferEngine {
   std::shared_ptr<HostStagingStore> host_staging() const {
     return host_staging_;
   }
+
+  // Registers an immutable compiled transfer |plan| under |plan_id| in the
+  // engine's local TransferPlanCache so this engine can use it directly and
+  // serve it to remote peers via FetchTransferPlanRequest.
+  // Returns InvalidArgumentError on null/invalid |plan|, AlreadyExistsError if
+  // |plan_id| is already registered, or FailedPreconditionError if the engine
+  // has been shut down.
+  absl::Status RegisterTransferPlan(
+      uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
 
   // Starts the data transport server and the control-plane server, returning
   // their bound ports.

@@ -236,6 +236,25 @@ HandleGetAvailablePeers(
   return resp;
 }
 
+absl::StatusOr<::tpu_sync::proto::FetchTransferPlanResponse>
+HandleFetchTransferPlan(
+    const TransferPlanCache* absl_nonnull plan_cache,
+    const ::tpu_sync::proto::FetchTransferPlanRequest& req) {
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<const CompiledTransferPlan> plan,
+                        plan_cache->Get(req.plan_id()));
+  ::tpu_sync::proto::FetchTransferPlanResponse resp;
+  resp.set_plan_id(plan->plan_id);
+  resp.mutable_bundle_specs()->Reserve(
+      static_cast<int>(plan->bundle_specs.size()));
+  for (const WeightTransferSpec& spec : plan->bundle_specs) {
+    ::tpu_sync::proto::WeightTransferSpecProto* spec_proto =
+        resp.add_bundle_specs();
+    spec_proto->set_bundle_id(spec.bundle_id);
+    *spec_proto->mutable_request() = spec.request;
+  }
+  return resp;
+}
+
 absl::StatusOr<absl_nonnull std::unique_ptr<ControlPipe>> MakeControlPipe(
     const ControlPipeConfig& config,
     std::shared_ptr<GrpcCredentialFactory> credential_factory) {
@@ -327,6 +346,7 @@ void WeightTransferEngine::RegisterControlHandlers() {
   absl::MutexLock lock(mu_);
   ControlDispatcher& dispatcher = control_pipe_->server()->dispatcher();
   WeightBundleRegistry* bundle_registry = bundle_registry_.get();
+  const TransferPlanCache* plan_cache = &plan_cache_;
 
   dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
       [this](const ControlContext& /*ctx*/,
@@ -428,6 +448,26 @@ void WeightTransferEngine::RegisterControlHandlers() {
       },
       HandlerOptions<::tpu_sync::proto::GetAvailablePeersRequest>()
           .WithMaxPayloadBytes(max_payload_bytes));
+
+  dispatcher.RegisterHandler<::tpu_sync::proto::FetchTransferPlanRequest>(
+      [plan_cache](const ControlContext& /*ctx*/,
+                   const ::tpu_sync::proto::FetchTransferPlanRequest& req) {
+        return HandleFetchTransferPlan(plan_cache, req);
+      },
+      HandlerOptions<::tpu_sync::proto::FetchTransferPlanRequest>()
+          .WithMaxPayloadBytes(max_payload_bytes));
+}
+
+absl::Status WeightTransferEngine::RegisterTransferPlan(
+    uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan) {
+  {
+    absl::MutexLock lock(mu_);
+    if (state_ == State::kStopped) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has been shut down");
+    }
+  }
+  return plan_cache_.Put(plan_id, std::move(plan));
 }
 
 absl::Status WeightTransferEngine::StartTransfer(
@@ -435,10 +475,6 @@ absl::Status WeightTransferEngine::StartTransfer(
   ABSL_RETURN_IF_ERROR(ValidateStartRequest(request));
   ABSL_ASSIGN_OR_RETURN(const WeightTransferSessionType session_type,
                         ToSessionType(request.mode()));
-  if (options_.transfer_plan_holder.empty()) {
-    return absl::FailedPreconditionError(
-        "WeightTransferEngine transfer_plan_holder is not configured");
-  }
 
   // Reject before invoking FetchTransferPlan if the engine is not started;
   // re-check under mu_ after GetOrCompute in case Shutdown() raced.

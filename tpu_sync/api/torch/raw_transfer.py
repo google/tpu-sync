@@ -30,6 +30,9 @@ Semantics:
     (``pin_memory=True`` or ``RawHostBuffer``); pageable memory falls back to
     staged copies (warning logged; ``TPU_RAIDEN_RAW_REQUIRE_PINNED_HOST=1``
     makes it an error).
+  * ``PinnedHostView(tpu_tensor)`` exposes a ``pinned_host`` tensor's host
+    ``data_ptr``, physical ``size_bytes`` (with tile padding), and tiled
+    ``layout``; callers must not overwrite or donate the tensor while active.
   * Async variants return a ``PjRtCopyFuture`` (``wait()`` / ``is_ready()``);
     ``await_all`` / ``is_ready`` accept a future or a list of futures.
   * Copies are paced: they are split into pieces of at most 16 MiB and at

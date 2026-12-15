@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -34,7 +35,9 @@
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -210,6 +213,60 @@ std::shared_ptr<const CompiledTransferPlan> MakeSingleLayerSendPlan(
   return plan;
 }
 
+::tpu_sync::proto::FetchTransferPlanResponse ToFetchPlanResponse(
+    const CompiledTransferPlan& plan) {
+  ::tpu_sync::proto::FetchTransferPlanResponse resp;
+  resp.set_plan_id(plan.plan_id);
+  for (const WeightTransferSpec& spec : plan.bundle_specs) {
+    auto* spec_proto = resp.add_bundle_specs();
+    spec_proto->set_bundle_id(spec.bundle_id);
+    *spec_proto->mutable_request() = spec.request;
+  }
+  return resp;
+}
+
+class TestPlanOrchestrator {
+ public:
+  using Handler = std::function<absl::StatusOr<
+      ::tpu_sync::proto::FetchTransferPlanResponse>(uint64_t plan_id)>;
+
+  static absl::StatusOr<TestPlanOrchestrator> Create(
+      const ControlPipeConfig& config, Handler handler) {
+    std::unique_ptr<ControlPipeServer> server = CreateControlPipeServer(config);
+    server->dispatcher()
+        .RegisterHandler<::tpu_sync::proto::FetchTransferPlanRequest>(
+            [handler = std::move(handler)](
+                const ControlContext& /*ctx*/,
+                const ::tpu_sync::proto::FetchTransferPlanRequest& req) {
+              return handler(req.plan_id());
+            });
+    absl::StatusOr<int> port = server->Start(0);
+    if (!port.ok()) {
+      return port.status();
+    }
+    return TestPlanOrchestrator(std::move(server), LocalAddress(*port));
+  }
+
+  ~TestPlanOrchestrator() {
+    if (server_ != nullptr) {
+      server_->Stop();
+    }
+  }
+
+  TestPlanOrchestrator(TestPlanOrchestrator&&) noexcept = default;
+  TestPlanOrchestrator& operator=(TestPlanOrchestrator&&) noexcept = default;
+
+  const std::string& address() const { return address_; }
+
+ private:
+  TestPlanOrchestrator(std::unique_ptr<ControlPipeServer> server,
+                       std::string address)
+      : server_(std::move(server)), address_(std::move(address)) {}
+
+  std::unique_ptr<ControlPipeServer> server_;
+  std::string address_;
+};
+
 class WeightTransferEngineE2ETest
     : public ::testing::TestWithParam<ControlPipeBackendType> {};
 
@@ -231,35 +288,39 @@ TEST_P(WeightTransferEngineE2ETest,
       HostStagingStore::CreateAllocated(trainer_layer_sizes, /*num_shards=*/2));
 
   ControlPipeConfig config = MakeControlConfig(GetParam());
-  std::atomic<int> sampler_a_plan_computes{0};
+  std::atomic<int> sampler_a_plan_fetches{0};
+  TF_ASSERT_OK_AND_ASSIGN(TestPlanOrchestrator sampler_a_orchestrator,
+                       TestPlanOrchestrator::Create(
+                           config, [&sampler_a_plan_fetches,
+                                    chunks_per_layer](uint64_t plan_id) {
+                             ++sampler_a_plan_fetches;
+                             return ToFetchPlanResponse(
+                                 *MakeReceivePlan(plan_id, chunks_per_layer));
+                           }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler_a,
       WeightTransferEngine::Create(
           sampler_a_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [&sampler_a_plan_computes, chunks_per_layer](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                ++sampler_a_plan_computes;
-                return MakeReceivePlan(plan_id, chunks_per_layer);
-              },
+              .transfer_plan_holder = sampler_a_orchestrator.address(),
           }));
-  std::atomic<int> sampler_b_plan_computes{0};
+  std::atomic<int> sampler_b_plan_fetches{0};
+  TF_ASSERT_OK_AND_ASSIGN(TestPlanOrchestrator sampler_b_orchestrator,
+                       TestPlanOrchestrator::Create(
+                           config, [&sampler_b_plan_fetches,
+                                    chunks_per_layer](uint64_t plan_id) {
+                             ++sampler_b_plan_fetches;
+                             return ToFetchPlanResponse(
+                                 *MakeReceivePlan(plan_id, chunks_per_layer));
+                           }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler_b,
       WeightTransferEngine::Create(
           sampler_b_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [&sampler_b_plan_computes, chunks_per_layer](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                ++sampler_b_plan_computes;
-                return MakeReceivePlan(plan_id, chunks_per_layer);
-              },
+              .transfer_plan_holder = sampler_b_orchestrator.address(),
           }));
 
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts sampler_a_ports,
@@ -267,24 +328,25 @@ TEST_P(WeightTransferEngineE2ETest,
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts sampler_b_ports,
                        sampler_b->Start());
 
-  std::atomic<int> trainer_plan_computes{0};
+  std::atomic<int> trainer_plan_fetches{0};
   const std::string sampler_a_data = LocalAddress(sampler_a_ports.data_port);
   const std::string sampler_b_data = LocalAddress(sampler_b_ports.data_port);
+  TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator trainer_orchestrator,
+      TestPlanOrchestrator::Create(
+          config, [&trainer_plan_fetches, trainer_layer_sizes, sampler_a_data,
+                   sampler_b_data](uint64_t plan_id) {
+            ++trainer_plan_fetches;
+            return ToFetchPlanResponse(*MakeFanOutTrainerPlan(
+                plan_id, trainer_layer_sizes, sampler_a_data, sampler_b_data));
+          }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
       WeightTransferEngine::Create(
           trainer_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [&trainer_plan_computes, trainer_layer_sizes, sampler_a_data,
-                   sampler_b_data](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                ++trainer_plan_computes;
-                return MakeFanOutTrainerPlan(plan_id, trainer_layer_sizes,
-                                             sampler_a_data, sampler_b_data);
-              },
+              .transfer_plan_holder = trainer_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts trainer_ports,
                        trainer->Start());
@@ -412,10 +474,10 @@ TEST_P(WeightTransferEngineE2ETest,
                 IsOkAndHolds(ElementsAreArray(ep2_data[layer][0])));
   }
 
-  // Plan providers ran once on epoch 1 and hit TransferPlanCache on epoch 2.
-  EXPECT_EQ(trainer_plan_computes.load(), 1);
-  EXPECT_EQ(sampler_a_plan_computes.load(), 1);
-  EXPECT_EQ(sampler_b_plan_computes.load(), 1);
+  // Plans were fetched once on epoch 1 and hit TransferPlanCache on epoch 2.
+  EXPECT_EQ(trainer_plan_fetches.load(), 1);
+  EXPECT_EQ(sampler_a_plan_fetches.load(), 1);
+  EXPECT_EQ(sampler_b_plan_fetches.load(), 1);
 
   // Completed epoch 1 transfer outcome stays queryable via WaitWeightTransfer.
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, sampler_a_ctrl, /*uuid=*/1,
@@ -435,34 +497,35 @@ TEST_P(WeightTransferEngineE2ETest,
 
   ControlPipeConfig config = MakeControlConfig(GetParam());
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator sampler_orchestrator,
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
+        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler,
       WeightTransferEngine::Create(
           sampler_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeReceivePlan(plan_id, {1});
-              },
+              .transfer_plan_holder = sampler_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts sampler_ports,
                        sampler->Start());
 
   const std::string sampler_data = LocalAddress(sampler_ports.data_port);
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator trainer_orchestrator,
+      TestPlanOrchestrator::Create(config, [sampler_data](uint64_t plan_id) {
+        return ToFetchPlanResponse(
+            *MakeSingleLayerSendPlan(plan_id, sampler_data, 8));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
       WeightTransferEngine::Create(
           trainer_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [sampler_data](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeSingleLayerSendPlan(plan_id, sampler_data, 8);
-              },
+              .transfer_plan_holder = trainer_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts trainer_ports,
                        trainer->Start());
@@ -539,34 +602,35 @@ TEST_P(WeightTransferEngineE2ETest,
 
   ControlPipeConfig config = MakeControlConfig(GetParam());
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator sampler_orchestrator,
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
+        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler,
       WeightTransferEngine::Create(
           sampler_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeReceivePlan(plan_id, {1});
-              },
+              .transfer_plan_holder = sampler_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts sampler_ports,
                        sampler->Start());
 
   const std::string sampler_data = LocalAddress(sampler_ports.data_port);
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator trainer_orchestrator,
+      TestPlanOrchestrator::Create(config, [sampler_data](uint64_t plan_id) {
+        return ToFetchPlanResponse(
+            *MakeSingleLayerSendPlan(plan_id, sampler_data, 8));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
       WeightTransferEngine::Create(
           trainer_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [sampler_data](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeSingleLayerSendPlan(plan_id, sampler_data, 8);
-              },
+              .transfer_plan_holder = trainer_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts trainer_ports,
                        trainer->Start());
@@ -617,12 +681,7 @@ TEST_P(WeightTransferEngineE2ETest,
             tcp_store,
             WeightTransferEngine::Options{
                 .control_pipe_config = short_default_config,
-                .plan_provider =
-                    [](uint64_t plan_id)
-                        -> absl::StatusOr<
-                            std::shared_ptr<const CompiledTransferPlan>> {
-                      return MakeReceivePlan(plan_id, {1});
-                    },
+                .transfer_plan_holder = sampler_orchestrator.address(),
             }));
     TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts bounded_ports,
                          bounded_sampler->Start());
@@ -680,17 +739,17 @@ TEST_P(WeightTransferEngineE2ETest,
                        HostStagingStore::CreateAllocated({8}, 1));
   ControlPipeConfig config = MakeControlConfig(GetParam());
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator sampler_orchestrator,
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
+        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler,
       WeightTransferEngine::Create(
           sampler_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeReceivePlan(plan_id, {1});
-              },
+              .transfer_plan_holder = sampler_orchestrator.address(),
           }));
   WeightTransferEngineTestPeer::SetMaxConcurrentWaiters(*sampler, 1);
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts sampler_ports,
@@ -699,17 +758,18 @@ TEST_P(WeightTransferEngineE2ETest,
   const std::string sampler_ctrl = LocalAddress(sampler_ports.control_port);
 
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator trainer_orchestrator,
+      TestPlanOrchestrator::Create(config, [sampler_data](uint64_t plan_id) {
+        return ToFetchPlanResponse(
+            *MakeSingleLayerSendPlan(plan_id, sampler_data, 8));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
       WeightTransferEngine::Create(
           trainer_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [sampler_data](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeSingleLayerSendPlan(plan_id, sampler_data, 8);
-              },
+              .transfer_plan_holder = trainer_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts trainer_ports,
                        trainer->Start());
@@ -775,17 +835,18 @@ TEST_P(WeightTransferEngineE2ETest,
                        HostStagingStore::CreateAllocated({8}, 1));
   ControlPipeConfig config = MakeControlConfig(GetParam());
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator trainer_orchestrator,
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
+        return ToFetchPlanResponse(
+            *MakeSingleLayerSendPlan(plan_id, "127.0.0.1:1", 8));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
       WeightTransferEngine::Create(
           trainer_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                return MakeSingleLayerSendPlan(plan_id, "127.0.0.1:1", 8);
-              },
+              .transfer_plan_holder = trainer_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts trainer_ports,
                        trainer->Start());
@@ -852,56 +913,56 @@ TEST_P(WeightTransferEngineE2ETest,
 
   ControlPipeConfig config = MakeControlConfig(GetParam());
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator leaf_orchestrator,
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
+        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> leaf,
       WeightTransferEngine::Create(
-          leaf_store,
-          WeightTransferEngine::Options{
-              .control_pipe_config = config,
-              .plan_provider =
-                  [](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                    return MakeReceivePlan(plan_id, {1});
-                  },
-          }));
+          leaf_store, WeightTransferEngine::Options{
+                          .control_pipe_config = config,
+                          .transfer_plan_holder = leaf_orchestrator.address(),
+                      }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts leaf_ports,
                        leaf->Start());
   const std::string leaf_data = LocalAddress(leaf_ports.data_port);
   const std::string leaf_ctrl = LocalAddress(leaf_ports.control_port);
 
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator relay_orchestrator,
+      TestPlanOrchestrator::Create(config, [leaf_data](uint64_t plan_id) {
+        if (plan_id == 1) {
+          return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+        }
+        return ToFetchPlanResponse(
+            *MakeSingleLayerSendPlan(plan_id, leaf_data, 8));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> relay,
       WeightTransferEngine::Create(
-          relay_store,
-          WeightTransferEngine::Options{
-              .control_pipe_config = config,
-              .plan_provider =
-                  [leaf_data](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                    if (plan_id == 1) {
-                      return MakeReceivePlan(plan_id, {1});
-                    }
-                    return MakeSingleLayerSendPlan(plan_id, leaf_data, 8);
-                  },
-          }));
+          relay_store, WeightTransferEngine::Options{
+                           .control_pipe_config = config,
+                           .transfer_plan_holder = relay_orchestrator.address(),
+                       }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts relay_ports,
                        relay->Start());
   const std::string relay_data = LocalAddress(relay_ports.data_port);
   const std::string relay_ctrl = LocalAddress(relay_ports.control_port);
 
   TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator trainer_orchestrator,
+      TestPlanOrchestrator::Create(config, [relay_data](uint64_t plan_id) {
+        return ToFetchPlanResponse(
+            *MakeSingleLayerSendPlan(plan_id, relay_data, 8));
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
       WeightTransferEngine::Create(
           trainer_store,
           WeightTransferEngine::Options{
               .control_pipe_config = config,
-              .plan_provider =
-                  [relay_data](uint64_t plan_id)
-                      -> absl::StatusOr<
-                          std::shared_ptr<const CompiledTransferPlan>> {
-                    return MakeSingleLayerSendPlan(plan_id, relay_data, 8);
-                  },
+              .transfer_plan_holder = trainer_orchestrator.address(),
           }));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts trainer_ports,
                        trainer->Start());

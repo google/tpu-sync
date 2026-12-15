@@ -16,15 +16,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "absl/container/flat_hash_set.h"
-#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -55,6 +60,11 @@ absl::Status ValidatePlan(
 
 }  // namespace
 
+TransferPlanCache::TransferPlanCache(ControlPipe* control_pipe,
+                                     std::string transfer_plan_holder)
+    : control_pipe_(control_pipe),
+      transfer_plan_holder_(std::move(transfer_plan_holder)) {}
+
 absl::Status TransferPlanCache::Put(
     uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan) {
   ABSL_RETURN_IF_ERROR(ValidatePlan(plan_id, plan));
@@ -78,20 +88,42 @@ TransferPlanCache::Get(uint64_t plan_id) const {
 }
 
 absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>
-TransferPlanCache::GetOrCompute(
-    uint64_t plan_id,
-    absl::FunctionRef<
-        absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>()>
-        compute_fn) {
-  absl::MutexLock lock(mu_);
-  if (auto it = plans_.find(plan_id); it != plans_.end()) {
-    return it->second;
+TransferPlanCache::GetOrCompute(uint64_t plan_id, absl::Duration timeout) {
+  {
+    absl::MutexLock lock(mu_);
+    if (auto it = plans_.find(plan_id); it != plans_.end()) {
+      return it->second;
+    }
   }
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<const CompiledTransferPlan> computed,
-                        compute_fn());
-  ABSL_RETURN_IF_ERROR(ValidatePlan(plan_id, computed));
-  plans_.emplace(plan_id, computed);
-  return computed;
+  if (control_pipe_ == nullptr) {
+    return absl::FailedPreconditionError(
+        "TransferPlanCache requires a non-null ControlPipe to fetch plans");
+  }
+  if (transfer_plan_holder_.empty()) {
+    return absl::FailedPreconditionError(
+        "TransferPlanCache requires a non-empty transfer_plan_holder to fetch "
+        "plans");
+  }
+  ::tpu_sync::proto::FetchTransferPlanRequest req;
+  req.set_plan_id(plan_id);
+  ABSL_ASSIGN_OR_RETURN(
+      ::tpu_sync::proto::FetchTransferPlanResponse resp,
+      control_pipe_->client()->Call(transfer_plan_holder_, req, timeout));
+
+  auto plan = std::make_shared<CompiledTransferPlan>();
+  plan->plan_id = resp.plan_id();
+  plan->bundle_specs.reserve(resp.bundle_specs_size());
+  for (::tpu_sync::proto::WeightTransferSpecProto& spec_proto :
+       *resp.mutable_bundle_specs()) {
+    plan->bundle_specs.push_back(WeightTransferSpec{
+        .bundle_id = spec_proto.bundle_id(),
+        .request = std::move(*spec_proto.mutable_request()),
+    });
+  }
+  ABSL_RETURN_IF_ERROR(ValidatePlan(plan_id, plan));
+  absl::MutexLock lock(mu_);
+  auto [it, inserted] = plans_.try_emplace(plan_id, std::move(plan));
+  return it->second;
 }
 
 }  // namespace tpu_raiden::weight_sync

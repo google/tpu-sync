@@ -16,6 +16,8 @@ syntax = "proto3";
 
 package tpu_sync.proto;
 
+import "tpu_sync/rpc/raiden_service.proto";
+
 // Control-plane messages for distributed weight transfers, dispatched over the
 // control pipe by full protobuf message name.
 
@@ -86,4 +88,22 @@ message GetAvailablePeersRequest {
 
 message GetAvailablePeersResponse {
   repeated string peer_endpoints = 1;
+}
+
+// Per-bundle weight transfer specification on the wire, mirroring
+// WeightTransferSpec.
+message WeightTransferSpecProto {
+  uint64 bundle_id = 1;
+  tpu_sync.rpc.StartTransferRequest request = 2;
+}
+
+// Participant -> Orchestrator: fetches the compiled transfer plan for
+// |plan_id| on a local TransferPlanCache miss.
+message FetchTransferPlanRequest {
+  uint64 plan_id = 1;
+}
+
+message FetchTransferPlanResponse {
+  uint64 plan_id = 1;
+  repeated WeightTransferSpecProto bundle_specs = 2;
 }

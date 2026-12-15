@@ -47,6 +47,11 @@ struct ControlRpcTraits<::tpu_sync::proto::GetAvailablePeersRequest> {
   using Response = ::tpu_sync::proto::GetAvailablePeersResponse;
 };
 
+template <>
+struct ControlRpcTraits<::tpu_sync::proto::FetchTransferPlanRequest> {
+  using Response = ::tpu_sync::proto::FetchTransferPlanResponse;
+};
+
 }  // namespace tpu_raiden
 
 #endif  // THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_TRANSFER_RPC_TRAITS_H_

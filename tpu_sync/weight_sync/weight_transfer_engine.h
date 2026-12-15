@@ -18,9 +18,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
@@ -55,13 +55,6 @@ class WeightTransferEngine {
     int control_port = 0;
   };
 
-  // Lazy provider invoked by TransferPlanCache::GetOrCompute on a plan_id cache
-  // miss (runs under TransferPlanCache's lock without holding the engine lock).
-  // Must not re-enter WeightTransferEngine.
-  using PlanProvider =
-      std::function<absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>(
-          uint64_t plan_id)>;
-
   struct Options {
     // Data plane.
     // Port to bind the data transport server on; 0 selects an ephemeral port.
@@ -78,10 +71,10 @@ class WeightTransferEngine {
     std::optional<ControlPipeConfig> control_pipe_config;
 
     // Transfer planning.
-    // Optional provider used to lazily populate TransferPlanCache via
-    // GetOrCompute(plan_id, ...). When unset, StartWeightTransfer RPCs fail
-    // with FailedPreconditionError.
-    PlanProvider plan_provider;
+    // Control-plane endpoint ("host:port") of the transfer plan holder queried
+    // via FetchTransferPlanRequest on a TransferPlanCache miss. When unset,
+    // StartWeightTransfer RPCs fail with FailedPreconditionError.
+    std::string transfer_plan_holder;
   };
 
   // Creates an engine backed by non-null |host_staging|.
@@ -141,7 +134,7 @@ class WeightTransferEngine {
   // Outlives all transport, session, and control-plane components.
   const std::shared_ptr<HostStagingStore> host_staging_;
   // Thread-safe plan cache with no teardown dependencies; outlives RPC handlers
-  // until destruction so StartTransfer can invoke plan_provider outside mu_.
+  // until destruction so StartTransfer can fetch plans outside mu_.
   TransferPlanCache plan_cache_;
   // Cancelled in Shutdown() before stopping control-plane ingress so in-flight
   // blocking WaitTransfer RPC handlers unwind without deadlocking Stop().

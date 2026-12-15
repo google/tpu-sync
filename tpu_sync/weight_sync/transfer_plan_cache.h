@@ -17,14 +17,16 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
-#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -40,6 +42,11 @@ struct CompiledTransferPlan {
 class TransferPlanCache {
  public:
   TransferPlanCache() = default;
+  // Creates a cache configured to fetch missing plans from
+  // |transfer_plan_holder| via non-owning |control_pipe| (must outlive this
+  // cache when RPC fetching is used).
+  TransferPlanCache(ControlPipe* control_pipe,
+                    std::string transfer_plan_holder);
   ~TransferPlanCache() = default;
 
   TransferPlanCache(const TransferPlanCache&) = delete;
@@ -54,16 +61,17 @@ class TransferPlanCache {
   absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>> Get(
       uint64_t plan_id) const;
 
-  // Returns the cached plan for |plan_id|, or invokes |compute_fn| while
-  // holding the cache lock to populate it (must not re-enter this cache).
-  // Errors and invalid plans are not cached.
+  // Returns the cached plan for |plan_id|, or sends a FetchTransferPlanRequest
+  // RPC to |transfer_plan_holder_| over |control_pipe_| (using |timeout|, or
+  // the client's default timeout when ZeroDuration) and caches the returned
+  // plan locally. Errors and invalid plans are not cached.
   absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>> GetOrCompute(
-      uint64_t plan_id,
-      absl::FunctionRef<
-          absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>()>
-          compute_fn);
+      uint64_t plan_id, absl::Duration timeout);
 
  private:
+  ControlPipe* const control_pipe_ = nullptr;
+  const std::string transfer_plan_holder_;
+
   mutable absl::Mutex mu_;
   absl::flat_hash_map<uint64_t, std::shared_ptr<const CompiledTransferPlan>>
       plans_ ABSL_GUARDED_BY(mu_);

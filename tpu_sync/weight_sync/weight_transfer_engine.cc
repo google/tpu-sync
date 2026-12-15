@@ -279,6 +279,11 @@ WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
         absl::StrCat("WeightTransferEngine control_port must be in [0, ",
                      kMaxPort, "], got ", options.control_port));
   }
+  if (options.transfer_plan_holder.size() > kMaxEndpointLength) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("WeightTransferEngine transfer_plan_holder exceeds ",
+                     kMaxEndpointLength, " bytes"));
+  }
   auto bundle_registry = std::make_unique<WeightBundleRegistry>();
   ABSL_ASSIGN_OR_RETURN(
       absl_nonnull std::unique_ptr<ControlPipe> control_pipe,
@@ -295,6 +300,7 @@ WeightTransferEngine::WeightTransferEngine(
     absl_nonnull std::unique_ptr<ControlPipe> control_pipe)
     : options_(std::move(options)),
       host_staging_(std::move(host_staging)),
+      plan_cache_(control_pipe.get(), options_.transfer_plan_holder),
       transport_client_(std::make_unique<GrpcTransportClient>(
           options_.client_config, options_.credential_factory)),
       transport_delegate_(std::make_unique<WeightGrpcTransportDelegate>(
@@ -429,12 +435,12 @@ absl::Status WeightTransferEngine::StartTransfer(
   ABSL_RETURN_IF_ERROR(ValidateStartRequest(request));
   ABSL_ASSIGN_OR_RETURN(const WeightTransferSessionType session_type,
                         ToSessionType(request.mode()));
-  if (!options_.plan_provider) {
+  if (options_.transfer_plan_holder.empty()) {
     return absl::FailedPreconditionError(
-        "WeightTransferEngine plan_provider is not configured");
+        "WeightTransferEngine transfer_plan_holder is not configured");
   }
 
-  // Reject before invoking plan_provider if the engine is not started;
+  // Reject before invoking FetchTransferPlan if the engine is not started;
   // re-check under mu_ after GetOrCompute in case Shutdown() raced.
   {
     absl::MutexLock lock(mu_);
@@ -450,9 +456,10 @@ absl::Status WeightTransferEngine::StartTransfer(
 
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<const CompiledTransferPlan> plan,
-      plan_cache_.GetOrCompute(request.plan_id(), [&]() {
-        return options_.plan_provider(request.plan_id());
-      }));
+      plan_cache_.GetOrCompute(request.plan_id(),
+                               request.timeout_ms() > 0
+                                   ? absl::Milliseconds(request.timeout_ms())
+                                   : absl::ZeroDuration()));
   ABSL_ASSIGN_OR_RETURN(
       std::vector<WeightTransferSpec> specs,
       SelectAndBindSpecs(*plan, request.uuid(),

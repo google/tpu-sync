@@ -2939,14 +2939,20 @@ TEST(PeregrineRecvCompleteTest, SplitPostsFromOneSenderCompleteLayerOnce) {
 
   // Sender 3 split its push by source NUMA node: shards {0,1}, then {2,3}.
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{
-          .uuid = 7, .remote_id = 3, .local_id = 0, .shard_mask = 0b0011},
+      lib::PostMetadata{.uuid = 7,
+                        .remote_id = 3,
+                        .local_id = 0,
+                        .shard_mask = 0b0011,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{
-          .uuid = 7, .remote_id = 3, .local_id = 0, .shard_mask = 0b1100},
+      lib::PostMetadata{.uuid = 7,
+                        .remote_id = 3,
+                        .local_id = 0,
+                        .shard_mask = 0b1100,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 1);
 }
@@ -2958,12 +2964,18 @@ TEST(PeregrineRecvCompleteTest, LayerCompletesOnlyAfterEveryDeclaredSender) {
   BlockTransport transport(&delegate, 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{.uuid = 8, .remote_id = 1, .local_id = 0},
+      lib::PostMetadata{.uuid = 8,
+                        .remote_id = 1,
+                        .local_id = 0,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{.uuid = 8, .remote_id = 2, .local_id = 0},
+      lib::PostMetadata{.uuid = 8,
+                        .remote_id = 2,
+                        .local_id = 0,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 1);
 }
@@ -2973,7 +2985,10 @@ TEST(PeregrineRecvCompleteTest, DuplicatePushFromSameSenderIsRejected) {
                                        /*num_layers=*/1, /*num_shards=*/2);
   delegate.ExpectSenders(/*uuid=*/9, /*senders=*/2);
   BlockTransport transport(&delegate, 0);
-  const lib::PostMetadata post{.uuid = 9, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata post{.uuid = 9,
+                               .remote_id = 1,
+                               .local_id = 0,
+                               .op = lib::TransferOp::kBlockPushExplicit};
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(post, /*requests=*/{}));
   // The same sender's push lands again: it must not stand in for the second
@@ -2991,12 +3006,18 @@ TEST(PeregrineRecvCompleteTest, MoreSendersThanDeclaredIsRejected) {
   BlockTransport transport(&delegate, 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{.uuid = 10, .remote_id = 1, .local_id = 0},
+      lib::PostMetadata{.uuid = 10,
+                        .remote_id = 1,
+                        .local_id = 0,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 1);
 
   EXPECT_THAT(transport.OnRecvComplete(
-                  lib::PostMetadata{.uuid = 10, .remote_id = 2, .local_id = 0},
+                  lib::PostMetadata{.uuid = 10,
+                                    .remote_id = 2,
+                                    .local_id = 0,
+                                    .op = lib::TransferOp::kBlockPushExplicit},
                   /*requests=*/{}),
               StatusIs(absl::StatusCode::kAlreadyExists));
   EXPECT_EQ(delegate.layer_completion_count(), 1);
@@ -3009,14 +3030,20 @@ TEST(PeregrineRecvCompleteTest, PlanlessSplitPostsCompleteLayerOnce) {
   BlockTransport transport(&delegate, 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{
-          .uuid = 0, .remote_id = 5, .local_id = 0, .shard_mask = 0b01},
+      lib::PostMetadata{.uuid = 0,
+                        .remote_id = 5,
+                        .local_id = 0,
+                        .shard_mask = 0b01,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{
-          .uuid = 0, .remote_id = 5, .local_id = 0, .shard_mask = 0b10},
+      lib::PostMetadata{.uuid = 0,
+                        .remote_id = 5,
+                        .local_id = 0,
+                        .shard_mask = 0b10,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.layer_completion_count(), 1);
 }
@@ -3029,14 +3056,20 @@ TEST(PeregrineRecvCompleteTest, PlanDeclaredSplitPostsCountAsOnePush) {
   BlockTransport transport(&delegate, 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{
-          .uuid = 11, .remote_id = 4, .local_id = 0, .shard_mask = 0b01},
+      lib::PostMetadata{.uuid = 11,
+                        .remote_id = 4,
+                        .local_id = 0,
+                        .shard_mask = 0b01,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.pool_completion_count(), 0);
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{
-          .uuid = 11, .remote_id = 4, .local_id = 0, .shard_mask = 0b10},
+      lib::PostMetadata{.uuid = 11,
+                        .remote_id = 4,
+                        .local_id = 0,
+                        .shard_mask = 0b10,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(delegate.pool_completion_count(), 1);
 }
@@ -3046,12 +3079,14 @@ TEST(PeregrineRecvCompleteTest, ShardOutOfRangeIsRejected) {
                         /*num_shards=*/2);
   BlockTransport transport(&delegate, 0);
 
-  EXPECT_THAT(
-      transport.OnRecvComplete(
-          lib::PostMetadata{
-              .uuid = 0, .remote_id = 1, .local_id = 0, .shard_mask = 0b100},
-          /*requests=*/{}),
-      StatusIs(absl::StatusCode::kOutOfRange));
+  EXPECT_THAT(transport.OnRecvComplete(
+                  lib::PostMetadata{.uuid = 0,
+                                    .remote_id = 1,
+                                    .local_id = 0,
+                                    .shard_mask = 0b100,
+                                    .op = lib::TransferOp::kBlockPushExplicit},
+                  /*requests=*/{}),
+              StatusIs(absl::StatusCode::kOutOfRange));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
 }
 
@@ -3061,11 +3096,13 @@ TEST(PeregrineRecvCompleteTest, AllLayerPushIsRejected) {
   BlockTransport transport(&delegate, 0);
 
   // 0xFFFF'FFFF is the sender's wire encoding of "every layer".
-  EXPECT_THAT(
-      transport.OnRecvComplete(
-          lib::PostMetadata{.uuid = 0, .remote_id = 1, .local_id = 0xFFFF'FFFF},
-          /*requests=*/{}),
-      StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(transport.OnRecvComplete(
+                  lib::PostMetadata{.uuid = 0,
+                                    .remote_id = 1,
+                                    .local_id = 0xFFFF'FFFF,
+                                    .op = lib::TransferOp::kBlockPushExplicit},
+                  /*requests=*/{}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
 }
 
@@ -3078,7 +3115,11 @@ TEST(PeregrineRecvCompleteTest, PerRequestMetadataIsAcceptedAtCompletion) {
   const std::vector<lib::RequestMetadata> requests = {{.shard = 0}};
 
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{.uuid = 0, .remote_id = 1, .local_id = 0}, requests));
+      lib::PostMetadata{.uuid = 0,
+                        .remote_id = 1,
+                        .local_id = 0,
+                        .op = lib::TransferOp::kBlockPushExplicit},
+      requests));
   EXPECT_EQ(delegate.layer_completion_count(), 1);
 }
 
@@ -3134,7 +3175,10 @@ TEST(PeregrineRecvCompleteTest, RejectsSenderSession) {
   BlockTransport transport(&delegate, 0);
 
   EXPECT_THAT(transport.OnRecvComplete(
-                  lib::PostMetadata{.uuid = 77, .remote_id = 1, .local_id = 0},
+                  lib::PostMetadata{.uuid = 77,
+                                    .remote_id = 1,
+                                    .local_id = 0,
+                                    .op = lib::TransferOp::kBlockPushExplicit},
                   /*requests=*/{}),
               StatusIs(absl::StatusCode::kCancelled));
   EXPECT_EQ(delegate.layer_completion_count(), 0);
@@ -3149,7 +3193,10 @@ TEST(PeregrineResolveRecvBufferTest, ResolvesBlockChunk) {
   MockDelegate delegate(/*slice_size=*/64, /*max_blocks=*/4, /*num_layers=*/2,
                         /*num_shards=*/2);
   BlockTransport transport(&delegate, 0);
-  const lib::PostMetadata post{.uuid = 11, .remote_id = 1, .local_id = 1};
+  const lib::PostMetadata post{.uuid = 11,
+                               .remote_id = 1,
+                               .local_id = 1,
+                               .op = lib::TransferOp::kBlockPushExplicit};
   // The default delegate resolves one chunk per block.
   EXPECT_EQ(
       SpanPtrAndSize(transport.ResolveRecvBuffer(post, {.shard = 1,
@@ -3174,7 +3221,10 @@ TEST(PeregrineResolveRecvBufferTest, ResolvesChunksOfSplitBlock) {
   // offsets 0 and 64, and nothing for a block past its 4 blocks.
   SplitChunkDelegate delegate;
   BlockTransport transport(&delegate, 0);
-  const lib::PostMetadata post{.uuid = 11, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata post{.uuid = 11,
+                               .remote_id = 1,
+                               .local_id = 0,
+                               .op = lib::TransferOp::kBlockPushExplicit};
   uint8_t* base = delegate.data() + 2 * 128;
   EXPECT_EQ(SpanPtrAndSize(transport.ResolveRecvBuffer(
                 post, {.shard = 0, .block_id = 2, .chunk_idx = 0, .len = 32})),
@@ -3199,7 +3249,10 @@ TEST(PeregrineResolveRecvBufferTest, ResolvesChunksOfSplitBlock) {
 }
 
 TEST(PeregrineResolveRecvBufferTest, RejectsOutOfRangeRequests) {
-  const lib::PostMetadata post{.uuid = 11, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata post{.uuid = 11,
+                               .remote_id = 1,
+                               .local_id = 0,
+                               .op = lib::TransferOp::kBlockPushExplicit};
   // A refusal fails the uuid's transfer session, so each probe is isolated.
   auto resolve = [](const lib::PostMetadata& p,
                     const lib::RequestMetadata& req) {
@@ -3213,36 +3266,53 @@ TEST(PeregrineResolveRecvBufferTest, RejectsOutOfRangeRequests) {
   // Block array (from the Post) out of range, including the all-layer
   // sentinel.
   EXPECT_EQ(
-      resolve(lib::PostMetadata{.uuid = 11, .remote_id = 1, .local_id = 2},
+      resolve(lib::PostMetadata{.uuid = 11,
+                                .remote_id = 1,
+                                .local_id = 2,
+                                .op = lib::TransferOp::kBlockPushExplicit},
               {.shard = 0, .block_id = 0, .len = 64}),
       kNullSpan);
-  EXPECT_EQ(resolve(
-                lib::PostMetadata{
-                    .uuid = 11, .remote_id = 1, .local_id = 0xFFFF'FFFF},
-                {.shard = 0, .block_id = 0, .len = 64}),
-            kNullSpan);
+  EXPECT_EQ(
+      resolve(lib::PostMetadata{.uuid = 11,
+                                .remote_id = 1,
+                                .local_id = 0xFFFF'FFFF,
+                                .op = lib::TransferOp::kBlockPushExplicit},
+              {.shard = 0, .block_id = 0, .len = 64}),
+      kNullSpan);
   // The sentinel is refused even when it would expand to exactly one array.
   MockDelegate one_array(/*slice_size=*/64, /*max_blocks=*/4, /*num_layers=*/1,
                          /*num_shards=*/2);
   BlockTransport one_array_transport(&one_array, 0);
   EXPECT_EQ(SpanPtrAndSize(one_array_transport.ResolveRecvBuffer(
-                lib::PostMetadata{
-                    .uuid = 11, .remote_id = 1, .local_id = 0xFFFF'FFFF},
+                lib::PostMetadata{.uuid = 11,
+                                  .remote_id = 1,
+                                  .local_id = 0xFFFF'FFFF,
+                                  .op = lib::TransferOp::kBlockPushExplicit},
                 {.shard = 0, .block_id = 0, .len = 64})),
             kNullSpan);
   EXPECT_NE(SpanPtrAndSize(one_array_transport.ResolveRecvBuffer(
-                lib::PostMetadata{.uuid = 11, .remote_id = 1, .local_id = 0},
+                lib::PostMetadata{.uuid = 11,
+                                  .remote_id = 1,
+                                  .local_id = 0,
+                                  .op = lib::TransferOp::kBlockPushExplicit},
                 {.shard = 0, .block_id = 0, .len = 64})),
             kNullSpan);
   // Shard mask addressing a shard the receiver does not have; a request
   // whose shard is outside its Post's mask (mask 0 is every shard).
-  EXPECT_EQ(resolve(
-                lib::PostMetadata{
-                    .uuid = 11, .remote_id = 1, .local_id = 0, .shard_mask = 4},
-                {.shard = 0, .block_id = 0, .len = 64}),
-            kNullSpan);
+  EXPECT_EQ(
+      resolve(lib::PostMetadata{.uuid = 11,
+                                .remote_id = 1,
+                                .local_id = 0,
+                                .shard_mask = 4,
+                                .op = lib::TransferOp::kBlockPushExplicit},
+              {.shard = 0, .block_id = 0, .len = 64}),
+      kNullSpan);
   const lib::PostMetadata shard0_only{
-      .uuid = 11, .remote_id = 1, .local_id = 0, .shard_mask = 1};
+      .uuid = 11,
+      .remote_id = 1,
+      .local_id = 0,
+      .shard_mask = 1,
+      .op = lib::TransferOp::kBlockPushExplicit};
   EXPECT_NE(resolve(shard0_only, {.shard = 0, .block_id = 0, .len = 64}),
             kNullSpan);
   EXPECT_EQ(resolve(shard0_only, {.shard = 1, .block_id = 0, .len = 64}),
@@ -3255,7 +3325,10 @@ TEST(PeregrineResolveRecvBufferTest, AppliesIncomingPushAdmissionChecks) {
   PlanRequiringDelegate pool_mode(/*slice_size=*/64, /*max_blocks=*/4);
   BlockTransport pool_transport(&pool_mode, 0);
   EXPECT_EQ(SpanPtrAndSize(pool_transport.ResolveRecvBuffer(
-                lib::PostMetadata{.uuid = 11, .remote_id = 1, .local_id = 0},
+                lib::PostMetadata{.uuid = 11,
+                                  .remote_id = 1,
+                                  .local_id = 0,
+                                  .op = lib::TransferOp::kBlockPushExplicit},
                 {.shard = 0, .block_id = 0, .len = 64})),
             kNullSpan);
 
@@ -3266,11 +3339,17 @@ TEST(PeregrineResolveRecvBufferTest, AppliesIncomingPushAdmissionChecks) {
   BlockTransport transport(&delegate, 0);
   EXPECT_EQ(
       SpanPtrAndSize(transport.ResolveRecvBuffer(
-          lib::PostMetadata{.uuid = 12, .remote_id = 1, .local_id = 1},
+          lib::PostMetadata{.uuid = 12,
+                            .remote_id = 1,
+                            .local_id = 1,
+                            .op = lib::TransferOp::kBlockPushExplicit},
           {.shard = 0, .block_id = 0, .len = 64})),
       std::make_pair(delegate.block_data(0, /*layer_idx=*/1), size_t{64}));
   EXPECT_EQ(SpanPtrAndSize(transport.ResolveRecvBuffer(
-                lib::PostMetadata{.uuid = 12, .remote_id = 1, .local_id = 0},
+                lib::PostMetadata{.uuid = 12,
+                                  .remote_id = 1,
+                                  .local_id = 0,
+                                  .op = lib::TransferOp::kBlockPushExplicit},
                 {.shard = 0, .block_id = 0, .len = 64})),
             kNullSpan);
 }
@@ -3283,7 +3362,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, HeldFromFirstRequestToCompletion) {
   auto session = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(31, session);
   BlockTransport transport(&delegate, 0);
-  const lib::PostMetadata post{.uuid = 31, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata post{.uuid = 31,
+                               .remote_id = 1,
+                               .local_id = 0,
+                               .op = lib::TransferOp::kBlockPushExplicit};
 
   EXPECT_NE(SpanPtrAndSize(transport.ResolveRecvBuffer(
                 post, {.shard = 0, .block_id = 0, .chunk_idx = 0, .len = 64})),
@@ -3295,7 +3377,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, HeldFromFirstRequestToCompletion) {
             kNullSpan);
   EXPECT_EQ(session->in_flight(), 1);
   // A different Post of the same uuid (the other layer) takes its own op.
-  const lib::PostMetadata other{.uuid = 31, .remote_id = 1, .local_id = 1};
+  const lib::PostMetadata other{.uuid = 31,
+                                .remote_id = 1,
+                                .local_id = 1,
+                                .op = lib::TransferOp::kBlockPushExplicit};
   EXPECT_NE(SpanPtrAndSize(transport.ResolveRecvBuffer(
                 other, {.shard = 0, .block_id = 1, .chunk_idx = 0, .len = 64})),
             kNullSpan);
@@ -3309,7 +3394,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, HeldFromFirstRequestToCompletion) {
   // A completion that cannot be accounted (here: a second sender on a layer
   // that expects one) still releases the Post's op, with the error.
   ABSL_EXPECT_OK(transport.OnRecvComplete(
-      lib::PostMetadata{.uuid = 31, .remote_id = 2, .local_id = 1},
+      lib::PostMetadata{.uuid = 31,
+                        .remote_id = 2,
+                        .local_id = 1,
+                        .op = lib::TransferOp::kBlockPushExplicit},
       /*requests=*/{}));
   EXPECT_EQ(session->in_flight(), 1);
   EXPECT_THAT(transport.OnRecvComplete(other, /*requests=*/{}),
@@ -3325,7 +3413,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, ConcurrentRequestsAdmitOnce) {
   auto session = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(36, session);
   BlockTransport transport(&delegate, 0);
-  const lib::PostMetadata post{.uuid = 36, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata post{.uuid = 36,
+                               .remote_id = 1,
+                               .local_id = 0,
+                               .op = lib::TransferOp::kBlockPushExplicit};
 
   constexpr int kThreads = 16;
   std::vector<std::thread> threads;
@@ -3361,7 +3452,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, ReleasedWhenARequestIsRefused) {
   auto session = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(32, session);
   BlockTransport transport(&delegate, 0);
-  const lib::PostMetadata post{.uuid = 32, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata post{.uuid = 32,
+                               .remote_id = 1,
+                               .local_id = 0,
+                               .op = lib::TransferOp::kBlockPushExplicit};
 
   EXPECT_NE(SpanPtrAndSize(transport.ResolveRecvBuffer(
                 post, {.shard = 0, .block_id = 0, .chunk_idx = 0, .len = 64})),
@@ -3386,7 +3480,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, ReleasedWhenARequestIsRefused) {
 
   // uuid 0 has no transfer session to fail: a refused Post must not poison
   // the next push of the same layer.
-  const lib::PostMetadata legacy{.uuid = 0, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata legacy{.uuid = 0,
+                                 .remote_id = 1,
+                                 .local_id = 0,
+                                 .op = lib::TransferOp::kBlockPushExplicit};
   EXPECT_EQ(
       SpanPtrAndSize(transport.ResolveRecvBuffer(
           legacy, {.shard = 0, .block_id = 9, .chunk_idx = 0, .len = 64})),
@@ -3400,7 +3497,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, ReleasedWhenARequestIsRefused) {
   // held op and fails the transfer session.
   auto dropped_session = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(37, dropped_session);
-  const lib::PostMetadata dropped{.uuid = 37, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata dropped{.uuid = 37,
+                                  .remote_id = 1,
+                                  .local_id = 0,
+                                  .op = lib::TransferOp::kBlockPushExplicit};
   EXPECT_NE(
       SpanPtrAndSize(transport.ResolveRecvBuffer(
           dropped, {.shard = 0, .block_id = 0, .chunk_idx = 0, .len = 64})),
@@ -3422,7 +3522,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, NotTakenWhenSessionIsDraining) {
   delegate.RegisterSession(33, session);
   BlockTransport transport(&delegate, 0);
   EXPECT_EQ(SpanPtrAndSize(transport.ResolveRecvBuffer(
-                {.uuid = 33, .remote_id = 1, .local_id = 0},
+                {.uuid = 33,
+                 .remote_id = 1,
+                 .local_id = 0,
+                 .op = lib::TransferOp::kBlockPushExplicit},
                 {.shard = 0, .block_id = 0, .chunk_idx = 0, .len = 64})),
             kNullSpan);
   EXPECT_EQ(session->in_flight(), 0);
@@ -3434,7 +3537,10 @@ TEST(PeregrineResolveRecvBufferLeaseTest, ReleasedByForgetPushProgress) {
   delegate.RegisterSession(34, session);
   BlockTransport transport(&delegate, 0);
   EXPECT_NE(SpanPtrAndSize(transport.ResolveRecvBuffer(
-                {.uuid = 34, .remote_id = 1, .local_id = 0},
+                {.uuid = 34,
+                 .remote_id = 1,
+                 .local_id = 0,
+                 .op = lib::TransferOp::kBlockPushExplicit},
                 {.shard = 0, .block_id = 0, .chunk_idx = 0, .len = 64})),
             kNullSpan);
   EXPECT_EQ(session->in_flight(), 1);
@@ -3447,8 +3553,12 @@ TEST(PeregrineResolveRecvBufferLeaseTest, ReleasedByForgetPushProgress) {
   // a fresh Post against the new transfer and leaves it balanced.
   auto reused = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(34, reused);
-  ABSL_EXPECT_OK(transport.OnRecvComplete(
-      {.uuid = 34, .remote_id = 1, .local_id = 0}, /*requests=*/{}));
+  ABSL_EXPECT_OK(
+      transport.OnRecvComplete({.uuid = 34,
+                                .remote_id = 1,
+                                .local_id = 0,
+                                .op = lib::TransferOp::kBlockPushExplicit},
+                               /*requests=*/{}));
   EXPECT_EQ(reused->in_flight(), 0);
   ABSL_EXPECT_OK(reused->GetStatus());
 }
@@ -3461,8 +3571,12 @@ TEST(PeregrineResolveRecvBufferLeaseTest,
   auto session = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(35, session);
   BlockTransport transport(&delegate, 0);
-  ABSL_EXPECT_OK(transport.OnRecvComplete(
-      {.uuid = 35, .remote_id = 1, .local_id = 0}, /*requests=*/{}));
+  ABSL_EXPECT_OK(
+      transport.OnRecvComplete({.uuid = 35,
+                                .remote_id = 1,
+                                .local_id = 0,
+                                .op = lib::TransferOp::kBlockPushExplicit},
+                               /*requests=*/{}));
   EXPECT_EQ(session->in_flight(), 0);
   ABSL_EXPECT_OK(session->GetStatus());
 
@@ -3470,17 +3584,85 @@ TEST(PeregrineResolveRecvBufferLeaseTest,
   // flight keeps that Post's op until the Post completes.
   auto other = std::make_shared<StubReceiveSession>();
   delegate.RegisterSession(36, other);
-  const lib::PostMetadata admitted{.uuid = 36, .remote_id = 1, .local_id = 0};
+  const lib::PostMetadata admitted{.uuid = 36,
+                                   .remote_id = 1,
+                                   .local_id = 0,
+                                   .op = lib::TransferOp::kBlockPushExplicit};
   EXPECT_NE(
       SpanPtrAndSize(transport.ResolveRecvBuffer(
           admitted, {.shard = 0, .block_id = 0, .chunk_idx = 0, .len = 64})),
       kNullSpan);
-  ABSL_EXPECT_OK(transport.OnRecvComplete(
-      {.uuid = 36, .remote_id = 2, .local_id = 0}, /*requests=*/{}));
+  ABSL_EXPECT_OK(
+      transport.OnRecvComplete({.uuid = 36,
+                                .remote_id = 2,
+                                .local_id = 0,
+                                .op = lib::TransferOp::kBlockPushExplicit},
+                               /*requests=*/{}));
   EXPECT_EQ(other->in_flight(), 1);
   EXPECT_THAT(transport.OnRecvComplete(admitted, /*requests=*/{}),
               StatusIs(absl::StatusCode::kAlreadyExists));
   EXPECT_EQ(other->in_flight(), 0);
+}
+
+TEST(PeregrineRecvOpDispatchTest, ResolverRejectsOpsOtherThanExplicitPush) {
+  MockDelegate delegate(/*slice_size=*/64, /*max_blocks=*/4, /*num_layers=*/2,
+                        /*num_shards=*/2);
+  auto session = std::make_shared<StubReceiveSession>();
+  delegate.RegisterSession(41, session);
+  BlockTransport transport(&delegate, 0);
+  const lib::RequestMetadata req{
+      .shard = 1, .block_id = 2, .chunk_idx = 0, .len = 64};
+
+  for (const lib::TransferOp op :
+       {lib::TransferOp::kBlockPull, lib::TransferOp::kBlockPush,
+        static_cast<lib::TransferOp>(0), static_cast<lib::TransferOp>(0x7F)}) {
+    EXPECT_EQ(SpanPtrAndSize(transport.ResolveRecvBuffer(
+                  {.uuid = 41, .remote_id = 1, .local_id = 1, .op = op}, req)),
+              kNullSpan)
+        << "op=" << static_cast<int>(op);
+    EXPECT_EQ(session->in_flight(), 0) << "op=" << static_cast<int>(op);
+  }
+
+  // The same request as an explicit push resolves and admits the Post.
+  EXPECT_EQ(
+      SpanPtrAndSize(transport.ResolveRecvBuffer(
+          {.uuid = 41,
+           .remote_id = 1,
+           .local_id = 1,
+           .op = lib::TransferOp::kBlockPushExplicit},
+          req)),
+      std::make_pair(delegate.block_data(2, /*layer_idx=*/1, /*shard_idx=*/1),
+                     size_t{64}));
+  EXPECT_EQ(session->in_flight(), 1);
+}
+
+TEST(PeregrineRecvOpDispatchTest, CompletionRejectsOpsOtherThanExplicitPush) {
+  MultiSenderReceiverDelegate delegate(/*slice_size=*/64, /*max_blocks=*/1,
+                                       /*num_layers=*/1, /*num_shards=*/2);
+  delegate.ExpectSenders(/*uuid=*/42, /*senders=*/1);
+  BlockTransport transport(&delegate, 0);
+
+  for (const lib::TransferOp op :
+       {lib::TransferOp::kBlockPull, lib::TransferOp::kBlockPush,
+        static_cast<lib::TransferOp>(0), static_cast<lib::TransferOp>(0x7F)}) {
+    EXPECT_THAT(transport.OnRecvComplete(
+                    {.uuid = 42, .remote_id = 1, .local_id = 0, .op = op},
+                    /*requests=*/{}),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         HasSubstr(absl::StrCat("op=", static_cast<int>(op),
+                                                " (uuid=42"))));
+    EXPECT_EQ(delegate.layer_completion_count(), 0)
+        << "op=" << static_cast<int>(op);
+  }
+
+  // The rejected Posts were not counted as sender 1's push.
+  ABSL_EXPECT_OK(
+      transport.OnRecvComplete({.uuid = 42,
+                                .remote_id = 1,
+                                .local_id = 0,
+                                .op = lib::TransferOp::kBlockPushExplicit},
+                               /*requests=*/{}));
+  EXPECT_EQ(delegate.layer_completion_count(), 1);
 }
 
 }  // namespace

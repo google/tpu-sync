@@ -486,15 +486,37 @@ absl::Status BlockTransport::HandleIncomingPush(
 // ---------------------------------------------------------------------------
 // Peregrine receive path.
 // ---------------------------------------------------------------------------
+namespace {
+
+// Rejection for a Peregrine Post whose op has no receive-side handler.
+absl::Status UnsupportedPeregrineRecvOpError(const lib::PostMetadata& post) {
+  return absl::UnimplementedError(absl::StrCat(
+      "Unsupported Peregrine receive op=", static_cast<int>(post.op),
+      " (uuid=", post.uuid, " remote_id=", post.remote_id,
+      " local_id=", post.local_id, ")"));
+}
+
+}  // namespace
+
 absl::Span<uint8_t> BlockTransport::ResolveRecvBuffer(
     const lib::PostMetadata& post, const lib::RequestMetadata& req) {
-  std::shared_ptr<BlockTransportServerPushSession> session =
-      GetOrCreatePushSession(post.uuid);
   absl::StatusOr<absl::Span<uint8_t>> buf =
-      session->ResolveRecvBuffer(post, req);
-  if (session->IsDone()) {
-    DeletePushSession(session);
-  }
+      [&]() -> absl::StatusOr<absl::Span<uint8_t>> {
+    switch (post.op) {
+      case lib::TransferOp::kBlockPushExplicit: {
+        std::shared_ptr<BlockTransportServerPushSession> session =
+            GetOrCreatePushSession(post.uuid);
+        absl::StatusOr<absl::Span<uint8_t>> push_buf =
+            session->ResolveRecvBuffer(post, req);
+        if (session->IsDone()) {
+          DeletePushSession(session);
+        }
+        return push_buf;
+      }
+      default:
+        return UnsupportedPeregrineRecvOpError(post);
+    }
+  }();
   if (!buf.ok()) {
     LOG_EVERY_N_SEC(ERROR, 1)
         << "Peregrine request rejected: uuid=" << post.uuid
@@ -512,14 +534,20 @@ absl::Status BlockTransport::OnRecvComplete(
     const lib::PostMetadata& post,
     absl::Span<const lib::RequestMetadata> requests,
     const absl::Status& post_status) {
-  std::shared_ptr<BlockTransportServerPushSession> session =
-      GetOrCreatePushSession(post.uuid);
-  absl::Status status =
-      session->OnPeregrinePostComplete(post, requests, post_status);
-  if (session->IsDone()) {
-    DeletePushSession(session);
+  switch (post.op) {
+    case lib::TransferOp::kBlockPushExplicit: {
+      std::shared_ptr<BlockTransportServerPushSession> session =
+          GetOrCreatePushSession(post.uuid);
+      absl::Status status =
+          session->OnPeregrinePostComplete(post, requests, post_status);
+      if (session->IsDone()) {
+        DeletePushSession(session);
+      }
+      return status;
+    }
+    default:
+      return UnsupportedPeregrineRecvOpError(post);
   }
-  return status;
 }
 
 absl::Status BlockTransport::HandleIncomingPull(

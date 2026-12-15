@@ -184,12 +184,14 @@ class BlockTransport final {
 
   // Receiver-side completion for a Peregrine push: one call per Post, with the
   // Post's metadata, that of each of its requests, and the transport status.
+  // Posts whose op has no receive handler are rejected.
   absl::Status OnRecvComplete(
       const lib::PostMetadata& post,
       absl::Span<const lib::RequestMetadata> requests,
       const absl::Status& post_status = absl::OkStatus());
 
   // Receiver-side target buffer resolution for incoming Peregrine request.
+  // Empty when the Post's op has no receive handler or the request is refused.
   absl::Span<uint8_t> ResolveRecvBuffer(const lib::PostMetadata& post,
                                         const lib::RequestMetadata& req);
 

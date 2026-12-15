@@ -32,6 +32,7 @@ DEPS = {
         "third_party/xla/future_sfinae.patch",
         "third_party/xla/attribute_map_static_assert.patch",
         "third_party/xla/attribute_map_cc_static_assert.patch",
+        "third_party/xla/device_attributes_bool.patch",
     ],
     "rules_ml_toolchain_repo": "https://github.com/google-ml-infra/rules_ml_toolchain",
     "rules_ml_toolchain_commit": "99c43dfe995a0e81c767d5b6d686191992672fe6",

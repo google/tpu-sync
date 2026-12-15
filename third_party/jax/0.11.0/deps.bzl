@@ -31,6 +31,7 @@ DEPS = {
         "third_party/xla/attribute_map_static_assert.patch",
         "third_party/xla/attribute_map_cc_static_assert.patch",
         "third_party/xla/external_dma_access.patch",
+        "third_party/xla/device_attributes_bool.patch",
     ],
     "rules_ml_toolchain_repo": "https://github.com/google-ml-infra/rules_ml_toolchain",
     "rules_ml_toolchain_commit": "b11745590f513ec55b32e2d126073576fde18c71",

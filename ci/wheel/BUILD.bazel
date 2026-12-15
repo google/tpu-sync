@@ -2,6 +2,7 @@
 # stacks can be pinned/installed independently:
 #   //ci/wheel:raiden_jax_wheel    -> tpu_sync_jax   (pulls jax/jaxlib)
 #   //ci/wheel:raiden_torch_wheel  -> tpu_sync_torch (no jax deps)
+#   //ci/wheel:raiden_gpu_wheel    -> tpu_sync_gpu   (no libtpu, torch, or jax)
 # Both share the tpu_sync import root (tpu_sync.frameworks.*, tpu_sync.api.*)
 # and are mutually-exclusive variants — install one. Build with:
 #
@@ -176,5 +177,35 @@ raiden_framework_wheel(
     entry_points = TORCH_ENTRY_POINTS,
     package = ":raiden_torch_package",
     requires = TORCH_REQUIRES,
+    version = WHEEL_VERSION,
+)
+
+# ---- GPU wheel (tpu_sync_gpu) ----
+# Weight sync from the tensors of a framework that is not built on PJRT, such
+# as a PyTorch CUDA trainer, through a PJRT plugin that the process loads (for
+# example the CUDA plugin of jax-cuda12-pjrt). It links no TPU runtime and no
+# machine learning framework, so it does not require libtpu, torch, or jax.
+GPU_REQUIRES = [r for r in COMMON_REQUIRES if not r.startswith("tpu-info")]
+
+py_library(
+    name = "gpu_raiden_files",
+    visibility = ["//visibility:private"],
+    deps = COMMON_DEPS + ["//tpu_sync/frameworks/dlpack:_tpu_raiden_dlpack"],
+)
+
+py_package(
+    name = "raiden_gpu_package",
+    packages = [
+        "tpu_raiden",
+        "tpu_sync",
+    ],
+    deps = [":gpu_raiden_files"],
+)
+
+raiden_framework_wheel(
+    name = "raiden_gpu_wheel",
+    distribution = "tpu_sync_gpu",
+    package = ":raiden_gpu_package",
+    requires = GPU_REQUIRES,
     version = WHEEL_VERSION,
 )

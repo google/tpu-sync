@@ -43,6 +43,25 @@ _PIPELINE_TARGET_STAGES: int = 4
 _RELAY_MAX_COALESCED_CHUNK_BYTES: int = 4 * 1024 * 1024
 
 
+def _compute_var_spec_sig(var: Any) -> tuple[Any, ...]:
+  """Returns the variable fields that determine its shard slices."""
+  return (
+      tuple(var.shape),
+      tuple(var.mesh_shape),
+      tuple(var.layout),
+      tuple(getattr(var, "sharding_spec", None) or ()),
+      tuple(getattr(var, "global_shard_indices", None) or ()),
+      getattr(var, "item_size", 4) or 4,
+  )
+
+
+def _var_spec_sig_cache_key(var: Any) -> Optional[tuple[type[Any], bytes]]:
+  """Returns a signature cache key for proto variables, else None."""
+  if not hasattr(var, "SerializeToString"):
+    return None
+  return (type(var), var.SerializeToString(deterministic=True))
+
+
 def to_physical(logical_shape, logical_mesh_shape, minor_to_major):
   """Maps logical tensor and mesh shapes to physical memory layout."""
   logical_shape = list(logical_shape)
@@ -807,15 +826,18 @@ class ReshardPlanner:
       nd_slices_by_phys_spec = {}
       computed_nd_slices = {}
 
+      # Same-rank units of different engines carry byte-identical variable
+      # protos; compute each distinct signature once per plan.
+      sig_by_key: dict[tuple[type[Any], bytes], tuple[Any, ...]] = {}
+
       def _var_spec_sig(var: Any) -> tuple[Any, ...]:
-        return (
-            tuple(var.shape),
-            tuple(var.mesh_shape),
-            tuple(var.layout),
-            tuple(getattr(var, "sharding_spec", None) or ()),
-            tuple(getattr(var, "global_shard_indices", None) or ()),
-            getattr(var, "item_size", 4) or 4,
-        )
+        key = _var_spec_sig_cache_key(var)
+        if key is None:
+          return _compute_var_spec_sig(var)
+        sig = sig_by_key.get(key)
+        if sig is None:
+          sig = sig_by_key[key] = _compute_var_spec_sig(var)
+        return sig
 
       def _get_or_compute_slices(
           shape: Sequence[int],

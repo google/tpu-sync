@@ -1303,6 +1303,69 @@ class ReshardPlannerTest(absltest.TestCase):
         )
         self.assertEqual(chunks, expected)
 
+  def test_var_spec_sig_computed_once_per_distinct_proto(self):
+    """96 TP16 engines: 1536 destination units share 16 distinct manifests."""
+    num_engines, tp, num_vars = 96, 16, 4
+    src_units = [RaidenId("train", str(i), "w", 0) for i in range(16)]
+    src_vars = []
+    dst_vars_by_rank = []
+    for v in range(num_vars):
+      src_vars.append(
+          reshard_planner._VariableMetadata(
+              name=f"layer{v}.weight",
+              shape=[128, 1024 * (v + 1)],
+              mesh_shape=[16, 8],
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=v,
+              sharding_spec=["fsdp", "tp"],
+          )
+      )
+    for rank in range(tp):
+      dst_vars_by_rank.append([
+          reshard_planner._VariableMetadata(
+              name=f"layer{v}.weight",
+              shape=[128, 1024 * (v + 1)],
+              mesh_shape=[1, tp * 8],
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=v,
+              sharding_spec=["", "tp"],
+              global_shard_indices=list(range(rank * 8, (rank + 1) * 8)),
+          )
+          for v in range(num_vars)
+      ])
+    dst_vars_by_unit = {
+        RaidenId(f"roll-{e}", str(rank), "w", 0): dst_vars_by_rank[rank]
+        for e in range(num_engines)
+        for rank in range(tp)
+    }
+    inputs = self._build_planner_inputs(
+        src_vars_by_unit={u: src_vars for u in src_units},
+        dst_vars_by_unit=dst_vars_by_unit,
+        src_phys_mesh=[4, 4, 8],
+        dst_phys_mesh=[4, 4, 8],
+        dst_mesh_axes=["x", "y", "z"],
+    )
+    plan = (
+        reshard_planner.ReshardPlanner.compute_transfer_schedule_from_metadata
+    )
+
+    with mock.patch.object(
+        reshard_planner,
+        "_compute_var_spec_sig",
+        wraps=reshard_planner._compute_var_spec_sig,
+    ) as spy:
+      cached = plan(**inputs)
+    # One source manifest plus one per destination TP rank.
+    self.assertEqual(spy.call_count, (1 + tp) * num_vars)
+
+    with mock.patch.object(
+        reshard_planner, "_var_spec_sig_cache_key", return_value=None
+    ):
+      uncached = plan(**inputs)
+    self.assertEqual(cached, uncached)
+
 
 if __name__ == "__main__":
   absltest.main()

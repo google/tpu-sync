@@ -89,6 +89,12 @@ message VariableMetadataProto {
   // geometry (via nd_slice_math.compute_nd_shard_slices) that
   // global_shard_indices indexes into.
   repeated int64 global_shard_indices = 8;
+
+  // True when the worker's buffer for this variable is stored in untiled
+  // logical layout (for example, row-major GPU or host-only buffers) rather
+  // than TPU (8, 128) tiled layout. When true on either the source or
+  // destination, the planner never enables skip_tiling for this layer.
+  bool untiled = 9;
 }
 
 // The control endpoint(s) and data endpoints that one registration of a work

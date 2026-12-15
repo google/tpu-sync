@@ -183,6 +183,7 @@ class ReshardPlannerTest(absltest.TestCase):
           vp.sharding_spec.extend(v.sharding_spec)
           if getattr(v, "global_shard_indices", None):
             vp.global_shard_indices.extend(v.global_shard_indices)
+          vp.untiled = bool(getattr(v, "untiled", False))
         proto_vars = list(tmpl.variables)
         proto_vars_cache[id(u_vars)] = proto_vars
       meta.variables.extend(proto_vars)
@@ -1302,6 +1303,255 @@ class ReshardPlannerTest(absltest.TestCase):
             itemsize=2,
         )
         self.assertEqual(chunks, expected)
+
+  def test_skip_tiling_disabled_when_source_or_dest_untiled(self) -> None:
+    src_units = [RaidenId("trainer", str(i), "weights", 0) for i in range(2)]
+    dst_units = [RaidenId("sampler", str(i), "weights", 0) for i in range(2)]
+
+    def _make_vars(
+        sharding_spec: list[str],
+        mesh_shape: list[int],
+        rank: int,
+        layer0_untiled: bool,
+    ) -> list[controller_types.VariableMetadata]:
+      return [
+          controller_types.VariableMetadata(
+              name="w0_maybe_untiled",
+              shape=[32, 256],
+              mesh_shape=mesh_shape,
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=0,
+              sharding_spec=sharding_spec,
+              global_shard_indices=[rank],
+              untiled=layer0_untiled,
+          ),
+          controller_types.VariableMetadata(
+              name="w1_tiled",
+              shape=[32, 256],
+              mesh_shape=mesh_shape,
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=1,
+              sharding_spec=sharding_spec,
+              global_shard_indices=[rank],
+              untiled=False,
+          ),
+      ]
+
+    for case_name, src_untiled, dst_untiled in (
+        ("src_untiled", True, False),
+        ("dst_untiled", False, True),
+        ("both_untiled", True, True),
+    ):
+      with self.subTest(case=case_name):
+        src_vars = {
+            src_units[r]: _make_vars(["x", ""], [2, 1], r, src_untiled)
+            for r in range(2)
+        }
+        dst_vars = {
+            dst_units[r]: _make_vars(["", "x"], [1, 2], r, dst_untiled)
+            for r in range(2)
+        }
+        # Confirm proto coercion preserves the untiled flag.
+        self.assertEqual(
+            controller_types.coerce_variable_proto(
+                src_vars[src_units[0]][0]
+            ).untiled,
+            src_untiled,
+        )
+        sched = self._run_planner(
+            src_vars_by_unit=src_vars,
+            dst_vars_by_unit=dst_vars,
+            src_phys_mesh=[2, 1],
+            dst_phys_mesh=[1, 2],
+            dst_mesh_axes=["x"],
+        )
+        self.assertEqual(sched.local_skip_tiling, {0: False, 1: True})
+        # Tuple layout: (dst_shard_idx, dst_offset, src_offset, size_bytes,
+        # src_block_id, dst_block_id, src_stride, dst_stride, count).
+        # Layer 0 (untiled) must use row-major strided chunks (16 rows of 256B),
+        # while layer 1 (tiled) uses (8, 128) tile-aware chunks (2 tile rows).
+        plan_id_0 = sched.variable_to_plan_id[src_units[0]][0]
+        plan_id_1 = sched.variable_to_plan_id[src_units[0]][1]
+        entries_0 = sched.variable_plans[src_units[0]][plan_id_0][0]
+        entries_1 = sched.variable_plans[src_units[0]][plan_id_1][0]
+        self.assertEqual(entries_0[0][3], 128 * 2)  # size_bytes = 1 row
+        self.assertEqual(entries_0[0][6], 256 * 2)  # src_stride = 1 row
+        self.assertEqual(entries_0[0][8], 16)  # count = 16 rows
+        self.assertEqual(entries_1[0][3], 128 * 8 * 2)  # size_bytes = 1 tile
+        self.assertEqual(entries_1[0][8], 2)  # count = 2 tile rows
+
+  def test_explicit_skip_tiling_true_rejected_for_untiled_variable(
+      self,
+  ) -> None:
+    src_units = [RaidenId("trainer", "0", "weights", 0)]
+    dst_units = [RaidenId("sampler", "0", "weights", 0)]
+    src_var = controller_types.VariableMetadata(
+        name="w0",
+        shape=[32, 256],
+        mesh_shape=[1, 1],
+        layout=[1, 0],
+        item_size=2,
+        layer_idx=0,
+        sharding_spec=["", ""],
+        global_shard_indices=[0],
+        untiled=True,
+    )
+    dst_var = controller_types.VariableMetadata(
+        name="w0",
+        shape=[32, 256],
+        mesh_shape=[1, 1],
+        layout=[1, 0],
+        item_size=2,
+        layer_idx=0,
+        sharding_spec=["", ""],
+        global_shard_indices=[0],
+        untiled=False,
+    )
+    kwargs = self._build_planner_inputs(
+        src_vars_by_unit={src_units[0]: [src_var]},
+        dst_vars_by_unit={dst_units[0]: [dst_var]},
+        src_phys_mesh=[1, 1],
+        dst_phys_mesh=[1, 1],
+        dst_mesh_axes=["x"],
+    )
+    compute_schedule = (
+        reshard_planner.ReshardPlanner.compute_transfer_schedule_from_metadata
+    )
+    with self.assertRaisesRegex(ValueError, "incompatible with untiled"):
+      compute_schedule(**kwargs, skip_tiling={0: True})
+    sched = compute_schedule(**kwargs, skip_tiling={0: False})
+    self.assertEqual(sched.local_skip_tiling, {0: False})
+
+  def test_heterogeneous_untiled_destinations_split_broadcast_classes(
+      self,
+  ) -> None:
+    src_unit = RaidenId("trainer", "0", "weights", 0)
+    tpu_dst = RaidenId("sampler", "0", "weights", 0)
+    untiled_dst = RaidenId("sampler", "1", "weights", 0)
+
+    def _var(untiled: bool) -> list[controller_types.VariableMetadata]:
+      return [
+          controller_types.VariableMetadata(
+              name="w0",
+              shape=[32, 256],
+              mesh_shape=[1, 1],
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=0,
+              sharding_spec=["", ""],
+              global_shard_indices=[0],
+              untiled=untiled,
+          )
+      ]
+
+    sched = self._run_planner(
+        src_vars_by_unit={src_unit: _var(untiled=True)},
+        dst_vars_by_unit={
+            tpu_dst: _var(untiled=False),
+            untiled_dst: _var(untiled=True),
+        },
+        src_phys_mesh=[1, 1],
+        dst_phys_mesh=[1, 1],
+        dst_mesh_axes=["x"],
+    )
+    self.assertEqual(sched.local_skip_tiling, {0: False})
+    dst_groups = [group.dst_units for group in sched.broadcast_groups.values()]
+    self.assertCountEqual(dst_groups, [[tpu_dst], [untiled_dst]])
+
+  def test_unrelated_remote_dst_metadata_untiled_ignored(self) -> None:
+    src_unit = RaidenId("trainer", "0", "weights", 0)
+    tpu_dst = RaidenId("sampler", "0", "weights", 0)
+    unrelated_dst = RaidenId("other_job", "0", "weights", 0)
+
+    def _var(untiled: bool) -> list[controller_types.VariableMetadata]:
+      return [
+          controller_types.VariableMetadata(
+              name="w0",
+              shape=[32, 256],
+              mesh_shape=[1, 1],
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=0,
+              sharding_spec=["", ""],
+              global_shard_indices=[0],
+              untiled=untiled,
+          )
+      ]
+
+    kwargs = self._build_planner_inputs(
+        src_vars_by_unit={src_unit: _var(untiled=False)},
+        dst_vars_by_unit={
+            tpu_dst: _var(untiled=False),
+            unrelated_dst: _var(untiled=True),
+        },
+        src_phys_mesh=[1, 1],
+        dst_phys_mesh=[1, 1],
+        dst_mesh_axes=["x"],
+    )
+    # Simulate remote COMMAND_GET_METADATA returning an unrelated untiled unit
+    # alongside the actual tiled transfer target.
+    kwargs["dst_units"] = [tpu_dst]
+    compute_schedule = (
+        reshard_planner.ReshardPlanner.compute_transfer_schedule_from_metadata
+    )
+    auto_sched = compute_schedule(**kwargs)
+    self.assertEqual(auto_sched.local_skip_tiling, {0: True})
+    explicit_sched = compute_schedule(**kwargs, skip_tiling={0: True})
+    self.assertEqual(explicit_sched.local_skip_tiling, {0: True})
+
+  def test_heterogeneous_partial_untiled_same_geometry_layers(self) -> None:
+    src_unit = RaidenId("trainer", "0", "weights", 0)
+    tpu_dst = RaidenId("sampler", "0", "weights", 0)
+    mixed_dst_0 = RaidenId("sampler", "1", "weights", 0)
+    mixed_dst_1 = RaidenId("sampler", "2", "weights", 0)
+
+    def _vars(layer0_untiled: bool) -> list[controller_types.VariableMetadata]:
+      return [
+          controller_types.VariableMetadata(
+              name="w0",
+              shape=[32, 256],
+              mesh_shape=[1, 1],
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=0,
+              sharding_spec=["", ""],
+              global_shard_indices=[0],
+              untiled=layer0_untiled,
+          ),
+          controller_types.VariableMetadata(
+              name="w1",
+              shape=[32, 256],
+              mesh_shape=[1, 1],
+              layout=[1, 0],
+              item_size=2,
+              layer_idx=1,
+              sharding_spec=["", ""],
+              global_shard_indices=[0],
+              untiled=False,
+          ),
+      ]
+
+    sched = self._run_planner(
+        src_vars_by_unit={src_unit: _vars(layer0_untiled=False)},
+        dst_vars_by_unit={
+            tpu_dst: _vars(layer0_untiled=False),
+            mixed_dst_0: _vars(layer0_untiled=True),
+            mixed_dst_1: _vars(layer0_untiled=True),
+        },
+        src_phys_mesh=[1, 1],
+        dst_phys_mesh=[1, 1],
+        dst_mesh_axes=["x"],
+    )
+    self.assertEqual(sched.local_skip_tiling, {0: False, 1: True})
+    for lg_idx in (0, 1):
+      dst_groups = [
+          group.dst_units
+          for (_, g_lg_idx), group in sched.broadcast_groups.items()
+          if g_lg_idx == lg_idx
+      ]
+      self.assertCountEqual(dst_groups, [[tpu_dst], [mixed_dst_0, mixed_dst_1]])
 
 
 if __name__ == "__main__":

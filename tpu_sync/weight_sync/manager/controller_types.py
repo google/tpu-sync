@@ -63,6 +63,7 @@ class _VariableMetadata:
   layer_idx: int
   sharding_spec: list[str] = dataclasses.field(default_factory=list)
   global_shard_indices: list[int] = dataclasses.field(default_factory=list)
+  untiled: bool = False
 
 
 def _coerce_variable_proto(var: Any, proto_module=raiden_service_pb2) -> Any:
@@ -78,6 +79,7 @@ def _coerce_variable_proto(var: Any, proto_module=raiden_service_pb2) -> Any:
       layer_idx=var.layer_idx,
       sharding_spec=getattr(var, "sharding_spec", []),
       global_shard_indices=getattr(var, "global_shard_indices", []),
+      untiled=bool(getattr(var, "untiled", False)),
   )
 
 

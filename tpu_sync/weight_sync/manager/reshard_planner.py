@@ -793,6 +793,8 @@ class ReshardPlanner:
         num_dst_units=num_dst_units,
     )
 
+    dst_unit_set = set(dst_units)
+
     if shard_push_schedules:
       logging.info("Using pre-computed shard_push_schedules")
       computed_schedules = shard_push_schedules
@@ -845,6 +847,7 @@ class ReshardPlanner:
       src_vars_by_unit = {}
       src_sig_by_unit_and_name = {}
       src_unit_bundle_cache = {}
+      src_untiled_layers: set[int] = set()
       for unit in src_units:
         with lock:
           variables = registered_variables.get(unit)
@@ -880,18 +883,34 @@ class ReshardPlanner:
           unit_nd_slices = {}
           unit_sigs = {}
           last_phys_mesh = None
+          unit_untiled_layers: set[int] = set()
           for var in src_vars:
             s_sig = _var_spec_sig(var)
             unit_sigs[var.name] = s_sig
+            if getattr(var, "untiled", False):
+              unit_untiled_layers.add(var.layer_idx)
             slices, nd_slices, last_phys_mesh = _get_or_compute_slices(
                 s_sig[0], s_sig[1], s_sig[2]
             )
             unit_slices[var.name] = slices
             unit_nd_slices[var.name] = nd_slices
-          src_bundle = (unit_slices, unit_nd_slices, unit_sigs, last_phys_mesh)
+          src_bundle = (
+              unit_slices,
+              unit_nd_slices,
+              unit_sigs,
+              last_phys_mesh,
+              unit_untiled_layers,
+          )
           src_unit_bundle_cache[id(src_vars)] = src_bundle
         else:
-          unit_slices, unit_nd_slices, unit_sigs, last_phys_mesh = src_bundle
+          (
+              unit_slices,
+              unit_nd_slices,
+              unit_sigs,
+              last_phys_mesh,
+              unit_untiled_layers,
+          ) = src_bundle
+        src_untiled_layers.update(unit_untiled_layers)
         computed_slices[unit] = unit_slices
         computed_nd_slices[unit] = unit_nd_slices
         src_sig_by_unit_and_name[unit] = unit_sigs
@@ -904,13 +923,16 @@ class ReshardPlanner:
       dst_vars_by_unit_and_name = {}
       dst_sig_by_unit_and_name = {}
       data_address_to_host = {}
+      dst_untiled_layers: set[int] = set()
+      dst_untiled_layers_by_unit: dict[RaidenId, frozenset[int]] = {}
       ref_dst_vars: Any = None
-      ref_dst_bundle: tuple[Any, Any, Any, Any, Any] = (
+      ref_dst_bundle: tuple[Any, Any, Any, Any, Any, set[int]] = (
           {},
           {},
           {},
           {},
           None,
+          set(),
       )
       for meta in dst_metadata:
         unit = _raiden_id_from_proto(meta.unit)
@@ -955,6 +977,7 @@ class ReshardPlanner:
               unit_sigs,
               unit_vars_by_name,
               last_phys_mesh,
+              unit_untiled_layers,
           ) = ref_dst_bundle
         else:
           unit_slices = {}
@@ -962,11 +985,14 @@ class ReshardPlanner:
           unit_sigs = {}
           unit_vars_by_name = {}
           last_phys_mesh = None
+          unit_untiled_layers = set()
           for var in dst_vars:
             v_name = var.name
             unit_vars_by_name[v_name] = var
             d_sig = _var_spec_sig(var)
             unit_sigs[v_name] = d_sig
+            if getattr(var, "untiled", False):
+              unit_untiled_layers.add(var.layer_idx)
             slices, nd_slices, last_phys_mesh = _get_or_compute_slices(
                 d_sig[0], d_sig[1], d_sig[2]
             )
@@ -984,7 +1010,11 @@ class ReshardPlanner:
                 unit_sigs,
                 unit_vars_by_name,
                 last_phys_mesh,
+                unit_untiled_layers,
             )
+        if unit in dst_unit_set:
+          dst_untiled_layers.update(unit_untiled_layers)
+        dst_untiled_layers_by_unit[unit] = frozenset(unit_untiled_layers)
         computed_slices[unit] = unit_slices
         computed_nd_slices[unit] = unit_nd_slices
         dst_sig_by_unit_and_name[unit] = unit_sigs
@@ -994,6 +1024,7 @@ class ReshardPlanner:
             computed_phys_meshes[unit] = last_phys_mesh
 
       # Compute skip_tiling if not provided
+      untiled_layers = src_untiled_layers | dst_untiled_layers
       local_skip_tiling = skip_tiling
       if local_skip_tiling is None:
         local_skip_tiling = {}
@@ -1009,6 +1040,9 @@ class ReshardPlanner:
             layer_idx = src_var.layer_idx
             dst_var = ref_dst_var_by_layer.get(layer_idx)
             if dst_var:
+              if layer_idx in untiled_layers:
+                local_skip_tiling[layer_idx] = False
+                continue
               geom_key = (
                   tuple(src_var.shape),
                   tuple(src_var.mesh_shape),
@@ -1043,6 +1077,17 @@ class ReshardPlanner:
                 aligned_decision = is_2d_or_more and all_aligned
                 skip_tiling_by_geom[geom_key] = aligned_decision
               local_skip_tiling[layer_idx] = aligned_decision
+      elif untiled_layers:
+        conflicting_layers = sorted(
+            layer_idx
+            for layer_idx in untiled_layers
+            if local_skip_tiling.get(layer_idx, False)
+        )
+        if conflicting_layers:
+          raise ValueError(
+              "skip_tiling=True is incompatible with untiled variables on"
+              f" layers {conflicting_layers}"
+          )
 
       # Pre-index source slice holders to deduplicate and load-balance
       # across replicated source shards, caching _get_global_indices by
@@ -1183,7 +1228,10 @@ class ReshardPlanner:
               f"Destination unit {d_u} produced {len(unit_eq_key_parts)}"
               f" equivalence key parts, expected {expected_num_key_parts}"
           )
-        eq_sig = tuple(unit_eq_key_parts)
+        eq_sig = (
+            tuple(unit_eq_key_parts),
+            dst_untiled_layers_by_unit.get(d_u, frozenset()),
+        )
         eq_idx = eq_sig_to_class_idx.get(eq_sig)
         if eq_idx is None:
           eq_idx = len(dst_eq_classes)
@@ -1712,7 +1760,6 @@ class ReshardPlanner:
     # Build rpc_addresses for local source workers
     rpc_addresses = dict(worker_endpoints)
     warned = warned_units if warned_units is not None else set()
-    dst_unit_set = set(dst_units)
     dst_meta_by_unit: dict[RaidenId, Any] = {}
     # Merge destination rpc addresses from metadata
     for meta in dst_metadata:

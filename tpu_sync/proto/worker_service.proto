@@ -154,15 +154,20 @@ enum TransferDirection {
 message BackendTransferSpec {
   // Backend driver name (e.g. "posix").
   string name = 1;
+
+  // Routes the transfer through the worker's direct HBM <-> storage path
+  // (`DirectWriteToBackend` / `DirectReadFromBackend`). Rejected if the target
+  // backend does not support Direct Storage.
+  bool use_direct_storage = 2;
 }
 
 // Transfers a set of KV blocks between HBM and one or more storage backends.
 //
-// Addressing is strictly BLOCK-GRANULAR: block_hashes, hbm_block_ids and
-// host_block_ids are parallel and of equal length, and entry i describes
-// exactly one block. There is deliberately no byte offset and no run-length
-// dimension on the wire -- one block maps to exactly one backend key, and the
-// worker derives the byte-level scatter/gather layout locally (see
+// Addressing is strictly BLOCK-GRANULAR: block_hashes and hbm_block_ids are
+// parallel and of equal length, and entry i describes exactly one block.
+// There is deliberately no byte offset and no run-length dimension on the wire
+// -- one block maps to exactly one backend key, and the worker derives the
+// byte-level scatter/gather layout locally (see
 // KVCacheManagerBase::ResolveBlockSlices).
 message TransferBackendBuffersRequest {
   TransferDirection direction = 1;
@@ -174,8 +179,10 @@ message TransferBackendBuffersRequest {
   // Source for OFFLOAD, destination for RECALL. Parallel to block_hashes.
   repeated int64 hbm_block_ids = 3;
 
-  // Host-DRAM staging block slot indices (NOT byte offsets).
-  // Destination for OFFLOAD, source for RECALL. Parallel to block_hashes.
+  // Host-DRAM block slot indices (NOT byte offsets).
+  // Parallel to block_hashes when staging through Host DRAM or saving to Host
+  // DRAM alongside Direct Storage; empty for Direct Storage RECALL or hostless
+  // Direct Storage OFFLOAD.
   repeated int64 host_block_ids = 4;
 
   // Backends to write (OFFLOAD) or read (RECALL).

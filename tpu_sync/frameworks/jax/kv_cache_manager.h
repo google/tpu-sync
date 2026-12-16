@@ -252,6 +252,14 @@ class NumaAwareKVCacheManager {
       const std::vector<int64_t>& src_host_block_ids,
       const std::vector<int64_t>& dst_device_block_ids);
 
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids);
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& dst_device_block_ids);
+
   std::shared_ptr<kv_cache::backends::KVBackend> GetKVBackend(
       absl::string_view backend_name) const;
 
@@ -563,6 +571,20 @@ class KVCacheManager {
       const std::vector<int64_t>& dst_device_block_ids) {
     return numa_manager_->H2dReadFromBackend(
         backends, block_keys, src_host_block_ids, dst_device_block_ids);
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids) {
+    return numa_manager_->DirectWriteToBackend(block_keys,
+                                               src_device_block_ids);
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& dst_device_block_ids) {
+    return numa_manager_->DirectReadFromBackend(block_keys,
+                                                dst_device_block_ids);
   }
 
   std::shared_ptr<kv_cache::backends::KVBackend> GetKVBackend(

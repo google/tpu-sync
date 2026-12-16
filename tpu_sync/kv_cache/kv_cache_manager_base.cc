@@ -71,6 +71,7 @@
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/core/tpu_utils.h"
+#include "tpu_sync/kv_cache/direct_storage_manager.h"
 #include "tpu_sync/kv_cache/host_meminfo.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
@@ -204,6 +205,8 @@ void CoalesceMajorDimCopies(const std::vector<int64_t>& src_offsets,
   }
 }
 
+}  // namespace
+
 std::vector<std::string> GetActiveShardLocalRanks(
     const KVCacheManagerBase& manager) {
   // Fast path: if no telemetry backends are registered, return empty to avoid
@@ -217,7 +220,8 @@ std::vector<std::string> GetActiveShardLocalRanks(
 }
 
 void RecordStorageBytes(absl::Span<const std::string> shard_local_ranks,
-                        absl::string_view direction, uint64_t bytes_per_shard) {
+                        absl::string_view direction, uint64_t bytes_per_shard,
+                        absl::string_view direct_mode) {
   if (bytes_per_shard == 0 || shard_local_ranks.empty()) {
     return;
   }
@@ -229,11 +233,18 @@ void RecordStorageBytes(absl::Span<const std::string> shard_local_ranks,
   for (absl::string_view local_rank : shard_local_ranks) {
     const telemetry::MetricLabel labels[] = {
         {telemetry::metric_labels::kDirection, direction},
-        {telemetry::metric_labels::kLocalRank, local_rank}};
-    store.IncrementCounter(telemetry::metric_names::kStorageBytesTotal, labels,
-                           bytes_per_shard);
+        {telemetry::metric_labels::kLocalRank, local_rank},
+        {telemetry::metric_labels::kMode, direct_mode}};
+    store.IncrementCounter(telemetry::metric_names::kStorageBytesTotal,
+                           absl::MakeConstSpan(labels, 2), bytes_per_shard);
+    if (!direct_mode.empty()) {
+      store.IncrementCounter(telemetry::metric_names::kStorageDirectBytesTotal,
+                             labels, bytes_per_shard);
+    }
   }
 }
+
+namespace {
 
 struct TransferPipelinedState {
   size_t total_chunks = 0;
@@ -589,6 +600,8 @@ void MaybeRecordHostNumaMemoryMetrics(const KVCacheManagerBase& manager) {
   RecordHostNumaMemoryMetrics(sysfs_node_dir);
 }
 
+}  // namespace
+
 int64_t SteadyClockNowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -599,8 +612,8 @@ int64_t SteadyClockNowNs() {
 // worker thread pool. Clamping each batch's start timestamp against the
 // previous completion watermark per direction recovers the non-overlapping
 // active storage I/O duration without overcounting concurrent batches.
-double ComputeStorageIoTimeMs(absl::string_view direction, int64_t start_ns,
-                              int64_t end_ns) {
+static double ComputeStorageIoTimeMs(absl::string_view direction,
+                                     int64_t start_ns, int64_t end_ns) {
   static_assert(std::atomic<int64_t>::is_always_lock_free);
   static std::atomic<int64_t> write_busy_until_ns{
       std::numeric_limits<int64_t>::min()};
@@ -669,6 +682,9 @@ void RecordStorageIoError(absl::Span<const std::string> shard_local_ranks,
                            labels, 1);
   }
 }
+
+namespace {
+
 // Joins the given PjRtCopyFutures and records transfer latency and per-device
 // bytes transferred if telemetry is enabled.
 raiden::PjRtCopyFuture JoinAndRecordTelemetry(
@@ -799,7 +815,8 @@ KVCacheManagerBase::KVCacheManagerBase(
                                              layer_buffers[0][0].shape)),
           local_port, parallelism, bind_ip,
           raiden::DetectNumaNodes(layer_buffers), GetLocalHostNicAddresses()),
-      host_allocator_(host_allocator) {
+      host_allocator_(host_allocator),
+      direct_storage_manager_(std::make_unique<DirectStorageManager>(*this)) {
   // Validate before the empty-cache early return so an out-of-range value is
   // rejected regardless of how many layers were registered.
   const size_t num_host_layers_to_allocate =
@@ -925,7 +942,8 @@ KVCacheManagerBase::KVCacheManagerBase(
     : RaidenManagerBase(num_layers, BuildDefaultShards(num_shards),
                         slice_byte_sizes.empty() ? 0 : slice_byte_sizes[0],
                         local_port, parallelism, bind_ip),
-      host_allocator_(host_allocator) {
+      host_allocator_(host_allocator),
+      direct_storage_manager_(std::make_unique<DirectStorageManager>(*this)) {
   int total_blocks = host_blocks_to_allocate.value_or(0);
   host_block_manager_ = std::make_unique<LogicalBlockManager>(total_blocks);
 
@@ -1125,6 +1143,17 @@ KVCacheManagerBase::~KVCacheManagerBase() {
   push_pool_.reset();
   dma_pool_.reset();
   pull_pool_.reset();
+  // Destroy backends outside `backends_mu_` before dropping
+  // `direct_storage_manager_` (cached bounce slots and BAR2 pins) and
+  // `buffer_holds_`.
+  absl::flat_hash_map<std::string, std::shared_ptr<backends::KVBackend>>
+      backends;
+  {
+    absl::MutexLock lock(backends_mu_);
+    backends.swap(backends_);
+  }
+  backends.clear();
+  direct_storage_manager_.reset();
   buffer_holds_.clear();
   layers_ = StagingArena();
   host_block_manager_.reset();
@@ -3647,6 +3676,13 @@ bool KVCacheManagerBase::InitializeSingleSecondaryBackend(
     LOG(FATAL) << "[Worker] failed to initialize host memory on " << config.type
                << " backend: " << status.message();
   }
+  if (backend->SupportsDirectStorage()) {
+    const char* env = std::getenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+    if (env != nullptr &&
+        (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0)) {
+      direct_storage_manager_->SetBackend(backend.get());
+    }
+  }
   {
     absl::MutexLock lock(backends_mu_);
     backends_[canonical_name] = std::move(backend);
@@ -3915,6 +3951,27 @@ KVCacheManagerBase::ResolveBlockSlices(int staging_block_id) const {
     }
   }
   return slices;
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture> KVCacheManagerBase::DirectWriteToBackend(
+    const std::vector<backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& src_device_block_ids) {
+  return direct_storage_manager_->Transfer(block_keys, src_device_block_ids,
+                                           /*is_write=*/true);
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture>
+KVCacheManagerBase::DirectReadFromBackend(
+    const std::vector<backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& dst_device_block_ids) {
+  return direct_storage_manager_->Transfer(block_keys, dst_device_block_ids,
+                                           /*is_write=*/false);
+}
+
+std::optional<backends::DeviceBufferDescriptor>
+KVCacheManagerBase::external_dma_region(size_t layer_idx,
+                                        size_t shard_idx) const {
+  return direct_storage_manager_->external_dma_region(layer_idx, shard_idx);
 }
 
 xla::PjRtClient* KVCacheManagerBase::GetPjRtClient() const {

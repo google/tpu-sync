@@ -844,8 +844,17 @@ RaidenController::BuildTransferBackendBuffersRequest(
     return absl::InvalidArgumentError(
         "block_hashes must specify at least one block hash");
   }
-  if (hbm_block_ids.size() != block_hashes.size() ||
-      host_block_ids.size() != block_hashes.size()) {
+  const bool use_direct_storage =
+      backend_specs.size() == 1 && backend_specs[0].use_direct_storage();
+  if (use_direct_storage &&
+      direction == ::tpu_sync::proto::TRANSFER_DIR_RECALL &&
+      !host_block_ids.empty()) {
+    return absl::InvalidArgumentError(
+        "Direct storage RECALL requires empty host_block_ids");
+  }
+  const bool host_ids_valid = host_block_ids.size() == block_hashes.size() ||
+                              (use_direct_storage && host_block_ids.empty());
+  if (hbm_block_ids.size() != block_hashes.size() || !host_ids_valid) {
     return absl::InvalidArgumentError(absl::StrCat(
         "block_hashes (", block_hashes.size(), "), hbm_block_ids (",
         hbm_block_ids.size(), ") and host_block_ids (", host_block_ids.size(),
@@ -876,8 +885,9 @@ tsl::Future<> RaidenController::TransferBackendBuffers(
     absl::Span<const int64_t> host_block_ids,
     absl::Span<const ::tpu_sync::proto::BackendTransferSpec> backend_specs) {
   RAIDEN_TRACE_FN("RaidenCtrl::TransferBackendBuffers", [&]() {
-    return absl::StrCat("blocks=", block_hashes.size(),
-                        " direction=", direction);
+    return absl::StrCat(
+        "blocks=", block_hashes.size(), " direction=", direction, " direct=",
+        backend_specs.size() == 1 && backend_specs[0].use_direct_storage());
   });
   auto request_or = BuildTransferBackendBuffersRequest(
       direction, block_hashes, hbm_block_ids, host_block_ids, backend_specs);

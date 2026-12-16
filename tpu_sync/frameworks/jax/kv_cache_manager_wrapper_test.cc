@@ -965,6 +965,18 @@ TEST(KVCacheManagerWrapperTest, ConstGetHostBufferForwardsToSubManager) {
                        HasSubstr("shard_idx 2 out of range: 2 global shards")));
 }
 
+TEST(KVCacheManagerWrapperTest, DirectStorageRejectsMultipleSubManagers) {
+  std::vector<std::unique_ptr<KVCacheManagerWithTransfer>> subs;
+  subs.push_back(std::make_unique<MockSubManager>());
+  subs.push_back(std::make_unique<MockSubManager>());
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<KVCacheManager> mgr,
+                       KVCacheManager::Create(std::move(subs)));
+  EXPECT_THAT(mgr->DirectWriteToBackend({}, {}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(mgr->DirectReadFromBackend({}, {}),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 }  // namespace
 }  // namespace jax
 }  // namespace kv_cache

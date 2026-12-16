@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -39,6 +40,7 @@
 #include "absl/base/log_severity.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/scoped_mock_log.h"
@@ -64,7 +66,10 @@
 #include "grpcpp/support/server_callback.h"
 #include "grpcpp/support/status.h"
 #include "grpcpp/support/sync_stream.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/concurrency/future.h"
+#include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/statusor.h"
 #include "tpu_sync/common/raiden_id.h"
 #include "tpu_sync/core/controller/controller_client.h"
@@ -72,6 +77,8 @@
 #include "tpu_sync/core/controller/test_util.h"
 #include "tpu_sync/core/kv_manager_holder.h"
 #include "tpu_sync/core/raiden_transfer_endpoint.h"
+#include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache_offload/backends/backend.h"
 #include "tpu_sync/kv_cache_offload/backends/plugin/mock_storage_plugin_loader.h"
 #include "tpu_sync/kv_cache_offload/block_tracker.h"
@@ -177,8 +184,12 @@ class KVCacheStoreTest {
   }
 
   static void AddBackend(KVCacheStore& store,
-                         std::shared_ptr<KVCacheStoreBackend> backend) {
+                         std::shared_ptr<KVCacheStoreBackend> backend,
+                         bool enable_direct_storage = false) {
     store.backends_.push_back(std::move(backend));
+    if (enable_direct_storage) {
+      store.enable_direct_storage_ = true;
+    }
   }
 
   static absl::StatusOr<std::vector<int>> AllocateBlockIds(KVCacheStore& store,
@@ -9214,6 +9225,242 @@ TEST_F(KVEvictedBlocksSweepMetricsTest, SweepEvictionEmitsEvictedBlocks) {
   PopulateCold(*store, src, {"a", "b", "c", "d", "e", "f"});
   AwaitSweepFreed(*store, 6);
   EXPECT_EQ(fake_destination_.write_calls(), 0);
+}
+
+// Minimal direct-storage `KVBackend` stub over `PosixKVBackend` so unit tests
+// exercise `SupportsDirectStorage()` through `PosixKVCacheStoreBackend` without
+// coupling to any backend name.
+class FakeDirectStorageKVBackend : public backends::storage::PosixKVBackend {
+ public:
+  using PosixKVBackend::PosixKVBackend;
+  bool SupportsDirectStorage() const override { return true; }
+};
+
+struct SaveOutcome {
+  std::vector<std::string> done;
+  std::vector<std::string> failed;
+};
+
+SaveOutcome WaitForSaveSettled(KVCacheStore& store, size_t expected) {
+  SaveOutcome outcome;
+  const absl::Time deadline = absl::Now() + absl::Seconds(30);
+  while (outcome.done.size() + outcome.failed.size() < expected &&
+         absl::Now() < deadline) {
+    auto [done, failed, pending, existing, unregistered] =
+        store.PollSaveStatus();
+    outcome.done.insert(outcome.done.end(), done.begin(), done.end());
+    outcome.failed.insert(outcome.failed.end(), failed.begin(), failed.end());
+    if (outcome.done.size() + outcome.failed.size() < expected) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+  }
+  return outcome;
+}
+
+auto SetScopedEnv(const char* name, const char* value) {
+  std::optional<std::string> prev;
+  if (const char* p = std::getenv(name)) prev = p;
+  if (value != nullptr) {
+    setenv(name, value, /*overwrite=*/1);
+  } else {
+    unsetenv(name);
+  }
+  return absl::MakeCleanup([name, prev = std::move(prev)] {
+    if (prev.has_value()) {
+      setenv(name, prev->c_str(), /*overwrite=*/1);
+    } else {
+      unsetenv(name);
+    }
+  });
+}
+
+class DirectStorageStoreTest : public KVCacheStoreEmbeddedControllerTest {
+ protected:
+  void SetUp() override {
+    KVCacheStoreEmbeddedControllerTest::SetUp();
+    scratch_dir_ = absl::StrCat(
+        testing::TempDir(), "/",
+        ::testing::UnitTest::GetInstance()->current_test_info()->name(), "_",
+        getpid());
+    std::filesystem::create_directories(scratch_dir_);
+  }
+
+  void TearDown() override {
+    test_server_->service->SetTransferManager(::tpu_raiden::KVManagerHolder());
+    std::error_code ec;
+    std::filesystem::remove_all(scratch_dir_, ec);
+    KVCacheStoreEmbeddedControllerTest::TearDown();
+  }
+
+  std::unique_ptr<KVCacheStore> MakeStore(bool enable_direct = true) {
+    test_server_->service->SetTransferManager(
+        ::tpu_raiden::KVManagerHolder(&mock_mgr_));
+    auto controller = MakeController();
+    RegisterAndInitWorker(*controller, "worker_0",
+                          test_server_->server_address);
+    auto store = std::make_unique<KVCacheStore>(
+        10, std::move(controller), "", rid_, std::nullopt,
+        /*store_server_ip=*/"127.0.0.1");
+    auto backend = std::make_shared<FakeDirectStorageKVBackend>(
+        "direct_storage", absl::flat_hash_map<std::string, std::string>{});
+    mapper_ = std::make_shared<backends::storage::PosixPathMapper>(
+        scratch_dir_, "model_test",
+        backends::ParallelismConfig{.tp_size = 1, .tp_rank = 0});
+    backend->set_mapper(mapper_);
+    KVCacheStoreTest::AddBackend(
+        *store,
+        std::make_shared<backends::storage::PosixKVCacheStoreBackend>(
+            backend, "direct_storage"),
+        enable_direct);
+    mock_mgr_.backends["direct_storage"] = std::move(backend);
+    return store;
+  }
+
+  void SeedFiles(absl::Span<const absl::string_view> hashes) {
+    for (absl::string_view hash : hashes) {
+      TF_ASSERT_OK_AND_ASSIGN(
+          auto key,
+          mapper_->MapKey(std::string(hash), {.parallelism = {.tp_rank = 0}}));
+      std::filesystem::create_directories(
+          std::filesystem::path(key.resolved_key).parent_path());
+      std::ofstream(key.resolved_key) << "direct dummy";
+    }
+  }
+
+  static int FreeBlocks(KVCacheStore& store) {
+    return KVCacheStoreTest::GetController(store)
+        ->block_manager()
+        ->num_free_blocks();
+  }
+
+  static std::vector<RaidenBlockId> ExtractSlices(const BlockSliceList& hits) {
+    std::vector<RaidenBlockId> slices;
+    slices.reserve(hits.size());
+    for (const auto& [_, slice] : hits) slices.push_back(slice);
+    return slices;
+  }
+
+  RaidenId rid_{"test_job", "0", "test_cache", 0};
+  std::string scratch_dir_;
+  ::tpu_raiden::controller::MockTransferManager mock_mgr_;
+  std::shared_ptr<backends::storage::PosixPathMapper> mapper_;
+};
+
+// Verifies `KVCacheStore::Save` under Direct Storage allocates a DRAM block,
+// sends one `OFFLOAD` RPC with `BackendTransferSpec.use_direct_storage=true`
+// (fanning out `DirectWriteToBackend` and `D2h` in parallel), and publishes
+// `HOST_AND_HBM` in Tier 0.
+TEST_F(DirectStorageStoreTest,
+       DirectStorageSaveDispatchesSingleOffloadRpcWithHostAndHbmIds) {
+  auto store = MakeStore(/*enable_direct=*/true);
+  const int initial_free = FreeBlocks(*store);
+  const std::vector<std::string> hashes = {"direct_save_hash"};
+  ASSERT_TRUE(InsertResident(*store, hashes,
+                             {RaidenBlockId(rid_, -1, 3, BlockStatus::HBM)},
+                             /*on_host=*/false));
+  // Save() consumes a pin; Lookup grants it.
+  ABSL_ASSERT_OK(store->Lookup(hashes));
+  ABSL_ASSERT_OK(store->Save(hashes));
+
+  SaveOutcome outcome = WaitForSaveSettled(*store, 1);
+  EXPECT_THAT(outcome.failed, ::testing::IsEmpty());
+  EXPECT_THAT(outcome.done, ::testing::ElementsAre("direct_save_hash"));
+
+  TF_ASSERT_OK_AND_ASSIGN(BlockSliceList res, PeekLookup(*store, hashes));
+  ASSERT_EQ(res.size(), 1);
+  EXPECT_EQ(res[0].second.status, BlockStatus::HOST_AND_HBM);
+  EXPECT_GE(res[0].second.host_block_id, 0);
+  EXPECT_EQ(res[0].second.device_block_id, 3);
+  EXPECT_EQ(store->GetPinCount("direct_save_hash"), 0);
+  EXPECT_EQ(mock_mgr_.direct_write_to_backend_calls, 1);
+  EXPECT_EQ(mock_mgr_.d2h_write_to_backend_calls, 0);
+  EXPECT_EQ(mock_mgr_.d2h_calls, 1);
+  EXPECT_THAT(mock_mgr_.last_direct_device_block_ids,
+              ::testing::ElementsAre(3));
+  EXPECT_THAT(mock_mgr_.last_src_offsets, ::testing::ElementsAre(3));
+  EXPECT_THAT(mock_mgr_.last_dst_offsets,
+              ::testing::ElementsAre(res[0].second.host_block_id));
+  EXPECT_EQ(FreeBlocks(*store), initial_free - 1);
+}
+
+// Verifies that without `RAIDEN_ENABLE_DIRECT_STORAGE`, a direct-capable
+// backend stays on the Host-DRAM-staged `D2hWriteToBackend` path.
+TEST_F(DirectStorageStoreTest,
+       DirectStorageFeatureFlagDefaultsOffForDirectCapableBackend) {
+  auto env = SetScopedEnv("RAIDEN_ENABLE_DIRECT_STORAGE", nullptr);
+  auto store = MakeStore(/*enable_direct=*/false);
+  const std::vector<std::string> hashes = {"staged_default_hash"};
+  ASSERT_TRUE(InsertResident(*store, hashes,
+                             {RaidenBlockId(rid_, -1, 2, BlockStatus::HBM)},
+                             /*on_host=*/false));
+  ABSL_ASSERT_OK(store->Lookup(hashes));
+  ABSL_ASSERT_OK(store->Save(hashes));
+
+  SaveOutcome outcome = WaitForSaveSettled(*store, 1);
+  EXPECT_THAT(outcome.failed, ::testing::IsEmpty());
+  EXPECT_THAT(outcome.done, ::testing::ElementsAre("staged_default_hash"));
+  EXPECT_EQ(mock_mgr_.direct_write_to_backend_calls, 0);
+  EXPECT_EQ(mock_mgr_.d2h_write_to_backend_calls, 1);
+}
+
+// Verifies that a failed direct-storage `OFFLOAD` RPC frees the allocated DRAM
+// block, reports failure, and leaves the entry as `HBM`.
+TEST_F(DirectStorageStoreTest,
+       DirectStorageSaveFailureFreesDramAndReportsFailed) {
+  mock_mgr_.backend_future_status =
+      absl::InternalError("simulated direct storage write failure");
+  auto store = MakeStore(/*enable_direct=*/true);
+  const int initial_free = FreeBlocks(*store);
+  const std::vector<std::string> hashes = {"direct_save_fail_hash"};
+  ASSERT_TRUE(InsertResident(*store, hashes,
+                             {RaidenBlockId(rid_, -1, 3, BlockStatus::HBM)},
+                             /*on_host=*/false));
+  ABSL_ASSERT_OK(store->Lookup(hashes));
+  ABSL_ASSERT_OK(store->Save(hashes));
+
+  SaveOutcome outcome = WaitForSaveSettled(*store, 1);
+  EXPECT_THAT(outcome.done, ::testing::IsEmpty());
+  EXPECT_THAT(outcome.failed, ::testing::ElementsAre("direct_save_fail_hash"));
+  EXPECT_EQ(FreeBlocks(*store), initial_free);
+  TF_ASSERT_OK_AND_ASSIGN(BlockSliceList res, PeekLookup(*store, hashes));
+  ASSERT_EQ(res.size(), 1);
+  EXPECT_EQ(res[0].second.status, BlockStatus::HBM);
+}
+
+// Verifies `KVCacheStore::Load` under Direct Storage allocates zero DRAM blocks
+// and leaves Tier 0 untouched so repeated lookups still hit `SHARED_STORAGE`.
+TEST_F(DirectStorageStoreTest, DirectStorageLoadBypassesDramResidency) {
+  auto store = MakeStore(/*enable_direct=*/true);
+  const int initial_free = FreeBlocks(*store);
+  const std::vector<std::string> hashes = {"direct_load_0", "direct_load_1"};
+  SeedFiles({"direct_load_0", "direct_load_1"});
+
+  TF_ASSERT_OK_AND_ASSIGN(BlockSliceList hits, store->Lookup(hashes));
+  ASSERT_EQ(hits.size(), 2);
+  EXPECT_EQ(hits[0].second.status, BlockStatus::SHARED_STORAGE);
+  EXPECT_EQ(hits[1].second.status, BlockStatus::SHARED_STORAGE);
+
+  ABSL_ASSERT_OK(store->Load(hashes, ExtractSlices(hits), {4, 5}));
+  LoadOutcome first = WaitForLoadSettled(*store, 2);
+  EXPECT_THAT(first.failed, ::testing::IsEmpty());
+  EXPECT_THAT(first.done, ::testing::UnorderedElementsAre("direct_load_0",
+                                                          "direct_load_1"));
+
+  TF_ASSERT_OK_AND_ASSIGN(BlockSliceList post_hits, PeekLookup(*store, hashes));
+  ASSERT_EQ(post_hits.size(), 2);
+  EXPECT_EQ(post_hits[0].second.status, BlockStatus::SHARED_STORAGE);
+  EXPECT_EQ(post_hits[1].second.status, BlockStatus::SHARED_STORAGE);
+  EXPECT_EQ(mock_mgr_.direct_read_from_backend_calls, 1);
+  EXPECT_EQ(mock_mgr_.h2d_read_from_backend_calls, 0);
+  EXPECT_THAT(mock_mgr_.last_direct_device_block_ids,
+              ::testing::ElementsAre(4, 5));
+  EXPECT_EQ(FreeBlocks(*store), initial_free);
+
+  ABSL_ASSERT_OK(store->Load(hashes, ExtractSlices(post_hits), {6, 7}));
+  LoadOutcome second = WaitForLoadSettled(*store, 2);
+  EXPECT_THAT(second.failed, ::testing::IsEmpty());
+  EXPECT_THAT(second.done, ::testing::UnorderedElementsAre("direct_load_0",
+                                                           "direct_load_1"));
 }
 
 class KVHostPoolBlocksMetricsTest : public ReadRemoteTest {

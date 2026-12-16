@@ -844,8 +844,13 @@ RaidenController::BuildTransferBackendBuffersRequest(
     return absl::InvalidArgumentError(
         "block_hashes must specify at least one block hash");
   }
+  // Single-backend Direct Storage (`KVBackend::SupportsDirectStorage()`) omits
+  // Host DRAM staging by passing an empty `host_block_ids` list; the worker
+  // validates whether the target backend supports direct device transfers.
+  const bool allow_empty_host_ids = (backend_specs.size() == 1);
   if (hbm_block_ids.size() != block_hashes.size() ||
-      host_block_ids.size() != block_hashes.size()) {
+      (host_block_ids.size() != block_hashes.size() &&
+       !(allow_empty_host_ids && host_block_ids.empty()))) {
     return absl::InvalidArgumentError(absl::StrCat(
         "block_hashes (", block_hashes.size(), "), hbm_block_ids (",
         hbm_block_ids.size(), ") and host_block_ids (", host_block_ids.size(),

@@ -429,14 +429,18 @@ class KVCacheStore {
   //   - Loaded from local host DRAM   -> HOST_AND_HBM
   //   - Loaded from a peer            -> nothing is recorded at all.
   //   - Recalled from SHARED_STORAGE  -> published into the host LRU as an
-  //                                      unpinned HOST_AND_HBM entry.
+  //                                      unpinned HOST_AND_HBM entry when
+  //                                      staged via Host DRAM, or nothing is
+  //                                      recorded when recalled via Direct
+  //                                      Storage (`SupportsDirectStorage()`).
   //
-  // A peer load leaves no entry because there is nothing here to describe: no
+  // A peer load or Direct Storage recall leaves no entry in tier 0 because no
   // local host copy is kept, so the entry could only say HBM with
   // host_block_id -1 -- which Evict cannot reclaim (it takes HOST and
   // HOST_AND_HBM only) and which nothing would ever remove. A later lookup()
-  // of such a hash is therefore a miss, and the caller's own block manager is
-  // what remembers it already owns the device block.
+  // therefore falls through tier 0 (for Direct Storage, back to
+  // SHARED_STORAGE), and the caller's own block manager remembers it owns the
+  // device block.
   //
   using PollLoadStatusResult = BlockTracker::StatusResult;
   PollLoadStatusResult PollLoadStatus();
@@ -756,10 +760,12 @@ class KVCacheStore {
   void DeallocateBlockIds(absl::Span<const int> block_ids);
 
   // Asynchronously recalls `block_hashes` from the secondary storage backend
-  // (`backends_[1]`) into `device_block_ids` via host staging blocks. On
-  // success, admits each block into `backends_[0]` as an unpinned
+  // (`backends_[1]`) into `device_block_ids`. Indirect backends stage through
+  // Host DRAM and admit each recalled block into `backends_[0]` as an unpinned
   // `HOST_AND_HBM` entry via `InsertOption::kAdmitStrict` (freeing any refused
-  // staging block). Reports completion or failure through `load_tracker_`.
+  // staging block). Direct Storage backends (`SupportsDirectStorage()`) recall
+  // straight into HBM without allocating Host DRAM or modifying `backends_[0]`.
+  // Reports completion or failure through `load_tracker_`.
   // Must be called without `mutex_` held.
   void LoadFromSecondaryBackend(absl::Span<const std::string> block_hashes,
                                 absl::Span<const int> device_block_ids);

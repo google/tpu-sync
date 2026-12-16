@@ -428,11 +428,25 @@ class KVCacheStoreE2ETest(parameterized.TestCase):
     self._run_e2e_test(enable_multi_numa=True, use_slices=True)
 
   @parameterized.named_parameters(
-      ("buffered", False),
-      ("direct_io", True),
+      ("buffered", False, "posix"),
+      ("direct_io", True, "posix"),
+      ("tds", False, "tds"),
   )
-  def test_secondary_storage_e2e_offload_recall(self, direct_io: bool = False):
-    """Verifies end-to-end offload to storage and recall across TPU chips."""
+  def test_secondary_storage_e2e_offload_recall(
+      self, direct_io: bool = False, backend_type: str = "posix"
+  ):
+    """Verifies end-to-end offload to storage and recall across TPU chips.
+
+    Runs once per secondary storage backend configuration:
+      - `backend_type="posix"` (buffered or `direct_io=True`).
+      - `backend_type="tds"` on its `"compat"` route: the default `"dma"`
+        route needs the TPU runtime to export HBM as a PCIe BAR2 dma-buf,
+        which Forge Ghostfish TPU runners do not.
+    Every case stages blocks through Host DRAM (`TPU HBM <-> Host DRAM slot <->
+    Storage`), so after both save and recall they reside in `HOST_AND_HBM`
+    with a valid `host_block_id >= 0`, and writes the same canonical
+    layer-major shard files on disk.
+    """
     tpu_sharding = self.setup_shardings()
     num_blocks = 2
     # Shape: (num_blocks, tokens_per_block, head_shards, heads_per_shard, head_dim)
@@ -440,7 +454,11 @@ class KVCacheStoreE2ETest(parameterized.TestCase):
     shape = (num_blocks, 128, 8, 8, 128)
     block_bytes = (np.prod(shape) // num_blocks) * 4
     total_bytes = np.prod(shape) * 4
-    mode_str = "direct_io" if direct_io else "buffered"
+    mode_str = (
+        "tds"
+        if backend_type == "tds"
+        else ("direct_io" if direct_io else "buffered")
+    )
     print(
         "\n======================================================================\n[JAX"
         " E2E Storage] STARTING 4-CHIP SECONDARY STORAGE E2E TEST"
@@ -486,7 +504,7 @@ class KVCacheStoreE2ETest(parameterized.TestCase):
           flush=True,
       )
       cfg = kv_cache_store._impl.BackendConfig()
-      cfg.type = "posix"
+      cfg.type = backend_type
       cfg.parallelism.tp_rank = 0
       # One process writes every chip's data to tp1_r0.
       cfg.parallelism.tp_size = 1
@@ -494,6 +512,10 @@ class KVCacheStoreE2ETest(parameterized.TestCase):
       cfg.set_property("model_name", "test_model_jax")
       if direct_io:
         cfg.set_property("direct_io", "true")
+      if backend_type == "tds":
+        # Forge Ghostfish TPU runners do not export HBM as a PCIe BAR2 dma-buf,
+        # which the default "dma" route requires.
+        cfg.set_property("tds_transfer_route", "compat")
 
       # =======================================================================
       # Phase 1: Node 1 Offload to Secondary Storage
@@ -607,6 +629,7 @@ class KVCacheStoreE2ETest(parameterized.TestCase):
         self.assertLen(lookup_res, 2)
         for h, b in lookup_res:
           self.assertEqual(b.status, kv_cache_store.BlockStatus.HOST_AND_HBM)
+          self.assertGreaterEqual(b.host_block_id, 0)
           print(
               f"  [Node 1 Post-Save] hash={h!r} host_block_id={b.host_block_id}"
               f" device_block_id={b.device_block_id} status={b.status.name}",

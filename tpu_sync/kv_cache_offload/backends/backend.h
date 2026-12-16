@@ -69,6 +69,18 @@ struct HostBufferDescriptor {
   int64_t offset = 0;
 };
 
+// Describes one `(layer, shard)` device HBM slice of `size` bytes belonging to
+// a logical KV block for direct device <-> storage transfers
+// (`SupportsDirectStorage()`). Mirrors `HostBufferDescriptor`'s `(size, fd,
+// offset)` layout (without `ptr`): `fd` and `offset` locate the slice inside
+// the chip's PCIe BAR2 `dma-buf`; `fd` stays `-1` when startup BAR2
+// registration did not succeed.
+struct DeviceBufferDescriptor {
+  size_t size = 0;     // Slice size in bytes
+  int fd = -1;         // Borrowed PCIe BAR2 dma-buf fd (-1 if unavailable)
+  int64_t offset = 0;  // Byte offset of this slice within `fd`
+};
+
 class BlockKeyMapper;
 
 // Stateless backend transfer and I/O interface.
@@ -112,6 +124,11 @@ class KVBackend : public std::enable_shared_from_this<KVBackend> {
   // Returns the canonical backend name (e.g. "posix", "lustre").
   virtual std::string name() const = 0;
 
+  // Returns true if this backend transfers blocks directly between device HBM
+  // and storage (`WriteDeviceAsync` / `ReadDeviceAsync`) without Host DRAM
+  // staging slots.
+  virtual bool SupportsDirectStorage() const { return false; }
+
   // Optional hook invoked once when the worker's host staging memory regions
   // are attached to this backend, allowing backends to pre-register `/dev/shm`
   // arenas. Registered regions remain valid and are never reallocated while
@@ -119,6 +136,16 @@ class KVBackend : public std::enable_shared_from_this<KVBackend> {
   virtual absl::Status OnHostMemoryInitialized(
       absl::Span<const HostBufferDescriptor> shard_regions) {
     return absl::OkStatus();
+  }
+
+  // Optional hook invoked once when the worker's device HBM BAR2 `dma-buf`
+  // regions are attached to a Direct Storage backend. Each descriptor's `fd`
+  // is borrowed: the caller keeps it open, and the range pinned, for as long
+  // as this backend may transfer to or from it.
+  virtual absl::Status OnDeviceMemoryInitialized(
+      absl::Span<const DeviceBufferDescriptor> /*shard_regions*/) {
+    return absl::UnimplementedError(
+        "Backend does not support OnDeviceMemoryInitialized.");
   }
 
   // Asynchronously writes a sequence of host DRAM buffer slices into the target
@@ -129,6 +156,19 @@ class KVBackend : public std::enable_shared_from_this<KVBackend> {
                           size_t total_bytes,
                           std::function<void(absl::Status)> callback) = 0;
 
+  // Asynchronously writes a sequence of device HBM slices directly to `key`.
+  // Implementations copy `slices` before returning; the device memory they
+  // describe must stay valid until `callback` runs.
+  virtual void WriteDeviceAsync(
+      const BlockKey& /*key*/,
+      absl::Span<const DeviceBufferDescriptor> /*slices*/,
+      std::function<void(absl::Status)> callback) {
+    if (callback) {
+      callback(absl::UnimplementedError(
+          "Backend does not support WriteDeviceAsync."));
+    }
+  }
+
   // Asynchronously reads from the target key into a sequence of host DRAM
   // buffer slices. Works uniformly for a single slice (passed as `{slice}`) or
   // multi-slice blocks.
@@ -136,6 +176,18 @@ class KVBackend : public std::enable_shared_from_this<KVBackend> {
                          absl::Span<const HostBufferDescriptor> slices,
                          size_t total_bytes,
                          std::function<void(absl::Status)> callback) = 0;
+
+  // Asynchronously reads from `key` directly into a sequence of device HBM
+  // slices. `slices` and the device memory follow the `WriteDeviceAsync` rules.
+  virtual void ReadDeviceAsync(
+      const BlockKey& /*key*/,
+      absl::Span<const DeviceBufferDescriptor> /*slices*/,
+      std::function<void(absl::Status)> callback) {
+    if (callback) {
+      callback(absl::UnimplementedError(
+          "Backend does not support ReadDeviceAsync."));
+    }
+  }
 
   // Asynchronously checks whether a batch of blocks exist on the backend.
   virtual void BatchExistsAsync(

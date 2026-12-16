@@ -14,11 +14,35 @@
 
 #include "tpu_sync/core/raw_transfer_core.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <vector>
 
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/notification.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
+#include "xla/pjrt/c/pjrt_c_api_device_event.h"
+#include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "tpu_sync/core/tpu_utils.h"
 
 namespace raiden {
+
+namespace {
+
+}  // namespace
+
+absl::Status RaidenBufferHandle::AcquireExternalDmaAccess() {
+  if (external_dma_info.has_value() && external_dma_pin != nullptr) {
+    return absl::OkStatus();
+  }
+  absl::Status status = absl::UnimplementedError(
+      "PJRT external DMA access is not supported in this build.");
+  return status;
+}
 
 std::vector<int> DetectNumaNodes(
     const std::vector<std::vector<RaidenBufferHandle>>& layer_buffers) {

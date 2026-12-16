@@ -284,14 +284,26 @@ WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging) {
 absl::StatusOr<std::unique_ptr<WeightTransferEngine>>
 WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
                              Options options) {
-  if (host_staging == nullptr) {
-    return absl::InvalidArgumentError(
-        "WeightTransferEngine host_staging must not be null");
-  }
-  if (options.data_port < 0 || options.data_port > kMaxPort) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("WeightTransferEngine data_port must be in [0, ", kMaxPort,
-                     "], got ", options.data_port));
+  if (options.control_mode) {
+    if (host_staging != nullptr) {
+      return absl::InvalidArgumentError(
+          "WeightTransferEngine control_mode requires host_staging to be null");
+    }
+    if (options.data_port != 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "WeightTransferEngine control_mode requires data_port == 0, got ",
+          options.data_port));
+    }
+  } else {
+    if (host_staging == nullptr) {
+      return absl::InvalidArgumentError(
+          "WeightTransferEngine host_staging must not be null");
+    }
+    if (options.data_port < 0 || options.data_port > kMaxPort) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("WeightTransferEngine data_port must be in [0, ",
+                       kMaxPort, "], got ", options.data_port));
+    }
   }
   if (options.control_port < 0 || options.control_port > kMaxPort) {
     return absl::InvalidArgumentError(
@@ -320,18 +332,21 @@ WeightTransferEngine::WeightTransferEngine(
     : options_(std::move(options)),
       host_staging_(std::move(host_staging)),
       plan_cache_(control_pipe.get(), options_.transfer_plan_holder),
-      transport_client_(std::make_unique<GrpcTransportClient>(
-          options_.client_config, options_.credential_factory)),
-      transport_delegate_(std::make_unique<WeightGrpcTransportDelegate>(
-          MakeHostBufferProvider(host_staging_))),
-      transport_server_(std::make_unique<GrpcTransportServer>(
-          transport_delegate_.get(), options_.server_config,
-          options_.credential_factory)),
       control_pipe_(std::move(control_pipe)),
-      bundle_registry_(std::move(bundle_registry)),
-      session_manager_(std::make_unique<WeightTransferSessionManager>(
-          transport_client_.get(), transport_delegate_.get(),
-          MakeHostBufferProvider(host_staging_), control_pipe_.get())) {
+      bundle_registry_(std::move(bundle_registry)) {
+  if (!options_.control_mode) {
+    absl::MutexLock lock(mu_);
+    transport_client_ = std::make_unique<GrpcTransportClient>(
+        options_.client_config, options_.credential_factory);
+    transport_delegate_ = std::make_unique<WeightGrpcTransportDelegate>(
+        MakeHostBufferProvider(host_staging_));
+    transport_server_ = std::make_unique<GrpcTransportServer>(
+        transport_delegate_.get(), options_.server_config,
+        options_.credential_factory);
+    session_manager_ = std::make_unique<WeightTransferSessionManager>(
+        transport_client_.get(), transport_delegate_.get(),
+        MakeHostBufferProvider(host_staging_), control_pipe_.get());
+  }
   RegisterControlHandlers();
 }
 
@@ -348,74 +363,76 @@ void WeightTransferEngine::RegisterControlHandlers() {
   WeightBundleRegistry* bundle_registry = bundle_registry_.get();
   const TransferPlanCache* plan_cache = &plan_cache_;
 
-  dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
-      [this](const ControlContext& /*ctx*/,
-             const ::tpu_sync::proto::StartWeightTransferRequest& req)
-          -> absl::StatusOr<::tpu_sync::proto::StartWeightTransferResponse> {
-        ABSL_RETURN_IF_ERROR(StartTransfer(req));
-        return ::tpu_sync::proto::StartWeightTransferResponse{};
-      },
-      HandlerOptions<::tpu_sync::proto::StartWeightTransferRequest>()
-          .WithMaxPayloadBytes(max_payload_bytes)
-          .WithValidator(
-              [](const ControlContext& /*ctx*/,
-                 const ::tpu_sync::proto::StartWeightTransferRequest& req) {
-                return ValidateStartRequest(req);
-              }));
+  if (!options_.control_mode) {
+    dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
+        [this](const ControlContext& /*ctx*/,
+               const ::tpu_sync::proto::StartWeightTransferRequest& req)
+            -> absl::StatusOr<::tpu_sync::proto::StartWeightTransferResponse> {
+          ABSL_RETURN_IF_ERROR(StartTransfer(req));
+          return ::tpu_sync::proto::StartWeightTransferResponse{};
+        },
+        HandlerOptions<::tpu_sync::proto::StartWeightTransferRequest>()
+            .WithMaxPayloadBytes(max_payload_bytes)
+            .WithValidator(
+                [](const ControlContext& /*ctx*/,
+                   const ::tpu_sync::proto::StartWeightTransferRequest& req) {
+                  return ValidateStartRequest(req);
+                }));
 
-  dispatcher.RegisterHandler<::tpu_sync::proto::WaitWeightTransferRequest>(
-      [this, default_rpc_timeout](
-          const ControlContext& ctx,
-          const ::tpu_sync::proto::WaitWeightTransferRequest& req)
-          -> absl::StatusOr<::tpu_sync::proto::WaitWeightTransferResponse> {
-        absl::Time rpc_deadline = ctx.deadline;
-        if (rpc_deadline == absl::InfiniteFuture() &&
-            ctx.backend_type != ControlPipeBackendType::kGrpc &&
-            default_rpc_timeout > absl::ZeroDuration() &&
-            default_rpc_timeout < absl::InfiniteDuration()) {
-          rpc_deadline = absl::Now() + default_rpc_timeout;
-        }
-        ABSL_RETURN_IF_ERROR(
-            WaitTransfer(req.uuid(), req.timeout_ms(), rpc_deadline));
-        return ::tpu_sync::proto::WaitWeightTransferResponse{};
-      },
-      HandlerOptions<::tpu_sync::proto::WaitWeightTransferRequest>()
-          .WithMaxPayloadBytes(max_payload_bytes)
-          .WithValidator(
-              [](const ControlContext& /*ctx*/,
-                 const ::tpu_sync::proto::WaitWeightTransferRequest& req)
-                  -> absl::Status {
-                if (req.uuid() == 0 ||
-                    req.uuid() > static_cast<uint64_t>(
-                                     std::numeric_limits<int64_t>::max())) {
-                  return absl::InvalidArgumentError(absl::StrCat(
-                      "WaitWeightTransferRequest uuid must be in [1, ",
-                      std::numeric_limits<int64_t>::max(), "], got ",
-                      req.uuid()));
-                }
-                if (req.timeout_ms() < 0) {
-                  return absl::InvalidArgumentError(absl::StrCat(
-                      "WaitWeightTransferRequest timeout_ms must be "
-                      "non-negative, got ",
-                      req.timeout_ms()));
-                }
-                return absl::OkStatus();
-              }));
+    dispatcher.RegisterHandler<::tpu_sync::proto::WaitWeightTransferRequest>(
+        [this, default_rpc_timeout](
+            const ControlContext& ctx,
+            const ::tpu_sync::proto::WaitWeightTransferRequest& req)
+            -> absl::StatusOr<::tpu_sync::proto::WaitWeightTransferResponse> {
+          absl::Time rpc_deadline = ctx.deadline;
+          if (rpc_deadline == absl::InfiniteFuture() &&
+              ctx.backend_type != ControlPipeBackendType::kGrpc &&
+              default_rpc_timeout > absl::ZeroDuration() &&
+              default_rpc_timeout < absl::InfiniteDuration()) {
+            rpc_deadline = absl::Now() + default_rpc_timeout;
+          }
+          ABSL_RETURN_IF_ERROR(
+              WaitTransfer(req.uuid(), req.timeout_ms(), rpc_deadline));
+          return ::tpu_sync::proto::WaitWeightTransferResponse{};
+        },
+        HandlerOptions<::tpu_sync::proto::WaitWeightTransferRequest>()
+            .WithMaxPayloadBytes(max_payload_bytes)
+            .WithValidator(
+                [](const ControlContext& /*ctx*/,
+                   const ::tpu_sync::proto::WaitWeightTransferRequest& req)
+                    -> absl::Status {
+                  if (req.uuid() == 0 ||
+                      req.uuid() > static_cast<uint64_t>(
+                                       std::numeric_limits<int64_t>::max())) {
+                    return absl::InvalidArgumentError(absl::StrCat(
+                        "WaitWeightTransferRequest uuid must be in [1, ",
+                        std::numeric_limits<int64_t>::max(), "], got ",
+                        req.uuid()));
+                  }
+                  if (req.timeout_ms() < 0) {
+                    return absl::InvalidArgumentError(absl::StrCat(
+                        "WaitWeightTransferRequest timeout_ms must be "
+                        "non-negative, got ",
+                        req.timeout_ms()));
+                  }
+                  return absl::OkStatus();
+                }));
 
-  dispatcher.RegisterHandler<::tpu_sync::proto::InstallWeightsRequest>(
-      [this](const ControlContext& /*ctx*/,
-             const ::tpu_sync::proto::InstallWeightsRequest& req)
-          -> absl::StatusOr<::tpu_sync::proto::InstallWeightsResponse> {
-        ABSL_RETURN_IF_ERROR(InstallWeights(req));
-        return ::tpu_sync::proto::InstallWeightsResponse{};
-      },
-      HandlerOptions<::tpu_sync::proto::InstallWeightsRequest>()
-          .WithMaxPayloadBytes(max_payload_bytes)
-          .WithValidator(
-              [](const ControlContext& /*ctx*/,
-                 const ::tpu_sync::proto::InstallWeightsRequest& req) {
-                return ValidateInstallWeightsRequest(req);
-              }));
+    dispatcher.RegisterHandler<::tpu_sync::proto::InstallWeightsRequest>(
+        [this](const ControlContext& /*ctx*/,
+               const ::tpu_sync::proto::InstallWeightsRequest& req)
+            -> absl::StatusOr<::tpu_sync::proto::InstallWeightsResponse> {
+          ABSL_RETURN_IF_ERROR(InstallWeights(req));
+          return ::tpu_sync::proto::InstallWeightsResponse{};
+        },
+        HandlerOptions<::tpu_sync::proto::InstallWeightsRequest>()
+            .WithMaxPayloadBytes(max_payload_bytes)
+            .WithValidator(
+                [](const ControlContext& /*ctx*/,
+                   const ::tpu_sync::proto::InstallWeightsRequest& req) {
+                  return ValidateInstallWeightsRequest(req);
+                }));
+  }
 
   dispatcher.RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
       [bundle_registry](const ControlContext& /*ctx*/,
@@ -572,9 +589,13 @@ absl::Status WeightTransferEngine::StartTransfer(
 
 tsl::Future<> WeightTransferEngine::GetTransferDoneFuture(uint64_t uuid) const {
   absl::MutexLock lock(mu_);
-  if (state_ == State::kStopped || session_manager_ == nullptr) {
+  if (state_ == State::kStopped) {
     return tsl::Future<>(
         absl::CancelledError("WeightTransferEngine shut down"));
+  }
+  if (session_manager_ == nullptr) {
+    return tsl::Future<>(absl::FailedPreconditionError(
+        "WeightTransferEngine has no data plane in control-only mode"));
   }
   return session_manager_->GetTransferDoneFuture(uuid);
 }
@@ -736,12 +757,17 @@ absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {
     return absl::FailedPreconditionError(
         "WeightTransferEngine is already started");
   }
-  ABSL_ASSIGN_OR_RETURN(const int bound_data_port,
-                        transport_server_->Start(options_.data_port));
+  int bound_data_port = 0;
+  if (transport_server_ != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(bound_data_port,
+                          transport_server_->Start(options_.data_port));
+  }
   absl::StatusOr<int> control_port =
       control_pipe_->server()->Start(options_.control_port);
   if (!control_port.ok()) {
-    transport_server_->Stop();
+    if (transport_server_ != nullptr) {
+      transport_server_->Stop();
+    }
     return control_port.status();
   }
   state_ = State::kStarted;
@@ -779,9 +805,11 @@ void WeightTransferEngine::Shutdown() {
   control_pipe->server()->Stop();
   // 3. Fail pending staging readiness futures so any active send worker or
   //    suspended pull RPC wakes immediately before session/server teardown.
-  host_staging_
-      ->FailPending(absl::CancelledError("WeightTransferEngine shut down"))
-      .IgnoreError();
+  if (host_staging_ != nullptr) {
+    host_staging_
+        ->FailPending(absl::CancelledError("WeightTransferEngine shut down"))
+        .IgnoreError();
+  }
   // 4. Cancel and drain active sessions while data transport and outbound
   //    ControlPipe client remain alive.
   session_manager.reset();

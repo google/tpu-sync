@@ -236,6 +236,16 @@ TEST(WeightTransferEngineTest, CreateValidatesArguments) {
                   }),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("transfer_plan_holder")));
+
+  EXPECT_THAT(
+      WeightTransferEngine::Create(
+          store, WeightTransferEngine::Options{.control_mode = true}),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("host_staging")));
+  EXPECT_THAT(
+      WeightTransferEngine::Create(
+          nullptr, WeightTransferEngine::Options{.data_port = 8080,
+                                                 .control_mode = true}),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("data_port")));
 }
 
 TEST(WeightTransferEngineTest, LifecycleStartAndShutdown) {

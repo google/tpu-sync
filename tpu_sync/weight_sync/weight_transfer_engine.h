@@ -64,6 +64,10 @@ class WeightTransferEngine {
     std::shared_ptr<GrpcCredentialFactory> credential_factory;
 
     // Control plane.
+    // When true, disables host staging and the data plane (requires
+    // |host_staging| == nullptr and |data_port| == 0); only plan-holder and
+    // bundle-registry RPCs are served.
+    bool control_mode = false;
     // Port to bind the control-plane server on; 0 selects an ephemeral port.
     int control_port = 0;
     // Optional ControlPipeConfig override; when unset, defaults to gRPC without
@@ -78,7 +82,8 @@ class WeightTransferEngine {
     std::string transfer_plan_holder;
   };
 
-  // Creates an engine backed by non-null |host_staging|.
+  // Creates an engine backed by |host_staging| (must be non-null unless
+  // |options.control_mode| is true, in which case it must be null).
   static absl::StatusOr<std::unique_ptr<WeightTransferEngine>> Create(
       std::shared_ptr<HostStagingStore> host_staging);
   static absl::StatusOr<std::unique_ptr<WeightTransferEngine>> Create(

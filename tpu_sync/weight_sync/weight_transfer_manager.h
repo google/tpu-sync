@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <string>
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
@@ -27,6 +26,7 @@
 #include "absl/types/span.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
+#include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 
@@ -73,23 +73,23 @@ class WeightTransferManager {
   absl::Status RegisterTransferPlan(
       uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
 
-  // Starts transfer |uuid| using |plan_id| across |src_endpoints| and
-  // |dst_endpoints| (using |timeout|, or the client's default timeout when
+  // Starts transfer |uuid| using |plan_id| from |src| to destination jobs in
+  // |dsts| (using |timeout|, or the client's default timeout when
   // ZeroDuration).
-  absl::Status StartTransfer(absl::Span<const std::string> src_endpoints,
-                             absl::Span<const std::string> dst_endpoints,
-                             uint64_t uuid, uint64_t plan_id,
-                             absl::Duration timeout);
+  absl::Status StartTransfer(const JobEntity& src,
+                             absl::Span<const JobEntity> dsts, uint64_t uuid,
+                             uint64_t plan_id, absl::Duration timeout);
 
-  // Waits for transfer |uuid| to complete across |dst_endpoints| (using
-  // |timeout|, or the client's default timeout when ZeroDuration).
-  absl::Status WaitTransfer(absl::Span<const std::string> dst_endpoints,
-                            uint64_t uuid, absl::Duration timeout);
+  // Waits for transfer |uuid| to complete across destination jobs in |dsts|
+  // (using |timeout|, or the client's default timeout when ZeroDuration).
+  absl::Status WaitTransfer(absl::Span<const JobEntity> dsts, uint64_t uuid,
+                            absl::Duration timeout);
 
-  // Installs staged weights for transfer |uuid| across |dst_endpoints| (using
-  // |timeout|, or the client's default timeout when ZeroDuration).
-  absl::Status InstallWeights(absl::Span<const std::string> dst_endpoints,
-                              uint64_t uuid, absl::Duration timeout);
+  // Installs staged weights for transfer |uuid| across destination jobs in
+  // |dsts| (using |timeout|, or the client's default timeout when
+  // ZeroDuration).
+  absl::Status InstallWeights(absl::Span<const JobEntity> dsts, uint64_t uuid,
+                              absl::Duration timeout);
 
  private:
   explicit WeightTransferManager(

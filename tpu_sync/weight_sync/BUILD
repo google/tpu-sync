@@ -893,6 +893,7 @@ cc_library(
     hdrs = ["weight_transfer_manager.h"],
     features = ["-use_header_modules"],
     deps = [
+        ":job_entity",
         ":transfer_plan_cache",
         ":weight_transfer_engine",
         "//tpu_sync/common/control_pipe:control_pipe_types",
@@ -912,6 +913,7 @@ nanobind_extension(
     features = ["-use_header_modules"],
     visibility = ["//visibility:public"],
     deps = [
+        ":job_entity",
         ":transfer_plan_cache",
         ":weight_transfer_manager",
         ":weight_transfer_spec",
@@ -931,6 +933,7 @@ cc_test(
     features = ["-use_header_modules"],
     deps = [
         ":host_staging_store",
+        ":job_entity",
         ":transfer_plan_cache",
         ":weight_transfer_engine",
         ":weight_transfer_manager",

@@ -34,6 +34,7 @@
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
+#include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
@@ -165,17 +166,33 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Outbound RPC methods are currently unimplemented stubs.
-  const std::vector<std::string> src_endpoints = {"127.0.0.1:1"};
-  const std::vector<std::string> dst_endpoints = {"127.0.0.1:2"};
-  EXPECT_THAT(manager->StartTransfer(src_endpoints, dst_endpoints, /*uuid=*/10,
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_job,
+      JobEntity::Create("trainer-0",
+                        {JobEntity::Worker{
+                            .control_endpoint = "127.0.0.1:1",
+                            .devices = {JobEntity::Device{
+                                .device_id = 0,
+                                .data_endpoints = {"127.0.0.1:1001"},
+                            }},
+                        }}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job,
+      JobEntity::Create("sampler-0",
+                        {JobEntity::Worker{
+                            .control_endpoint = "127.0.0.1:2",
+                            .devices = {JobEntity::Device{
+                                .device_id = 0,
+                                .data_endpoints = {"127.0.0.1:2001"},
+                            }},
+                        }}));
+  EXPECT_THAT(manager->StartTransfer(src_job, {dst_job}, /*uuid=*/10,
                                      /*plan_id=*/1, absl::Seconds(1)),
               StatusIs(absl::StatusCode::kUnimplemented));
-  EXPECT_THAT(
-      manager->WaitTransfer(dst_endpoints, /*uuid=*/10, absl::Seconds(1)),
-      StatusIs(absl::StatusCode::kUnimplemented));
-  EXPECT_THAT(
-      manager->InstallWeights(dst_endpoints, /*uuid=*/10, absl::Seconds(1)),
-      StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::Seconds(1)),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)),
+              StatusIs(absl::StatusCode::kUnimplemented));
 
   // Shutdown is idempotent and rejects subsequent operations.
   manager->Shutdown();

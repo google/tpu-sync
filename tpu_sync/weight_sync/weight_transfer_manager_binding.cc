@@ -30,9 +30,9 @@
 #include <nanobind/stl/optional.h>  // IWYU pragma: keep
 #include <nanobind/stl/string.h>  // IWYU pragma: keep
 #include <nanobind/stl/unique_ptr.h>  // IWYU pragma: keep
-#include <nanobind/stl/vector.h>  // IWYU pragma: keep
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
+#include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_manager.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
@@ -105,6 +105,49 @@ ParseCompiledTransferPlan(absl::string_view serialized_plan) {
   return plan;
 }
 
+nb::object RequireNonStringIterable(nb::object obj, absl::string_view field) {
+  if (nb::isinstance<nb::str>(obj) || nb::isinstance<nb::bytes>(obj)) {
+    throw nb::type_error(
+        absl::StrCat(field, " must be a sequence, not str or bytes").c_str());
+  }
+  return obj;
+}
+
+JobEntity ParseJobEntity(nb::handle obj) {
+  std::string job_id = nb::cast<std::string>(obj.attr("job_id"));
+  std::vector<JobEntity::Worker> workers;
+  nb::object workers_obj =
+      RequireNonStringIterable(obj.attr("workers"), "workers");
+  for (nb::handle worker_obj : workers_obj) {
+    JobEntity::Worker worker;
+    worker.control_endpoint =
+        nb::cast<std::string>(worker_obj.attr("control_endpoint"));
+    nb::object devices_obj =
+        RequireNonStringIterable(worker_obj.attr("devices"), "devices");
+    for (nb::handle device_obj : devices_obj) {
+      JobEntity::Device device;
+      device.device_id = nb::cast<int64_t>(device_obj.attr("device_id"));
+      nb::object endpoints_obj = RequireNonStringIterable(
+          device_obj.attr("data_endpoints"), "data_endpoints");
+      for (nb::handle endpoint_obj : endpoints_obj) {
+        device.data_endpoints.push_back(nb::cast<std::string>(endpoint_obj));
+      }
+      worker.devices.push_back(std::move(device));
+    }
+    workers.push_back(std::move(worker));
+  }
+  return ValueOrThrow(JobEntity::Create(std::move(job_id), std::move(workers)));
+}
+
+std::vector<JobEntity> ParseJobEntities(nb::handle objs) {
+  std::vector<JobEntity> entities;
+  nb::object entities_obj = RequireNonStringIterable(nb::borrow(objs), "dsts");
+  for (nb::handle obj : entities_obj) {
+    entities.push_back(ParseJobEntity(obj));
+  }
+  return entities;
+}
+
 }  // namespace
 
 NB_MODULE(_weight_transfer_manager, m) {
@@ -142,37 +185,37 @@ NB_MODULE(_weight_transfer_manager, m) {
           nb::arg("plan_id"), nb::arg("serialized_plan"))
       .def(
           "start_transfer",
-          [](WeightTransferManager& self,
-             const std::vector<std::string>& src_endpoints,
-             const std::vector<std::string>& dst_endpoints, uint64_t uuid,
-             uint64_t plan_id, double timeout_s) {
+          [](WeightTransferManager& self, nb::handle src_obj,
+             nb::handle dsts_obj, uint64_t uuid, uint64_t plan_id,
+             double timeout_s) {
+            JobEntity src = ParseJobEntity(src_obj);
+            std::vector<JobEntity> dsts = ParseJobEntities(dsts_obj);
             absl::Duration timeout = ValueOrThrow(ParseTimeout(timeout_s));
             nb::gil_scoped_release release;
-            ThrowIfError(self.StartTransfer(src_endpoints, dst_endpoints, uuid,
-                                            plan_id, timeout));
+            ThrowIfError(self.StartTransfer(src, dsts, uuid, plan_id, timeout));
           },
-          nb::arg("src_endpoints"), nb::arg("dst_endpoints"), nb::arg("uuid"),
-          nb::arg("plan_id"), nb::arg("timeout_s"))
+          nb::arg("src"), nb::arg("dsts"), nb::arg("uuid"), nb::arg("plan_id"),
+          nb::arg("timeout_s"))
       .def(
           "wait_transfer",
-          [](WeightTransferManager& self,
-             const std::vector<std::string>& dst_endpoints, uint64_t uuid,
+          [](WeightTransferManager& self, nb::handle dsts_obj, uint64_t uuid,
              double timeout_s) {
+            std::vector<JobEntity> dsts = ParseJobEntities(dsts_obj);
             absl::Duration timeout = ValueOrThrow(ParseTimeout(timeout_s));
             nb::gil_scoped_release release;
-            ThrowIfError(self.WaitTransfer(dst_endpoints, uuid, timeout));
+            ThrowIfError(self.WaitTransfer(dsts, uuid, timeout));
           },
-          nb::arg("dst_endpoints"), nb::arg("uuid"), nb::arg("timeout_s"))
+          nb::arg("dsts"), nb::arg("uuid"), nb::arg("timeout_s"))
       .def(
           "install_weights",
-          [](WeightTransferManager& self,
-             const std::vector<std::string>& dst_endpoints, uint64_t uuid,
+          [](WeightTransferManager& self, nb::handle dsts_obj, uint64_t uuid,
              double timeout_s) {
+            std::vector<JobEntity> dsts = ParseJobEntities(dsts_obj);
             absl::Duration timeout = ValueOrThrow(ParseTimeout(timeout_s));
             nb::gil_scoped_release release;
-            ThrowIfError(self.InstallWeights(dst_endpoints, uuid, timeout));
+            ThrowIfError(self.InstallWeights(dsts, uuid, timeout));
           },
-          nb::arg("dst_endpoints"), nb::arg("uuid"), nb::arg("timeout_s"));
+          nb::arg("dsts"), nb::arg("uuid"), nb::arg("timeout_s"));
 }
 
 }  // namespace tpu_raiden::weight_sync

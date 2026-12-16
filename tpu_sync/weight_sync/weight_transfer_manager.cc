@@ -16,7 +16,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <utility>
 
 #include "absl/base/nullability.h"
@@ -25,6 +24,7 @@
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 
@@ -66,22 +66,21 @@ absl::Status WeightTransferManager::RegisterTransferPlan(
 }
 
 absl::Status WeightTransferManager::StartTransfer(
-    absl::Span<const std::string> /*src_endpoints*/,
-    absl::Span<const std::string> /*dst_endpoints*/, uint64_t /*uuid*/,
-    uint64_t /*plan_id*/, absl::Duration /*timeout*/) {
+    const JobEntity& /*src*/, absl::Span<const JobEntity> /*dsts*/,
+    uint64_t /*uuid*/, uint64_t /*plan_id*/, absl::Duration /*timeout*/) {
   return absl::UnimplementedError(
       "WeightTransferManager::StartTransfer is not implemented yet");
 }
 
 absl::Status WeightTransferManager::WaitTransfer(
-    absl::Span<const std::string> /*dst_endpoints*/, uint64_t /*uuid*/,
+    absl::Span<const JobEntity> /*dsts*/, uint64_t /*uuid*/,
     absl::Duration /*timeout*/) {
   return absl::UnimplementedError(
       "WeightTransferManager::WaitTransfer is not implemented yet");
 }
 
 absl::Status WeightTransferManager::InstallWeights(
-    absl::Span<const std::string> /*dst_endpoints*/, uint64_t /*uuid*/,
+    absl::Span<const JobEntity> /*dsts*/, uint64_t /*uuid*/,
     absl::Duration /*timeout*/) {
   return absl::UnimplementedError(
       "WeightTransferManager::InstallWeights is not implemented yet");

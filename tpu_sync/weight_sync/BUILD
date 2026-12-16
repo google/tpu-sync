@@ -949,3 +949,31 @@ cc_test(
         "@xla//xla/tsl/platform:statusor",
     ],
 )
+
+cc_library(
+    name = "job_entity",
+    srcs = ["job_entity.cc"],
+    hdrs = ["job_entity.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "job_entity_test",
+    srcs = ["job_entity_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":job_entity",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:statusor",
+    ],
+)

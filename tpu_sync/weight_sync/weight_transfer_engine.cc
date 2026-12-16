@@ -352,6 +352,11 @@ WeightTransferEngine::WeightTransferEngine(
 
 WeightTransferEngine::~WeightTransferEngine() { Shutdown(); }
 
+ControlPipeClient* WeightTransferEngine::control_client() const {
+  absl::MutexLock lock(mu_);
+  return control_pipe_ != nullptr ? control_pipe_->client() : nullptr;
+}
+
 void WeightTransferEngine::RegisterControlHandlers() {
   const ControlPipeConfig resolved_config =
       ResolveControlPipeConfig(options_.control_pipe_config);

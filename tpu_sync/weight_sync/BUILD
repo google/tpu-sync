@@ -894,16 +894,25 @@ cc_library(
     features = ["-use_header_modules"],
     deps = [
         ":job_entity",
+        ":parallel_dispatcher",
         ":transfer_plan_cache",
         ":weight_transfer_engine",
+        ":weight_transfer_rpc_traits",
+        "//tpu_sync/common/control_pipe:control_pipe_interfaces",
         "//tpu_sync/common/control_pipe:control_pipe_types",
         "//tpu_sync/platform:grpc_credential_factory",
+        "//tpu_sync/proto:weight_transfer_service_cc_proto",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
+        "@xla//xla/tsl/concurrency:future",
     ],
 )
 
@@ -924,6 +933,7 @@ nanobind_extension(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
+        "@xla//xla/tsl/concurrency:future",
     ],
 )
 
@@ -939,16 +949,20 @@ cc_test(
         ":weight_transfer_manager",
         ":weight_transfer_rpc_traits",
         ":weight_transfer_spec",
+        "//tpu_sync/common/control_pipe:control_dispatcher",
         "//tpu_sync/common/control_pipe:control_pipe_interfaces",
         "//tpu_sync/common/control_pipe:control_pipe_types",
         "//tpu_sync/proto:weight_transfer_service_cc_proto",
         "//tpu_sync/rpc:raiden_service_cc_proto",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
         "@xla//xla/tsl/platform:statusor",
     ],
 )
@@ -978,5 +992,35 @@ cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/tsl/platform:statusor",
+    ],
+)
+
+cc_library(
+    name = "parallel_dispatcher",
+    srcs = ["parallel_dispatcher.cc"],
+    hdrs = ["parallel_dispatcher.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/synchronization",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
+cc_test(
+    name = "parallel_dispatcher_test",
+    srcs = ["parallel_dispatcher_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":parallel_dispatcher",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/concurrency:future",
     ],
 )

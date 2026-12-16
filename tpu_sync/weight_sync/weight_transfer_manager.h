@@ -18,15 +18,20 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/weight_sync/job_entity.h"
+#include "tpu_sync/weight_sync/parallel_dispatcher.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 
@@ -41,6 +46,9 @@ namespace tpu_raiden::weight_sync {
 class WeightTransferManager {
  public:
   struct Options {
+    // Hostname or IP advertised to remote workers as |controller_address|
+    // ("<control_host>:<bound_port>") in StartWeightTransferRequest.
+    std::string control_host = "127.0.0.1";
     // Port to bind the control-plane server on; 0 selects an ephemeral port.
     int control_port = 0;
     // Optional ControlPipeConfig override; when unset, defaults to gRPC without
@@ -61,6 +69,10 @@ class WeightTransferManager {
   // Starts the control-plane server and returns its bound port.
   absl::StatusOr<int> Start();
 
+  // Returns the advertised control-plane address ("<control_host>:<port>")
+  // while started, or empty string before Start() or after Shutdown().
+  std::string controller_address() const;
+
   // Idempotently stops control-plane ingress, clears the bundle registry, and
   // destroys owned components.
   void Shutdown();
@@ -73,12 +85,17 @@ class WeightTransferManager {
   absl::Status RegisterTransferPlan(
       uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
 
-  // Starts transfer |uuid| using |plan_id| from |src| to destination jobs in
-  // |dsts| (using |timeout|, or the client's default timeout when
-  // ZeroDuration).
-  absl::Status StartTransfer(const JobEntity& src,
-                             absl::Span<const JobEntity> dsts, uint64_t uuid,
-                             uint64_t plan_id, absl::Duration timeout);
+  // Starts a pull-mode transfer |uuid| using |plan_id| from |src| to
+  // destination jobs in |dsts| (using |timeout|, or the client's default
+  // timeout when ZeroDuration). Enqueues WEIGHT_TRANSFER_MODE_PULL_SEND to all
+  // workers in |src| and WEIGHT_TRANSFER_MODE_PULL_RECEIVE to all workers
+  // across |dsts| (with this manager's |controller_address()|) concurrently on
+  // the dispatcher pool and returns a joined future resolving once every
+  // worker RPC finishes.
+  tsl::Future<void> StartTransfer(const JobEntity& src,
+                                  absl::Span<const JobEntity> dsts,
+                                  uint64_t uuid, uint64_t plan_id,
+                                  absl::Duration timeout);
 
   // Waits for transfer |uuid| to complete across destination jobs in |dsts|
   // (using |timeout|, or the client's default timeout when ZeroDuration).
@@ -92,10 +109,17 @@ class WeightTransferManager {
                               absl::Duration timeout);
 
  private:
-  explicit WeightTransferManager(
+  WeightTransferManager(
+      std::string control_host,
       absl_nonnull std::unique_ptr<WeightTransferEngine> engine);
 
+  const std::string control_host_;
   const absl_nonnull std::unique_ptr<WeightTransferEngine> engine_;
+  ParallelDispatcher dispatcher_;
+
+  mutable absl::Mutex mu_;
+  bool stopped_ ABSL_GUARDED_BY(mu_) = false;
+  std::string controller_address_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace tpu_raiden::weight_sync

@@ -31,6 +31,7 @@
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/cancel_scope.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
@@ -120,6 +121,7 @@ class WeightTransferEngine {
 
  private:
   friend class WeightTransferEngineTestPeer;
+  friend class WeightTransferManager;
 
   enum class State {
     kCreated,
@@ -131,6 +133,9 @@ class WeightTransferEngine {
       std::shared_ptr<HostStagingStore> host_staging, Options options,
       absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
       absl_nonnull std::unique_ptr<ControlPipe> control_pipe);
+
+  // Returns the outbound ControlPipeClient, or nullptr if shut down.
+  ControlPipeClient* control_client() const;
 
   void RegisterControlHandlers();
   absl::Status StartTransfer(

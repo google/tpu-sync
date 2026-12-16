@@ -30,6 +30,7 @@
 #include <nanobind/stl/optional.h>  // IWYU pragma: keep
 #include <nanobind/stl/string.h>  // IWYU pragma: keep
 #include <nanobind/stl/unique_ptr.h>  // IWYU pragma: keep
+#include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
@@ -66,8 +67,10 @@ absl::StatusOr<absl::Duration> ParseTimeout(double timeout_s) {
 }
 
 absl::StatusOr<WeightTransferManager::Options> BuildOptions(
-    int control_port, const std::optional<std::string>& control_backend) {
+    int control_port, const std::optional<std::string>& control_backend,
+    std::string control_host) {
   WeightTransferManager::Options options;
+  options.control_host = std::move(control_host);
   options.control_port = control_port;
   if (control_backend.has_value()) {
     std::optional<ControlPipeBackendType> backend =
@@ -155,20 +158,24 @@ NB_MODULE(_weight_transfer_manager, m) {
 
   nb::class_<WeightTransferManager>(m, "WeightTransferManager")
       .def(nb::new_([](int control_port,
-                       std::optional<std::string> control_backend) {
-             WeightTransferManager::Options options =
-                 ValueOrThrow(BuildOptions(control_port, control_backend));
+                       std::optional<std::string> control_backend,
+                       std::string control_host) {
+             WeightTransferManager::Options options = ValueOrThrow(BuildOptions(
+                 control_port, control_backend, std::move(control_host)));
              nb::gil_scoped_release release;
              return ValueOrThrow(
                  WeightTransferManager::Create(std::move(options)));
            }),
-           nb::arg("control_port") = 0, nb::arg("control_backend") = nb::none())
+           nb::arg("control_port") = 0, nb::arg("control_backend") = nb::none(),
+           nb::arg("control_host") = "127.0.0.1")
       .def(
           "start",
           [](WeightTransferManager& self) {
             return ValueOrThrow(self.Start());
           },
           nb::call_guard<nb::gil_scoped_release>())
+      .def_prop_ro("controller_address",
+                   &WeightTransferManager::controller_address)
       .def("shutdown", &WeightTransferManager::Shutdown,
            nb::call_guard<nb::gil_scoped_release>())
       .def(
@@ -192,7 +199,8 @@ NB_MODULE(_weight_transfer_manager, m) {
             std::vector<JobEntity> dsts = ParseJobEntities(dsts_obj);
             absl::Duration timeout = ValueOrThrow(ParseTimeout(timeout_s));
             nb::gil_scoped_release release;
-            ThrowIfError(self.StartTransfer(src, dsts, uuid, plan_id, timeout));
+            ThrowIfError(
+                self.StartTransfer(src, dsts, uuid, plan_id, timeout).Await());
           },
           nb::arg("src"), nb::arg("dsts"), nb::arg("uuid"), nb::arg("plan_id"),
           nb::arg("timeout_s"))

@@ -276,6 +276,20 @@ TEST_F(MetricsApiTest, MetricMetadataConstants) {
       metric_metadata::kStorageBytesTotal.label_names,
       ElementsAre(metric_labels::kLocalRank, metric_labels::kDirection));
 
+  // StorageDirectBytesTotal
+  EXPECT_EQ(metric_labels::kMode, "mode");
+  EXPECT_EQ(metric_labels::kModeBar2P2p, "bar2_p2p");
+  EXPECT_EQ(metric_labels::kModeDirectBouncePool, "direct_bounce_pool");
+  EXPECT_EQ(metric_names::kStorageDirectBytesTotal,
+            "storage_direct_bytes_total");
+  EXPECT_EQ(metric_metadata::kStorageDirectBytesTotal.name,
+            "storage_direct_bytes_total");
+  EXPECT_EQ(metric_metadata::kStorageDirectBytesTotal.type,
+            MetricType::kCounter);
+  EXPECT_THAT(metric_metadata::kStorageDirectBytesTotal.label_names,
+              ElementsAre(metric_labels::kLocalRank, metric_labels::kDirection,
+                          metric_labels::kMode));
+
   // HostMemoryBreakdownBytes
   EXPECT_EQ(metric_names::kHostMemoryBreakdownBytes,
             "host_memory_breakdown_bytes");
@@ -664,6 +678,7 @@ TEST_F(MetricsApiTest, MetricMetadataConstants) {
           metric_metadata::kKvEvictedBlocksTotal,
           metric_metadata::kKvRecallDurationMs,
           metric_metadata::kStorageBytesTotal,
+          metric_metadata::kStorageDirectBytesTotal,
           metric_metadata::kHostMemoryBreakdownBytes,
           metric_metadata::kHostNumaMemoryBytes,
           metric_metadata::kStorageFilesystemBytes,

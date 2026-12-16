@@ -97,6 +97,8 @@ inline constexpr absl::string_view kD2hDmaTimeMs = "d2h_dma_time_ms";
 inline constexpr absl::string_view kBufferAllocatedBytes =
     "buffer_allocated_bytes";
 inline constexpr absl::string_view kStorageBytesTotal = "storage_bytes_total";
+inline constexpr absl::string_view kStorageDirectBytesTotal =
+    "storage_direct_bytes_total";
 inline constexpr absl::string_view kHostMemoryBreakdownBytes =
     "host_memory_breakdown_bytes";
 inline constexpr absl::string_view kHostNumaMemoryBytes =
@@ -231,6 +233,9 @@ inline constexpr absl::string_view kD2hDmaTimeMs =
     "milliseconds.";
 inline constexpr absl::string_view kStorageBytesTotal =
     "Total bytes read from or written to secondary storage";
+inline constexpr absl::string_view kStorageDirectBytesTotal =
+    "Total bytes transferred via direct storage path by rank, direction, and "
+    "transfer mode (bar2_p2p, direct_bounce_pool).";
 inline constexpr absl::string_view kStorageFilesystemBytes =
     "Secondary storage filesystem capacity in bytes by mount and state (total, "
     "used, free)";
@@ -295,6 +300,9 @@ inline constexpr absl::string_view kDirectionWrite = "write";
 inline constexpr absl::string_view kDirectionRead = "read";
 
 inline constexpr absl::string_view kErrorCode = "error_code";
+inline constexpr absl::string_view kMode = "mode";
+inline constexpr absl::string_view kModeBar2P2p = "bar2_p2p";
+inline constexpr absl::string_view kModeDirectBouncePool = "direct_bounce_pool";
 inline constexpr absl::string_view kLocalRank = "local_rank";
 inline constexpr absl::string_view kDpRank = "dp_rank";
 inline constexpr absl::string_view kSrcIp = "src_ip";
@@ -372,6 +380,8 @@ inline constexpr absl::string_view kKvSaveBlocksLabels[] = {kDpRank, kTier,
 inline constexpr absl::string_view kKvEvictedBlocksLabels[] = {kDpRank};
 inline constexpr absl::string_view kStorageBytesLabels[] = {kLocalRank,
                                                             kDirection};
+inline constexpr absl::string_view kStorageDirectBytesLabels[] = {
+    kLocalRank, kDirection, kMode};
 inline constexpr absl::string_view kHostMemoryBreakdownLabels[] = {kComponent};
 inline constexpr absl::string_view kHostNumaMemoryLabels[] = {kNumaNode,
                                                               kState};
@@ -401,6 +411,7 @@ using metric_labels::kP2pTransferTimeLabels;
 using metric_labels::kPcieTransferLabels;
 using metric_labels::kSentBytesLabels;
 using metric_labels::kStorageBytesLabels;
+using metric_labels::kStorageDirectBytesLabels;
 using metric_labels::kStorageFilesystemBytesLabels;
 using metric_labels::kStorageIoErrorsLabels;
 using metric_labels::kStorageIoLabels;
@@ -507,6 +518,12 @@ inline constexpr MetricMetadata kStorageBytesTotal{
     .description = metric_descriptions::kStorageBytesTotal,
     .type = MetricType::kCounter,
     .label_names = kStorageBytesLabels};
+
+inline constexpr MetricMetadata kStorageDirectBytesTotal{
+    .name = metric_names::kStorageDirectBytesTotal,
+    .description = metric_descriptions::kStorageDirectBytesTotal,
+    .type = MetricType::kCounter,
+    .label_names = kStorageDirectBytesLabels};
 
 inline constexpr MetricMetadata kHostMemoryBreakdownBytes{
     .name = metric_names::kHostMemoryBreakdownBytes,
@@ -652,6 +669,7 @@ inline constexpr MetricMetadata kAllMetrics[] = {
     kKvEvictedBlocksTotal,
     kKvRecallDurationMs,
     kStorageBytesTotal,
+    kStorageDirectBytesTotal,
     kHostMemoryBreakdownBytes,
     kHostNumaMemoryBytes,
     kStorageFilesystemBytes,

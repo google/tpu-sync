@@ -205,6 +205,8 @@ cc_test(
 cc_library(
     name = "kv_cache_manager_base",
     srcs = [
+        "direct_storage_manager.cc",
+        "direct_storage_manager.h",
         "kv_cache_manager_base.cc",
     ],
     hdrs = [

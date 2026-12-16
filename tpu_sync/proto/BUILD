@@ -218,3 +218,9 @@ cc_proto_library(
     visibility = ["//visibility:public"],
     deps = [":weight_transfer_service_proto"],
 )
+
+py_proto_library(
+    name = "weight_transfer_service_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":weight_transfer_service_proto"],
+)

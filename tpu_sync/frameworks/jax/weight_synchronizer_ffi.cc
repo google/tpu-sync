@@ -1913,6 +1913,118 @@ xla::ffi::Error TriggerD2HImpl(xla::ffi::AnyBuffer anchor,
   return xla::ffi::Error::Success();
 }
 
+// FFI custom call handler executing Device-to-Host (D2H) transfers for a
+// contiguous range of layers starting at `start_layer_idx`.
+xla::ffi::Error TriggerMultiD2HImpl(xla::ffi::AnyBuffer shard_idx_buf,
+                                    xla::ffi::RemainingArgs jax_arrays,
+                                    int32_t start_layer_idx,
+                                    xla::ffi::Result<xla::ffi::AnyBuffer> out) {
+  (void)out;
+  if (shard_idx_buf.untyped_data() == nullptr) {
+    return xla::ffi::Error(xla::ffi::ErrorCode::kInvalidArgument,
+                           "shard_idx_buf null.");
+  }
+  if (start_layer_idx < 0) {
+    return xla::ffi::Error(
+        xla::ffi::ErrorCode::kInvalidArgument,
+        absl::StrCat("start_layer_idx must be non-negative, got ",
+                     start_layer_idx));
+  }
+  int32_t shard_idx =
+      *reinterpret_cast<const int32_t*>(shard_idx_buf.untyped_data());
+  WeightSynchronizerBase* ws =
+      WeightSynchronizerFfiManager::Default().GetSynchronizerForShard(
+          shard_idx);
+  if (ws == nullptr) {
+    return xla::ffi::Error(xla::ffi::ErrorCode::kInternal,
+                           "WS not initialized.");
+  }
+  if (static_cast<size_t>(start_layer_idx) + jax_arrays.size() >
+      ws->num_layers()) {
+    return xla::ffi::Error(
+        xla::ffi::ErrorCode::kInvalidArgument,
+        absl::StrCat("Layer range [", start_layer_idx, ", ",
+                     static_cast<size_t>(start_layer_idx) + jax_arrays.size(),
+                     ") exceeds num_layers=", ws->num_layers()));
+  }
+
+  absl::Time d2h_start = absl::Now();
+  size_t local_slot =
+      WeightSynchronizerFfiManager::Default().GetLocalSlot(shard_idx);
+  D2hStreamBatcher d2h_batcher(g_streams[shard_idx].get());
+
+  auto copy_layers = [&]() -> xla::ffi::Error {
+    for (size_t i = 0; i < jax_arrays.size(); ++i) {
+      size_t layer_idx = static_cast<size_t>(start_layer_idx) + i;
+      auto arg_or = jax_arrays.get<xla::ffi::AnyBuffer>(i);
+      if (!arg_or.has_value()) {
+        d2h_batcher.Abort();
+        return arg_or.error();
+      }
+      xla::ffi::AnyBuffer anchor = *arg_or;
+      size_t size = ws->block_bytes(layer_idx);
+      if (absl::Status s = ValidateDeviceBuffer(anchor, layer_idx, size);
+          !s.ok()) {
+        d2h_batcher.Abort();
+        return StatusToFfiError(s);
+      }
+      absl::StatusOr<absl::Span<uint8_t>> host_buf =
+          CheckedLocalHostBuffer(*ws, layer_idx, local_slot, size);
+      if (!host_buf.ok()) {
+        d2h_batcher.Abort();
+        return StatusToFfiError(host_buf.status());
+      }
+      absl::Status status = d2h_batcher.Copy(
+          reinterpret_cast<const uint8_t*>(anchor.untyped_data()),
+          host_buf->data(), size);
+      if (!status.ok()) {
+        return xla::ffi::Error(xla::ffi::ErrorCode::kInternal,
+                               absl::StrCat("D2H Memcpy failed for layer ",
+                                            layer_idx, ": ", status.message()));
+      }
+    }
+    if (absl::Status sync_status = d2h_batcher.Finish(); !sync_status.ok()) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInternal,
+          absl::StrCat("Stream sync failed at the end of D2H copies: ",
+                       sync_status.message()));
+    }
+    return xla::ffi::Error::Success();
+  };
+
+  xla::ffi::Error copy_err = xla::ffi::Error::Success();
+  if (FfiDeltaState* delta_state =
+          WeightSynchronizerFfiManager::Default().GetDeltaState(shard_idx);
+      delta_state != nullptr && local_slot < delta_state->slots.size()) {
+    FfiDeltaState::Slot& slot = *delta_state->slots[local_slot];
+    absl::MutexLock lock(slot.mu);
+    for (size_t i = 0; i < jax_arrays.size(); ++i) {
+      size_t layer_idx = static_cast<size_t>(start_layer_idx) + i;
+      if (layer_idx < delta_state->layer_of_weight_layer.size()) {
+        if (const int k = delta_state->layer_of_weight_layer[layer_idx];
+            k >= 0 && static_cast<size_t>(k) < slot.staged_generation.size()) {
+          slot.staged_generation[k] = std::nullopt;
+        } else {
+          slot.dense_staged_generation = std::nullopt;
+        }
+      }
+    }
+    copy_err = copy_layers();
+  } else {
+    copy_err = copy_layers();
+  }
+  if (!copy_err.success()) {
+    return copy_err;
+  }
+  auto& d2h_store = telemetry::RaidenMetricStore::GetGlobalMetricStore();
+  if (d2h_store.HasBackends()) {
+    double d2h_time_ms = absl::ToDoubleMilliseconds(absl::Now() - d2h_start);
+    d2h_store.ObserveHistogram(
+        telemetry::metric_names::kWeightSyncD2hTransferTimeMs, {}, d2h_time_ms);
+  }
+  return xla::ffi::Error::Success();
+}
+
 XLA_FFI_DEFINE_HANDLER(
     kWSInit, TriggerWeightSynchronizerInitImpl,
     xla::ffi::Ffi::Bind()
@@ -1976,6 +2088,14 @@ XLA_FFI_DEFINE_HANDLER(
         .Ret<xla::ffi::AnyBuffer>()  // result (aliased to anchor)
 );
 
+XLA_FFI_DEFINE_HANDLER(kWSMultiD2H, TriggerMultiD2HImpl,
+                       xla::ffi::Ffi::Bind()
+                           .Arg<xla::ffi::AnyBuffer>()  // shard_idx_buf
+                           .RemainingArgs()  // jax_arrays (variable count)
+                           .Attr<int32_t>("start_layer_idx")
+                           .Ret<xla::ffi::AnyBuffer>()  // result status buffer
+);
+
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "init_weight_synchronizer",
                          "Host", kWSInit);
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "init_weight_synchronizer",
@@ -2005,6 +2125,11 @@ XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_multi_h2d", "TPU",
 
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_d2h", "Host", kD2H);
 XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_d2h", "TPU", kD2H);
+
+XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_multi_d2h", "Host",
+                         kWSMultiD2H);
+XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "ws_multi_d2h", "TPU",
+                         kWSMultiD2H);
 
 extern "C" void ForceLinkWeightSynchronizerFfi() {}
 

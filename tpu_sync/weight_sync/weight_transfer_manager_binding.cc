@@ -32,6 +32,7 @@
 #include <nanobind/stl/unique_ptr.h>  // IWYU pragma: keep
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
@@ -160,6 +161,38 @@ std::vector<JobEntity> ParseJobEntities(nb::handle objs) {
   return entities;
 }
 
+std::vector<std::string> ParseBytesSequence(nb::handle objs,
+                                            absl::string_view field) {
+  std::vector<std::string> payloads;
+  nb::object seq_obj = RequireNonStringIterable(nb::borrow(objs), field);
+  for (nb::handle item : seq_obj) {
+    if (!nb::isinstance<nb::bytes>(item)) {
+      throw nb::type_error(
+          absl::StrCat(field, " elements must be bytes").c_str());
+    }
+    nb::bytes payload = nb::borrow<nb::bytes>(item);
+    payloads.emplace_back(payload.c_str(), payload.size());
+  }
+  return payloads;
+}
+
+absl::StatusOr<std::vector<::tpu_sync::proto::HostTransferPlan>>
+ParseHostTransferPlans(const std::vector<std::string>& payloads,
+                       absl::string_view field) {
+  std::vector<::tpu_sync::proto::HostTransferPlan> plans;
+  plans.reserve(payloads.size());
+  for (size_t i = 0; i < payloads.size(); ++i) {
+    ::tpu_sync::proto::HostTransferPlan proto;
+    if (!proto.ParseFromString(payloads[i])) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Failed to parse serialized HostTransferPlan bytes at ", field, "[",
+          i, "]"));
+    }
+    plans.push_back(std::move(proto));
+  }
+  return plans;
+}
+
 }  // namespace
 
 NB_MODULE(_weight_transfer_manager, m) {
@@ -199,6 +232,25 @@ NB_MODULE(_weight_transfer_manager, m) {
             ThrowIfError(self.RegisterTransferPlan(plan_id, std::move(plan)));
           },
           nb::arg("plan_id"), nb::arg("serialized_plan"))
+      .def(
+          "register_transfer_plan",
+          [](WeightTransferManager& self, uint64_t plan_id,
+             nb::handle send_plans_obj, nb::handle recv_plans_obj) {
+            std::vector<std::string> serialized_sends =
+                ParseBytesSequence(send_plans_obj, "send_plans");
+            std::vector<std::string> serialized_recvs =
+                ParseBytesSequence(recv_plans_obj, "recv_plans");
+            nb::gil_scoped_release release;
+            std::vector<::tpu_sync::proto::HostTransferPlan> send_plans =
+                ValueOrThrow(
+                    ParseHostTransferPlans(serialized_sends, "send_plans"));
+            std::vector<::tpu_sync::proto::HostTransferPlan> recv_plans =
+                ValueOrThrow(
+                    ParseHostTransferPlans(serialized_recvs, "recv_plans"));
+            ThrowIfError(self.RegisterTransferPlan(
+                plan_id, std::move(send_plans), std::move(recv_plans)));
+          },
+          nb::arg("plan_id"), nb::arg("send_plans"), nb::arg("recv_plans"))
       .def(
           "start_transfer",
           [](WeightTransferManager& self, nb::handle src_obj,

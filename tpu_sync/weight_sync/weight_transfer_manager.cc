@@ -20,11 +20,13 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -121,6 +123,38 @@ std::vector<absl::string_view> CollectWorkerEndpoints(
 }
 
 template <typename ReqProto>
+void EnqueueWorkerRequest(ParallelDispatcher& dispatcher,
+                          ControlPipeClient* absl_nonnull client,
+                          absl::string_view endpoint, ReqProto req,
+                          absl::string_view op_label, uint64_t uuid,
+                          absl::Time deadline,
+                          std::vector<tsl::Future<void>>& futures) {
+  futures.push_back(dispatcher.Enqueue(
+      [client, endpoint = std::string(endpoint), req = std::move(req),
+       op_label = std::string(op_label), uuid,
+       deadline]() mutable -> absl::Status {
+        absl::Duration rpc_timeout = absl::ZeroDuration();
+        if (deadline != absl::InfiniteFuture()) {
+          rpc_timeout = deadline - absl::Now();
+          if (rpc_timeout <= absl::ZeroDuration()) {
+            return absl::DeadlineExceededError(absl::StrCat(
+                op_label, " timed out before dispatching to worker '", endpoint,
+                "' for uuid=", uuid));
+          }
+          req.set_timeout_ms(DurationToRequestTimeoutMs(rpc_timeout));
+        }
+        absl::Status status =
+            client->Call(endpoint, req, rpc_timeout).status();
+        if (!status.ok()) {
+          return absl::Status(
+              status.code(), absl::StrCat(op_label, " failed for worker '",
+                                          endpoint, "': ", status.message()));
+        }
+        return absl::OkStatus();
+      }));
+}
+
+template <typename ReqProto>
 void EnqueueWorkerRequests(ParallelDispatcher& dispatcher,
                            ControlPipeClient* absl_nonnull client,
                            absl::Span<const absl::string_view> endpoints,
@@ -128,31 +162,91 @@ void EnqueueWorkerRequests(ParallelDispatcher& dispatcher,
                            uint64_t uuid, absl::Time deadline,
                            std::vector<tsl::Future<void>>& futures) {
   for (absl::string_view endpoint : endpoints) {
-    ReqProto req = base_req;
-    futures.push_back(dispatcher.Enqueue(
-        [client, endpoint = std::string(endpoint), req = std::move(req),
-         op_label = std::string(op_label), uuid,
-         deadline]() mutable -> absl::Status {
-          absl::Duration rpc_timeout = absl::ZeroDuration();
-          if (deadline != absl::InfiniteFuture()) {
-            rpc_timeout = deadline - absl::Now();
-            if (rpc_timeout <= absl::ZeroDuration()) {
-              return absl::DeadlineExceededError(absl::StrCat(
-                  op_label, " timed out before dispatching to worker '",
-                  endpoint, "' for uuid=", uuid));
-            }
-            req.set_timeout_ms(DurationToRequestTimeoutMs(rpc_timeout));
-          }
-          absl::Status status =
-              client->Call(endpoint, req, rpc_timeout).status();
-          if (!status.ok()) {
-            return absl::Status(
-                status.code(), absl::StrCat(op_label, " failed for worker '",
-                                            endpoint, "': ", status.message()));
-          }
-          return absl::OkStatus();
-        }));
+    EnqueueWorkerRequest(dispatcher, client, endpoint, base_req, op_label, uuid,
+                         deadline, futures);
   }
+}
+
+absl::Status ValidateHostTransferPlanList(
+    absl::Span<const ::tpu_sync::proto::HostTransferPlan> plans,
+    ::tpu_sync::proto::PlanRole expected_role, absl::string_view label) {
+  if (plans.empty()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("RegisterTransferPlan ", label, " must not be empty"));
+  }
+  for (size_t h = 0; h < plans.size(); ++h) {
+    if (plans[h].role() != expected_role) {
+      const std::string got_role =
+          ::tpu_sync::proto::PlanRole_IsValid(plans[h].role())
+              ? ::tpu_sync::proto::PlanRole_Name(plans[h].role())
+              : absl::StrCat(static_cast<int>(plans[h].role()));
+      return absl::InvalidArgumentError(absl::StrCat(
+          "RegisterTransferPlan ", label, "[", h, "] has role ", got_role,
+          "; expected ", ::tpu_sync::proto::PlanRole_Name(expected_role)));
+    }
+    if (plans[h].host_id() != static_cast<int32_t>(h)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("RegisterTransferPlan ", label, "[", h,
+                       "] has host_id=", plans[h].host_id(), "; expected ", h));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::vector<::tpu_sync::proto::JobEntityProto>>
+ValidateAndBuildPushDstJobs(uint64_t plan_id, const JobEntity& src,
+                            absl::Span<const JobEntity> dsts,
+                            size_t expected_src_workers,
+                            size_t expected_dst_workers) {
+  if (src.workers().size() != expected_src_workers) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartTransfer plan_id=", plan_id, " expects ", expected_src_workers,
+        " source worker(s), got ", src.workers().size()));
+  }
+  absl::flat_hash_set<absl::string_view> seen_job_ids;
+  seen_job_ids.reserve(dsts.size());
+  std::vector<::tpu_sync::proto::JobEntityProto> dst_job_protos;
+  dst_job_protos.reserve(dsts.size());
+  for (const JobEntity& dst : dsts) {
+    if (!seen_job_ids.insert(dst.job_id()).second) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartTransfer dsts contains duplicate job_id '", dst.job_id(), "'"));
+    }
+    if (dst.workers().size() != expected_dst_workers) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartTransfer plan_id=", plan_id, " expects ", expected_dst_workers,
+          " destination worker(s) for dst job '", dst.job_id(), "', got ",
+          dst.workers().size()));
+    }
+    ::tpu_sync::proto::JobEntityProto job_proto;
+    job_proto.set_job_id(dst.job_id());
+    for (size_t w = 0; w < dst.workers().size(); ++w) {
+      const JobEntity::Worker& worker = dst.workers()[w];
+      if (worker.devices.empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartTransfer dst job '", dst.job_id(), "' worker[", w,
+            "] must have at least one device for push mode"));
+      }
+      auto* worker_proto = job_proto.add_workers();
+      worker_proto->set_control_endpoint(worker.control_endpoint);
+      for (size_t d = 0; d < worker.devices.size(); ++d) {
+        const JobEntity::Device& device = worker.devices[d];
+        if (device.data_endpoints.empty()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "StartTransfer dst job '", dst.job_id(), "' worker[", w,
+              "] device[", d,
+              "] must have at least one data_endpoint for push mode"));
+        }
+        auto* device_proto = worker_proto->add_devices();
+        device_proto->set_device_id(device.device_id);
+        for (const std::string& ep : device.data_endpoints) {
+          device_proto->add_data_endpoints(ep);
+        }
+      }
+    }
+    dst_job_protos.push_back(std::move(job_proto));
+  }
+  return dst_job_protos;
 }
 
 void EnqueueStartTransferRequests(ParallelDispatcher& dispatcher,
@@ -233,14 +327,90 @@ void WeightTransferManager::Shutdown() {
   engine_->Shutdown();
 }
 
+uint64_t WeightTransferManager::AllocateInternalPlanIdLocked(
+    uint64_t reserved_logical_id) {
+  while (next_internal_plan_id_ == reserved_logical_id ||
+         registered_plan_ids_.contains(next_internal_plan_id_)) {
+    ++next_internal_plan_id_;
+  }
+  return next_internal_plan_id_++;
+}
+
 absl::Status WeightTransferManager::RegisterTransferPlan(
     uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan) {
-  return engine_->RegisterTransferPlan(plan_id, std::move(plan));
+  absl::MutexLock lock(mu_);
+  if (stopped_) {
+    return absl::FailedPreconditionError(
+        "WeightTransferManager has been shut down");
+  }
+  if (logical_host_plans_.contains(plan_id)) {
+    return absl::AlreadyExistsError(
+        absl::StrCat("WeightTransferManager already contains plan_id=",
+                     plan_id));
+  }
+  ABSL_RETURN_IF_ERROR(engine_->RegisterTransferPlan(plan_id, std::move(plan)));
+  registered_plan_ids_.insert(plan_id);
+  return absl::OkStatus();
 }
 
 absl::Status WeightTransferManager::RegisterHostTransferPlan(
     uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
-  return engine_->RegisterHostTransferPlan(plan_id, std::move(host_plan));
+  absl::MutexLock lock(mu_);
+  if (stopped_) {
+    return absl::FailedPreconditionError(
+        "WeightTransferManager has been shut down");
+  }
+  if (logical_host_plans_.contains(plan_id)) {
+    return absl::AlreadyExistsError(
+        absl::StrCat("WeightTransferManager already contains plan_id=",
+                     plan_id));
+  }
+  ABSL_RETURN_IF_ERROR(
+      engine_->RegisterHostTransferPlan(plan_id, std::move(host_plan)));
+  registered_plan_ids_.insert(plan_id);
+  return absl::OkStatus();
+}
+
+absl::Status WeightTransferManager::RegisterTransferPlan(
+    uint64_t plan_id,
+    std::vector<::tpu_sync::proto::HostTransferPlan> send_plans,
+    std::vector<::tpu_sync::proto::HostTransferPlan> recv_plans) {
+  ABSL_RETURN_IF_ERROR(ValidateHostTransferPlanList(
+      send_plans, ::tpu_sync::proto::PLAN_ROLE_SEND, "send_plans"));
+  ABSL_RETURN_IF_ERROR(ValidateHostTransferPlanList(
+      recv_plans, ::tpu_sync::proto::PLAN_ROLE_RECV, "recv_plans"));
+
+  absl::MutexLock lock(mu_);
+  if (stopped_) {
+    return absl::FailedPreconditionError(
+        "WeightTransferManager has been shut down");
+  }
+  if (registered_plan_ids_.contains(plan_id)) {
+    return absl::AlreadyExistsError(
+        absl::StrCat("WeightTransferManager already contains plan_id=",
+                     plan_id));
+  }
+
+  LogicalHostTransferPlan entry;
+  entry.send_plan_ids.reserve(send_plans.size());
+  entry.recv_plan_ids.reserve(recv_plans.size());
+  for (::tpu_sync::proto::HostTransferPlan& send_plan : send_plans) {
+    const uint64_t internal_id = AllocateInternalPlanIdLocked(plan_id);
+    ABSL_RETURN_IF_ERROR(
+        engine_->RegisterHostTransferPlan(internal_id, std::move(send_plan)));
+    registered_plan_ids_.insert(internal_id);
+    entry.send_plan_ids.push_back(internal_id);
+  }
+  for (::tpu_sync::proto::HostTransferPlan& recv_plan : recv_plans) {
+    const uint64_t internal_id = AllocateInternalPlanIdLocked(plan_id);
+    ABSL_RETURN_IF_ERROR(
+        engine_->RegisterHostTransferPlan(internal_id, std::move(recv_plan)));
+    registered_plan_ids_.insert(internal_id);
+    entry.recv_plan_ids.push_back(internal_id);
+  }
+  registered_plan_ids_.insert(plan_id);
+  logical_host_plans_.emplace(plan_id, std::move(entry));
+  return absl::OkStatus();
 }
 
 tsl::Future<void> WeightTransferManager::StartTransfer(
@@ -253,6 +423,7 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
   }
 
   std::string controller_address;
+  std::optional<LogicalHostTransferPlan> logical_plan;
   {
     absl::MutexLock lock(mu_);
     if (stopped_) {
@@ -264,6 +435,10 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
           "WeightTransferManager has not been started"));
     }
     controller_address = controller_address_;
+    if (auto it = logical_host_plans_.find(plan_id);
+        it != logical_host_plans_.end()) {
+      logical_plan = it->second;
+    }
   }
 
   ControlPipeClient* client = engine_->control_client();
@@ -272,31 +447,141 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
         "WeightTransferManager has been shut down"));
   }
 
-  const std::vector<absl::string_view> src_endpoints =
-      CollectWorkerEndpoints(absl::MakeConstSpan(&src, 1));
-  const std::vector<absl::string_view> dst_endpoints =
-      CollectWorkerEndpoints(dsts);
-
   const absl::Time deadline = timeout > absl::ZeroDuration()
                                   ? absl::Now() + timeout
                                   : absl::InfiniteFuture();
 
-  std::vector<tsl::Future<void>> futures;
-  futures.reserve(src_endpoints.size() + dst_endpoints.size());
-  EnqueueStartTransferRequests(dispatcher_, client, src_endpoints, uuid,
-                               plan_id, /*is_pull_send=*/true,
-                               controller_address, deadline, futures);
-  EnqueueStartTransferRequests(dispatcher_, client, dst_endpoints, uuid,
-                               plan_id, /*is_pull_send=*/false,
-                               controller_address, deadline, futures);
-  return tsl::JoinFutures(futures);
+  if (!logical_plan.has_value()) {
+    const std::vector<absl::string_view> src_endpoints =
+        CollectWorkerEndpoints(absl::MakeConstSpan(&src, 1));
+    const std::vector<absl::string_view> dst_endpoints =
+        CollectWorkerEndpoints(dsts);
+
+    std::vector<tsl::Future<void>> futures;
+    futures.reserve(src_endpoints.size() + dst_endpoints.size());
+    EnqueueStartTransferRequests(dispatcher_, client, src_endpoints, uuid,
+                                 plan_id, /*is_pull_send=*/true,
+                                 controller_address, deadline, futures);
+    EnqueueStartTransferRequests(dispatcher_, client, dst_endpoints, uuid,
+                                 plan_id, /*is_pull_send=*/false,
+                                 controller_address, deadline, futures);
+    return tsl::JoinFutures(futures);
+  }
+
+  absl::StatusOr<std::vector<::tpu_sync::proto::JobEntityProto>>
+      dst_job_protos_or = ValidateAndBuildPushDstJobs(
+          plan_id, src, dsts, logical_plan->send_plan_ids.size(),
+          logical_plan->recv_plan_ids.size());
+  if (!dst_job_protos_or.ok()) {
+    return tsl::Future<void>(std::move(dst_job_protos_or).status());
+  }
+
+  // Phase 1: arm all destination workers concurrently with PUSH_RECEIVE so
+  // receive sessions are registered before any sender starts pushing data.
+  std::vector<tsl::Future<void>> recv_futures;
+  recv_futures.reserve(dsts.size() * logical_plan->recv_plan_ids.size());
+  for (const JobEntity& dst : dsts) {
+    for (size_t h = 0; h < dst.workers().size(); ++h) {
+      ::tpu_sync::proto::StartWeightTransferRequest recv_req;
+      recv_req.set_uuid(uuid);
+      recv_req.set_plan_id(logical_plan->recv_plan_ids[h]);
+      recv_req.mutable_push_receive();
+      EnqueueWorkerRequest(dispatcher_, client,
+                           dst.workers()[h].control_endpoint,
+                           std::move(recv_req), "StartTransfer (PUSH_RECEIVE)",
+                           uuid, deadline, recv_futures);
+    }
+  }
+
+  std::vector<std::string> src_endpoints;
+  src_endpoints.reserve(src.workers().size());
+  for (const JobEntity::Worker& worker : src.workers()) {
+    src_endpoints.push_back(worker.control_endpoint);
+  }
+
+  // Phase 2: once every receiver is armed, dispatch PUSH_SEND concurrently to
+  // all source workers.
+  auto [out_promise, out_future] = tsl::MakePromise<>();
+  tsl::JoinFutures(recv_futures)
+      .OnReady([this, client, src_endpoints = std::move(src_endpoints),
+                src_plan_ids = std::move(logical_plan->send_plan_ids),
+                dst_job_protos = *std::move(dst_job_protos_or), uuid, deadline,
+                out_promise = std::move(out_promise)](
+                   absl::Status recv_status) mutable {
+        if (!recv_status.ok()) {
+          out_promise.Set(std::move(recv_status));
+          return;
+        }
+        {
+          absl::MutexLock lock(mu_);
+          if (stopped_) {
+            out_promise.Set(absl::FailedPreconditionError(
+                "WeightTransferManager has been shut down"));
+            return;
+          }
+        }
+        std::vector<tsl::Future<void>> send_futures;
+        send_futures.reserve(src_endpoints.size());
+        for (size_t h = 0; h < src_endpoints.size(); ++h) {
+          ::tpu_sync::proto::StartWeightTransferRequest send_req;
+          send_req.set_uuid(uuid);
+          send_req.set_plan_id(src_plan_ids[h]);
+          auto* push_send = send_req.mutable_push_send();
+          push_send->mutable_dst_jobs()->Reserve(
+              static_cast<int>(dst_job_protos.size()));
+          for (const auto& dst_job : dst_job_protos) {
+            *push_send->add_dst_jobs() = dst_job;
+          }
+          EnqueueWorkerRequest(dispatcher_, client, src_endpoints[h],
+                               std::move(send_req), "StartTransfer (PUSH_SEND)",
+                               uuid, deadline, send_futures);
+        }
+        tsl::JoinFutures(send_futures)
+            .OnReady([out_promise = std::move(out_promise)](
+                         absl::Status send_status) mutable {
+              out_promise.Set(std::move(send_status));
+            });
+      });
+  return out_future;
 }
 
 absl::Status WeightTransferManager::WaitTransfer(
-    absl::Span<const JobEntity> /*dsts*/, uint64_t /*uuid*/,
-    absl::Duration /*timeout*/) {
-  return absl::UnimplementedError(
-      "WeightTransferManager::WaitTransfer is not implemented yet");
+    absl::Span<const JobEntity> dsts, uint64_t uuid, absl::Duration timeout) {
+  ABSL_RETURN_IF_ERROR(
+      ValidateTransferArgs("WaitTransfer", dsts, uuid, timeout));
+
+  {
+    absl::MutexLock lock(mu_);
+    if (stopped_) {
+      return absl::FailedPreconditionError(
+          "WeightTransferManager has been shut down");
+    }
+    if (controller_address_.empty()) {
+      return absl::FailedPreconditionError(
+          "WeightTransferManager has not been started");
+    }
+  }
+
+  ControlPipeClient* client = engine_->control_client();
+  if (client == nullptr) {
+    return absl::FailedPreconditionError(
+        "WeightTransferManager has been shut down");
+  }
+
+  const std::vector<absl::string_view> dst_endpoints =
+      CollectWorkerEndpoints(dsts);
+  const absl::Time deadline = timeout > absl::ZeroDuration()
+                                  ? absl::Now() + timeout
+                                  : absl::InfiniteFuture();
+
+  ::tpu_sync::proto::WaitWeightTransferRequest base_req;
+  base_req.set_uuid(uuid);
+
+  std::vector<tsl::Future<void>> futures;
+  futures.reserve(dst_endpoints.size());
+  EnqueueWorkerRequests(dispatcher_, client, dst_endpoints, base_req,
+                        "WaitTransfer", uuid, deadline, futures);
+  return tsl::JoinFutures(futures).Await();
 }
 
 tsl::Future<void> WeightTransferManager::InstallWeights(

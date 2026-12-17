@@ -15,6 +15,7 @@
 #include "tpu_sync/weight_sync/weight_transfer_manager.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -85,13 +86,17 @@ class MockWorkerServer {
       const ::tpu_sync::proto::StartWeightTransferRequest&)>;
   using InstallHandler = std::function<absl::Status(
       const ::tpu_sync::proto::InstallWeightsRequest&)>;
+  using WaitHandler = std::function<absl::Status(
+      const ::tpu_sync::proto::WaitWeightTransferRequest&)>;
 
   static absl::StatusOr<std::unique_ptr<MockWorkerServer>> Create(
       const ControlPipeConfig& config, Handler handler,
-      InstallHandler install_handler = nullptr) {
+      InstallHandler install_handler = nullptr,
+      WaitHandler wait_handler = nullptr) {
     std::unique_ptr<ControlPipeServer> server = CreateControlPipeServer(config);
     auto mock = std::unique_ptr<MockWorkerServer>(new MockWorkerServer(
-        std::move(server), std::move(handler), std::move(install_handler)));
+        std::move(server), std::move(handler), std::move(install_handler),
+        std::move(wait_handler)));
     MockWorkerServer* raw = mock.get();
     mock->server_->dispatcher()
         .RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
@@ -128,6 +133,24 @@ class MockWorkerServer {
               }
               return ::tpu_sync::proto::InstallWeightsResponse{};
             });
+    mock->server_->dispatcher()
+        .RegisterHandler<::tpu_sync::proto::WaitWeightTransferRequest>(
+            [raw](const ControlContext& /*ctx*/,
+                  const ::tpu_sync::proto::WaitWeightTransferRequest& req)
+                -> absl::StatusOr<
+                    ::tpu_sync::proto::WaitWeightTransferResponse> {
+              {
+                absl::MutexLock lock(raw->mu_);
+                raw->wait_requests_.push_back(req);
+              }
+              if (raw->wait_handler_ != nullptr) {
+                absl::Status status = raw->wait_handler_(req);
+                if (!status.ok()) {
+                  return status;
+                }
+              }
+              return ::tpu_sync::proto::WaitWeightTransferResponse{};
+            });
     absl::StatusOr<int> port = mock->server_->Start(0);
     if (!port.ok()) {
       return port.status();
@@ -139,6 +162,12 @@ class MockWorkerServer {
   static absl::StatusOr<std::unique_ptr<MockWorkerServer>> CreateForInstall(
       const ControlPipeConfig& config, InstallHandler install_handler) {
     return Create(config, /*handler=*/nullptr, std::move(install_handler));
+  }
+
+  static absl::StatusOr<std::unique_ptr<MockWorkerServer>> CreateForWait(
+      const ControlPipeConfig& config, WaitHandler wait_handler) {
+    return Create(config, /*handler=*/nullptr, /*install_handler=*/nullptr,
+                  std::move(wait_handler));
   }
 
   ~MockWorkerServer() {
@@ -160,20 +189,29 @@ class MockWorkerServer {
     return install_requests_;
   }
 
+  std::vector<::tpu_sync::proto::WaitWeightTransferRequest> wait_requests()
+      const {
+    absl::MutexLock lock(mu_);
+    return wait_requests_;
+  }
+
  private:
   MockWorkerServer(std::unique_ptr<ControlPipeServer> server, Handler handler,
-                   InstallHandler install_handler)
+                   InstallHandler install_handler, WaitHandler wait_handler)
       : server_(std::move(server)),
         handler_(std::move(handler)),
-        install_handler_(std::move(install_handler)) {}
+        install_handler_(std::move(install_handler)),
+        wait_handler_(std::move(wait_handler)) {}
 
   std::unique_ptr<ControlPipeServer> server_;
   Handler handler_;
   InstallHandler install_handler_;
+  WaitHandler wait_handler_;
   std::string endpoint_;
   mutable absl::Mutex mu_;
   std::vector<::tpu_sync::proto::StartWeightTransferRequest> requests_;
   std::vector<::tpu_sync::proto::InstallWeightsRequest> install_requests_;
+  std::vector<::tpu_sync::proto::WaitWeightTransferRequest> wait_requests_;
 };
 
 ControlPipeConfig MakeControlConfig(ControlPipeBackendType backend) {
@@ -332,11 +370,13 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
                             }},
                         }}));
 
-  // StartTransfer and InstallWeights require Start() first.
+  // StartTransfer, WaitTransfer, and InstallWeights require Start() first.
   EXPECT_THAT(manager
                   ->StartTransfer(src_job, {dst_job}, /*uuid=*/10,
                                   /*plan_id=*/1, absl::Seconds(1))
                   .Await(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::Seconds(1)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(
       manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)).Await(),
@@ -351,6 +391,58 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
   ABSL_ASSERT_OK(manager->RegisterTransferPlan(/*plan_id=*/1, MakeTestPlan(1)));
   EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/1, MakeTestPlan(1)),
               StatusIs(absl::StatusCode::kAlreadyExists));
+
+  // Logical V2 host-plan registration validation.
+  auto make_host_plan = [](::tpu_sync::proto::PlanRole role, int32_t host_id) {
+    ::tpu_sync::proto::HostTransferPlan plan;
+    plan.set_role(role);
+    plan.set_host_id(host_id);
+    return plan;
+  };
+  const auto valid_send_0 =
+      make_host_plan(::tpu_sync::proto::PLAN_ROLE_SEND, 0);
+  const auto valid_recv_0 =
+      make_host_plan(::tpu_sync::proto::PLAN_ROLE_RECV, 0);
+  EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/40, {}, {valid_recv_0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("send_plans")));
+  EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/40, {valid_send_0}, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("recv_plans")));
+  EXPECT_THAT(manager->RegisterTransferPlan(
+                  /*plan_id=*/40, {valid_recv_0}, {valid_recv_0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("send_plans[0]")));
+  EXPECT_THAT(manager->RegisterTransferPlan(
+                  /*plan_id=*/40, {valid_send_0}, {valid_send_0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("recv_plans[0]")));
+  EXPECT_THAT(manager->RegisterTransferPlan(
+                  /*plan_id=*/40,
+                  {make_host_plan(::tpu_sync::proto::PLAN_ROLE_SEND, 1)},
+                  {valid_recv_0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("host_id=1")));
+  EXPECT_THAT(manager->RegisterTransferPlan(
+                  /*plan_id=*/1, {valid_send_0}, {valid_recv_0}),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+  constexpr uint64_t kPushPlanId = 42;
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(kPushPlanId, {valid_send_0},
+                                               {valid_recv_0}));
+  EXPECT_THAT(manager->RegisterTransferPlan(kPushPlanId, {valid_send_0},
+                                            {valid_recv_0}),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+  EXPECT_THAT(
+      manager->RegisterTransferPlan(kPushPlanId, MakeTestPlan(kPushPlanId)),
+      StatusIs(absl::StatusCode::kAlreadyExists));
+  EXPECT_THAT(manager->RegisterHostTransferPlan(kPushPlanId, valid_send_0),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+  // Registered V2 plan still requires Start() before StartTransfer().
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/10, kPushPlanId,
+                                  absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
 
   TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
   EXPECT_THAT(port, Gt(0));
@@ -416,9 +508,92 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
           .Await(),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("timeout")));
 
-  // WaitTransfer remains an unimplemented stub.
-  EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::Seconds(1)),
-              StatusIs(absl::StatusCode::kUnimplemented));
+  // WaitTransfer argument validation.
+  EXPECT_THAT(
+      manager->WaitTransfer(/*dsts=*/{}, /*uuid=*/10, absl::Seconds(1)),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("destination")));
+  EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/0, absl::Seconds(1)),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("uuid")));
+  EXPECT_THAT(
+      manager->WaitTransfer(
+          {dst_job},
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1,
+          absl::Seconds(1)),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("uuid")));
+  EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::Seconds(-1)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("timeout")));
+  EXPECT_THAT(
+      manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::InfiniteDuration()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("timeout")));
+
+  // Push-mode StartTransfer argument validation against registered V2 plan.
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity two_worker_src,
+      JobEntity::Create("trainer-2w",
+                        {
+                            JobEntity::Worker{.control_endpoint = "127.0.0.1:10"},
+                            JobEntity::Worker{.control_endpoint = "127.0.0.1:11"},
+                        }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity two_worker_dst,
+      JobEntity::Create(
+          "sampler-2w",
+          {
+              JobEntity::Worker{
+                  .control_endpoint = "127.0.0.1:20",
+                  .devices = {JobEntity::Device{
+                      .device_id = 0, .data_endpoints = {"127.0.0.1:2020"}}},
+              },
+              JobEntity::Worker{
+                  .control_endpoint = "127.0.0.1:21",
+                  .devices = {JobEntity::Device{
+                      .device_id = 1, .data_endpoints = {"127.0.0.1:2021"}}},
+              },
+          }));
+  EXPECT_THAT(manager
+                  ->StartTransfer(two_worker_src, {dst_job}, /*uuid=*/10,
+                                  kPushPlanId, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("source worker")));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {two_worker_dst}, /*uuid=*/10,
+                                  kPushPlanId, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("destination worker")));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_job, dst_job}, /*uuid=*/10,
+                                  kPushPlanId, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("duplicate job_id")));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_no_devices,
+      JobEntity::Create(
+          "sampler-no-dev",
+          {JobEntity::Worker{.control_endpoint = "127.0.0.1:3"}}));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_no_devices}, /*uuid=*/10,
+                                  kPushPlanId, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("at least one device")));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_no_data_ep,
+      JobEntity::Create(
+          "sampler-no-ep",
+          {JobEntity::Worker{
+              .control_endpoint = "127.0.0.1:4",
+              .devices = {JobEntity::Device{.device_id = 0}},
+          }}));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_no_data_ep}, /*uuid=*/10,
+                                  kPushPlanId, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("data_endpoint")));
 
   // Shutdown is idempotent and rejects subsequent operations.
   manager->Shutdown();
@@ -428,10 +603,20 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/2, MakeTestPlan(2)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/43, {valid_send_0},
+                                            {valid_recv_0}),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(manager
                   ->StartTransfer(src_job, {dst_job}, /*uuid=*/10,
                                   /*plan_id=*/1, absl::Seconds(1))
                   .Await(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/10, kPushPlanId,
+                                  absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::Seconds(1)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(
       manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)).Await(),
@@ -998,39 +1183,55 @@ TEST_P(WeightTransferManagerControlPipeTest,
   const std::string recv_ctrl = LocalAddress(recv_ports.control_port);
   const std::string recv_data = LocalAddress(recv_ports.data_port);
 
-  ::tpu_sync::proto::StartWeightTransferRequest recv_req;
-  recv_req.set_uuid(900);
-  recv_req.set_plan_id(kRecvHost0PlanId);
-  recv_req.mutable_push_receive();
-  ABSL_ASSERT_OK(client->Call(recv_ctrl, recv_req));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_job,
+      JobEntity::Create("trainer-0",
+                        {JobEntity::Worker{
+                            .control_endpoint = send_ctrl,
+                            .devices = {JobEntity::Device{
+                                .device_id = 0,
+                                .data_endpoints = {LocalAddress(
+                                    send_ports.data_port)},
+                            }},
+                        }}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job,
+      JobEntity::Create("sampler-0",
+                        {JobEntity::Worker{
+                            .control_endpoint = recv_ctrl,
+                            .devices = {JobEntity::Device{
+                                .device_id = 0,
+                                .data_endpoints = {recv_data},
+                            }},
+                        }}));
 
-  ::tpu_sync::proto::StartWeightTransferRequest send_req;
-  send_req.set_uuid(900);
-  send_req.set_plan_id(kSendHost0PlanId);
-  auto* dst_job = send_req.mutable_push_send()->add_dst_jobs();
-  dst_job->set_job_id("sampler-0");
-  auto* w0 = dst_job->add_workers();
-  w0->set_control_endpoint(recv_ctrl);
-  auto* d0 = w0->add_devices();
-  d0->set_device_id(0);
-  d0->add_data_endpoints(recv_data);
-  ABSL_ASSERT_OK(client->Call(send_ctrl, send_req));
-
-  ::tpu_sync::proto::WaitWeightTransferRequest wait_req;
-  wait_req.set_uuid(900);
-  wait_req.set_timeout_ms(10000);
-  ABSL_ASSERT_OK(client->Call(send_ctrl, wait_req));
-  ABSL_ASSERT_OK(client->Call(recv_ctrl, wait_req));
+  // Register a logical V2 transfer plan under one plan_id and drive the
+  // 64-byte worker-to-worker transfer via WeightTransferManager.
+  constexpr uint64_t kLogicalPlanId = 600;
+  ABSL_ASSERT_OK(orchestrator->RegisterTransferPlan(
+      kLogicalPlanId,
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0,
+                         /*tensor_index=*/0, /*dst_host=*/0, /*dst_slot=*/0)},
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0,
+                         /*tensor_index=*/0)}));
+  ABSL_ASSERT_OK(orchestrator
+                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/900,
+                                     kLogicalPlanId, absl::Seconds(10))
+                     .Await());
+  ABSL_ASSERT_OK(
+      orchestrator->WaitTransfer({dst_job, src_job}, /*uuid=*/900,
+                                 absl::Seconds(10)));
 
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> recv_buf,
                        recv_store->GetBuffer(0, 0));
   EXPECT_EQ(std::vector<uint8_t>(recv_buf.begin(), recv_buf.end()),
             std::vector<uint8_t>(send_buf.begin(), send_buf.end()));
 
-  // Missing plan on orchestrator returns NotFoundError to the worker.
-  send_req.set_uuid(901);
-  send_req.set_plan_id(kSendHost1PlanId + 99);
-  EXPECT_THAT(client->Call(send_ctrl, send_req),
+  // Unregistered plan_id returns NotFoundError when workers try to fetch it.
+  EXPECT_THAT(orchestrator
+                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/901,
+                                  kLogicalPlanId + 99, absl::Seconds(10))
+                  .Await(),
               StatusIs(absl::StatusCode::kNotFound));
 
   sender->Shutdown();
@@ -1040,6 +1241,376 @@ TEST_P(WeightTransferManagerControlPipeTest,
                   kRecvHost0PlanId + 1,
                   MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 1)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_P(WeightTransferManagerControlPipeTest,
+       WaitTransferDispatchesInParallelAndPropagatesFailure) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferManager> manager,
+      WeightTransferManager::Create(
+          WeightTransferManager::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
+  EXPECT_THAT(port, Gt(0));
+
+  TimedBarrier all_workers_barrier(3);
+  auto wait_handler =
+      [&](const ::tpu_sync::proto::WaitWeightTransferRequest& /*req*/)
+      -> absl::Status {
+    if (!all_workers_barrier.ArriveAndWait(absl::Seconds(5))) {
+      return absl::DeadlineExceededError(
+          "WaitTransfer workers were not dispatched concurrently");
+    }
+    return absl::OkStatus();
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst0_w0,
+      MockWorkerServer::CreateForWait(ctrl_config, wait_handler));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst0_w1,
+      MockWorkerServer::CreateForWait(ctrl_config, wait_handler));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst1_w0,
+      MockWorkerServer::CreateForWait(ctrl_config, wait_handler));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_0,
+      JobEntity::Create(
+          "sampler-0",
+          {
+              JobEntity::Worker{.control_endpoint = dst0_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = dst0_w1->endpoint()},
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_1,
+      JobEntity::Create(
+          "sampler-1",
+          {JobEntity::Worker{.control_endpoint = dst1_w0->endpoint()}}));
+
+  constexpr uint64_t kUuid = 61;
+  ABSL_ASSERT_OK(
+      manager->WaitTransfer({dst_job_0, dst_job_1}, kUuid, absl::Seconds(10)));
+  for (const MockWorkerServer* worker :
+       {dst0_w0.get(), dst0_w1.get(), dst1_w0.get()}) {
+    const auto reqs = worker->wait_requests();
+    ASSERT_EQ(reqs.size(), 1);
+    EXPECT_EQ(reqs[0].uuid(), kUuid);
+    EXPECT_GT(reqs[0].timeout_ms(), 0);
+  }
+
+  // Propagate failure and preserve timeout_ms == 0 when timeout is ZeroDuration.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> ok_worker,
+      MockWorkerServer::CreateForWait(
+          ctrl_config, [](const ::tpu_sync::proto::WaitWeightTransferRequest&) {
+            return absl::OkStatus();
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> fail_worker,
+      MockWorkerServer::CreateForWait(
+          ctrl_config, [](const ::tpu_sync::proto::WaitWeightTransferRequest&) {
+            return absl::DeadlineExceededError("worker wait timed out");
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity mixed_job,
+      JobEntity::Create(
+          "sampler-mixed",
+          {
+              JobEntity::Worker{.control_endpoint = ok_worker->endpoint()},
+              JobEntity::Worker{.control_endpoint = fail_worker->endpoint()},
+          }));
+  EXPECT_THAT(
+      manager->WaitTransfer({mixed_job}, kUuid + 1, absl::ZeroDuration()),
+      StatusIs(absl::StatusCode::kDeadlineExceeded,
+               HasSubstr(fail_worker->endpoint())));
+  ASSERT_EQ(ok_worker->wait_requests().size(), 1);
+  EXPECT_EQ(ok_worker->wait_requests()[0].timeout_ms(), 0);
+
+  manager->Shutdown();
+}
+
+TEST_P(WeightTransferManagerControlPipeTest,
+       StartTransferPushModeArmsReceiversBeforeSendersAndHandlesFailures) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferManager> manager,
+      WeightTransferManager::Create(
+          WeightTransferManager::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
+  EXPECT_THAT(port, Gt(0));
+
+  // All 4 receivers must enter concurrently and finish before any of the 2
+  // senders enters, and both senders must then enter concurrently.
+  TimedBarrier recv_barrier(4);
+  TimedBarrier send_barrier(2);
+  std::atomic<int> armed_receivers{0};
+  auto recv_handler =
+      [&](const ::tpu_sync::proto::StartWeightTransferRequest& req)
+      -> absl::Status {
+    if (!req.has_push_receive()) {
+      return absl::InvalidArgumentError("expected push_receive");
+    }
+    if (!recv_barrier.ArriveAndWait(absl::Seconds(5))) {
+      return absl::DeadlineExceededError("receivers not dispatched in parallel");
+    }
+    armed_receivers.fetch_add(1, std::memory_order_acq_rel);
+    return absl::OkStatus();
+  };
+  auto send_handler =
+      [&](const ::tpu_sync::proto::StartWeightTransferRequest& req)
+      -> absl::Status {
+    if (!req.has_push_send()) {
+      return absl::InvalidArgumentError("expected push_send");
+    }
+    if (armed_receivers.load(std::memory_order_acquire) != 4) {
+      return absl::FailedPreconditionError(
+          "push_send arrived before all receivers were armed");
+    }
+    if (!send_barrier.ArriveAndWait(absl::Seconds(5))) {
+      return absl::DeadlineExceededError("senders not dispatched in parallel");
+    }
+    return absl::OkStatus();
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w0,
+                       MockWorkerServer::Create(ctrl_config, send_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w1,
+                       MockWorkerServer::Create(ctrl_config, send_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w0,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w1,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w0,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w1,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_job,
+      JobEntity::Create(
+          "trainer-0",
+          {
+              JobEntity::Worker{.control_endpoint = src_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = src_w1->endpoint()},
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_0,
+      JobEntity::Create(
+          "sampler-0",
+          {
+              JobEntity::Worker{
+                  .control_endpoint = dst0_w0->endpoint(),
+                  .devices = {JobEntity::Device{
+                      .device_id = 0,
+                      .data_endpoints = {"10.0.0.1:9000", "10.0.1.1:9000"},
+                  }},
+              },
+              JobEntity::Worker{
+                  .control_endpoint = dst0_w1->endpoint(),
+                  .devices = {JobEntity::Device{
+                      .device_id = 1,
+                      .data_endpoints = {"10.0.0.2:9000"},
+                  }},
+              },
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_1,
+      JobEntity::Create(
+          "sampler-1",
+          {
+              JobEntity::Worker{
+                  .control_endpoint = dst1_w0->endpoint(),
+                  .devices = {JobEntity::Device{
+                      .device_id = 0,
+                      .data_endpoints = {"10.0.2.1:9000"},
+                  }},
+              },
+              JobEntity::Worker{
+                  .control_endpoint = dst1_w1->endpoint(),
+                  .devices = {JobEntity::Device{
+                      .device_id = 1,
+                      .data_endpoints = {"10.0.2.2:9000"},
+                  }},
+              },
+          }));
+
+  constexpr uint64_t kUuid = 77;
+  constexpr uint64_t kPlanId = 100;
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      kPlanId,
+      {
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0,
+                            /*tensor_index=*/0),
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1,
+                            /*tensor_index=*/1),
+      },
+      {
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0,
+                            /*tensor_index=*/0),
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 1,
+                            /*tensor_index=*/1),
+      }));
+  ABSL_ASSERT_OK(manager
+                     ->StartTransfer(src_job, {dst_job_0, dst_job_1}, kUuid,
+                                     kPlanId, absl::Seconds(10))
+                     .Await());
+
+  ASSERT_EQ(dst0_w0->requests().size(), 1);
+  ASSERT_EQ(dst0_w1->requests().size(), 1);
+  ASSERT_EQ(dst1_w0->requests().size(), 1);
+  ASSERT_EQ(dst1_w1->requests().size(), 1);
+  ASSERT_EQ(src_w0->requests().size(), 1);
+  ASSERT_EQ(src_w1->requests().size(), 1);
+
+  const uint64_t recv_h0_id = dst0_w0->requests()[0].plan_id();
+  const uint64_t recv_h1_id = dst0_w1->requests()[0].plan_id();
+  const uint64_t send_h0_id = src_w0->requests()[0].plan_id();
+  const uint64_t send_h1_id = src_w1->requests()[0].plan_id();
+  EXPECT_EQ(dst1_w0->requests()[0].plan_id(), recv_h0_id);
+  EXPECT_EQ(dst1_w1->requests()[0].plan_id(), recv_h1_id);
+  EXPECT_NE(recv_h0_id, recv_h1_id);
+  EXPECT_NE(send_h0_id, send_h1_id);
+  EXPECT_NE(send_h0_id, recv_h0_id);
+
+  // Verify the internally minted plan IDs resolve to the expected per-host
+  // HostTransferPlans via FetchTransferPlanRequest.
+  std::unique_ptr<ControlPipeClient> client =
+      CreateControlPipeClient(ctrl_config);
+  auto fetch_host_plan = [&](uint64_t internal_id) {
+    ::tpu_sync::proto::FetchTransferPlanRequest req;
+    req.set_plan_id(internal_id);
+    return client->Call(LocalAddress(port), req);
+  };
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto resp, fetch_host_plan(send_h0_id));
+    ASSERT_TRUE(resp.has_host_plan());
+    EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_SEND);
+    EXPECT_EQ(resp.host_plan().host_id(), 0);
+    EXPECT_EQ(resp.host_plan().tensors(0).tensor_index(), 0);
+  }
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto resp, fetch_host_plan(send_h1_id));
+    ASSERT_TRUE(resp.has_host_plan());
+    EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_SEND);
+    EXPECT_EQ(resp.host_plan().host_id(), 1);
+    EXPECT_EQ(resp.host_plan().tensors(0).tensor_index(), 1);
+  }
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto resp, fetch_host_plan(recv_h0_id));
+    ASSERT_TRUE(resp.has_host_plan());
+    EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
+    EXPECT_EQ(resp.host_plan().host_id(), 0);
+  }
+  {
+    TF_ASSERT_OK_AND_ASSIGN(auto resp, fetch_host_plan(recv_h1_id));
+    ASSERT_TRUE(resp.has_host_plan());
+    EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
+    EXPECT_EQ(resp.host_plan().host_id(), 1);
+  }
+
+  for (const MockWorkerServer* src_worker : {src_w0.get(), src_w1.get()}) {
+    const auto reqs = src_worker->requests();
+    ASSERT_EQ(reqs.size(), 1);
+    const auto& req = reqs[0];
+    EXPECT_EQ(req.uuid(), kUuid);
+    EXPECT_GT(req.timeout_ms(), 0);
+    ASSERT_TRUE(req.has_push_send());
+    ASSERT_EQ(req.push_send().dst_jobs_size(), 2);
+    EXPECT_EQ(req.push_send().dst_jobs(0).job_id(), "sampler-0");
+    EXPECT_THAT(
+        req.push_send().dst_jobs(0).workers(0).devices(0).data_endpoints(),
+        ElementsAre("10.0.0.1:9000", "10.0.1.1:9000"));
+    EXPECT_EQ(req.push_send().dst_jobs(1).job_id(), "sampler-1");
+    EXPECT_THAT(
+        req.push_send().dst_jobs(1).workers(1).devices(0).data_endpoints(),
+        ElementsAre("10.0.2.2:9000"));
+  }
+
+  constexpr uint64_t kSinglePlanId = 101;
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      kSinglePlanId,
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0)},
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0, 0)}));
+
+  // Receiver failure aborts without sending push_send to any source worker.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> src_unused,
+      MockWorkerServer::Create(
+          ctrl_config,
+          [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+            return absl::OkStatus();
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst_fail,
+      MockWorkerServer::Create(
+          ctrl_config,
+          [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+            return absl::UnavailableError("receiver failed to arm");
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_single,
+      JobEntity::Create(
+          "trainer-single",
+          {JobEntity::Worker{.control_endpoint = src_unused->endpoint()}}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_fail_job,
+      JobEntity::Create(
+          "sampler-fail",
+          {JobEntity::Worker{
+              .control_endpoint = dst_fail->endpoint(),
+              .devices = {JobEntity::Device{
+                  .device_id = 0,
+                  .data_endpoints = {"10.0.3.1:9000"},
+              }},
+          }}));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_single, {dst_fail_job}, kUuid + 1,
+                                  kSinglePlanId, absl::Seconds(5))
+                  .Await(),
+              StatusIs(absl::StatusCode::kUnavailable,
+                       HasSubstr(dst_fail->endpoint())));
+  EXPECT_THAT(src_unused->requests(), IsEmpty());
+
+  // Sender failure propagates cleanly after receivers arm.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> src_fail,
+      MockWorkerServer::Create(
+          ctrl_config,
+          [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+            return absl::InternalError("sender failed to start");
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst_ok,
+      MockWorkerServer::Create(
+          ctrl_config,
+          [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+            return absl::OkStatus();
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_fail_job,
+      JobEntity::Create(
+          "trainer-fail",
+          {JobEntity::Worker{.control_endpoint = src_fail->endpoint()}}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_ok_job,
+      JobEntity::Create(
+          "sampler-ok",
+          {JobEntity::Worker{
+              .control_endpoint = dst_ok->endpoint(),
+              .devices = {JobEntity::Device{
+                  .device_id = 0,
+                  .data_endpoints = {"10.0.3.2:9000"},
+              }},
+          }}));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_fail_job, {dst_ok_job}, kUuid + 2,
+                                  kSinglePlanId, absl::Seconds(5))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr(src_fail->endpoint())));
+  EXPECT_EQ(dst_ok->requests().size(), 1);
+
+  manager->Shutdown();
 }
 
 INSTANTIATE_TEST_SUITE_P(

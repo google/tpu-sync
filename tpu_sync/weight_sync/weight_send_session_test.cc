@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <utility>
@@ -26,7 +27,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/thread_annotations.h"
-#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -34,12 +34,12 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
@@ -58,6 +58,7 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::Gt;
+using ::testing::HasSubstr;
 using ::testing::UnorderedElementsAre;
 
 using BufferShardKey = std::pair<uint64_t, uint32_t>;
@@ -659,7 +660,7 @@ TEST(WeightSendSessionTest, TransferSessionInterfaceContracts) {
           WeightSendSessionOptions{.deadline = past});
   ASSERT_THAT(send_or, IsOk());
   ::tpu_raiden::TransferSession* send_iface = send_or->get();
-  EXPECT_EQ(send_iface->plan(), absl::nullopt);
+  EXPECT_EQ(send_iface->plan(), std::nullopt);
   EXPECT_EQ(send_iface->deadline(), past);
   EXPECT_FALSE(send_iface->TryBeginOp());
   EXPECT_THAT(send_iface->ResolveStagingSlot(0),
@@ -1370,6 +1371,478 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveMultipleBundlesEndToEnd) {
   EXPECT_THAT(dst_b0, ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
   EXPECT_THAT(dst_b1, ElementsAre(9, 10));
   EXPECT_THAT(dst_b2, ElementsAre(11, 12, 13));
+  server.Stop();
+}
+
+TEST(WeightSendSessionTest,
+     HostPlanPushSendStreamsNDLoopsFanoutAndMultiNicStriping) {
+  // Two sampler replicas, each with dst_host 0. Replica 0 exposes two NIC
+  // endpoints (two GrpcTransportServers sharing one host buffer router) to
+  // exercise multi-NIC round-robin striping; Replica 1 exposes one endpoint.
+  TestSendTransportRouter replica0_router;
+  TestSendTransportRouter replica1_router;
+  for (TestSendTransportRouter* router : {&replica0_router, &replica1_router}) {
+    // Tensor 0: 2 src_slots coalesced into 1 batch on dst_slot 0 (8 bytes),
+    // locally fanned out to replicated secondary slot 1.
+    router->AddHostBuffer(/*buffer_id=*/0, /*shard_id=*/0, /*size_bytes=*/8, 0);
+    router->AddHostBuffer(/*buffer_id=*/0, /*shard_id=*/1, /*size_bytes=*/8, 0);
+    // Tensor 1: gather (src_stride=4, dst_stride=2, count=3 -> 6 bytes).
+    router->AddHostBuffer(/*buffer_id=*/1, /*shard_id=*/0, /*size_bytes=*/6, 0);
+    // Tensor 2: strided scatter (src_stride=2, dst_stride=4, count=3 -> 12 B).
+    router->AddHostBuffer(/*buffer_id=*/2, /*shard_id=*/0, /*size_bytes=*/12,
+                          0);
+    // Tensor 3: 3D general 2-sided strided + coalesced inner contiguous loop:
+    // outer [2, src=16, dst=16], middle [2, src=6, dst=8], inner [2, 2, 2]
+    // with run_bytes=2 -> coalesces inner to eff_run=4, 2x2=4 strided writes.
+    router->AddHostBuffer(/*buffer_id=*/3, /*shard_id=*/0, /*size_bytes=*/32,
+                          0);
+  }
+
+  auto build_plan = [](::tpu_sync::proto::PlanRole role) {
+    auto plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    plan->set_role(role);
+    plan->set_host_id(0);
+
+    // Tensor 0: 2 copy ops from src_slot 0 and src_slot 1 -> dst_slot 0 (slots
+    // [0, 1] replicated locally; wire delivery goes to slots[0] == 0).
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(0);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op0 = t->add_ops();
+      op0->set_src_host(0);
+      op0->set_src_local_shard_idx(0);
+      auto* dt0 = op0->add_dst_targets();
+      dt0->set_host(0);
+      dt0->add_local_shard_indices(0);
+      dt0->add_local_shard_indices(1);
+      op0->mutable_desc()->set_src_byte_offset(0);
+      op0->mutable_desc()->set_dst_byte_offset(0);
+      op0->mutable_desc()->set_run_bytes(4);
+
+      auto* op1 = t->add_ops();
+      op1->set_src_host(0);
+      op1->set_src_local_shard_idx(1);
+      auto* dt1 = op1->add_dst_targets();
+      dt1->set_host(0);
+      dt1->add_local_shard_indices(0);
+      dt1->add_local_shard_indices(1);
+      op1->mutable_desc()->set_src_byte_offset(0);
+      op1->mutable_desc()->set_dst_byte_offset(4);
+      op1->mutable_desc()->set_run_bytes(4);
+    }
+
+    // Tensor 1: gather (count=3, src_stride=4, dst_stride=2, run_bytes=2).
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(1);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(1);
+      op->mutable_desc()->set_dst_byte_offset(0);
+      op->mutable_desc()->set_run_bytes(2);
+      auto* l = op->mutable_desc()->add_loops();
+      l->set_count(3);
+      l->set_src_stride_bytes(4);
+      l->set_dst_stride_bytes(2);
+    }
+
+    // Tensor 2: scatter (count=3, src_stride=2, dst_stride=4, run_bytes=2).
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(2);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(1);
+      op->mutable_desc()->set_run_bytes(2);
+      auto* l = op->mutable_desc()->add_loops();
+      l->set_count(3);
+      l->set_src_stride_bytes(2);
+      l->set_dst_stride_bytes(4);
+    }
+
+    // Tensor 3: 3D loop (outer [2, 16, 16], mid [2, 6, 8], inner [2, 2, 2]).
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(3);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      auto* d = op->mutable_desc();
+      d->set_src_byte_offset(0);
+      d->set_dst_byte_offset(0);
+      d->set_run_bytes(2);
+      auto* l0 = d->add_loops();
+      l0->set_count(2);
+      l0->set_src_stride_bytes(16);
+      l0->set_dst_stride_bytes(16);
+      auto* l1 = d->add_loops();
+      l1->set_count(2);
+      l1->set_src_stride_bytes(6);
+      l1->set_dst_stride_bytes(8);
+      auto* l2 = d->add_loops();
+      l2->set_count(2);
+      l2->set_src_stride_bytes(2);
+      l2->set_dst_stride_bytes(2);
+    }
+    return plan;
+  };
+
+  auto send_plan = build_plan(::tpu_sync::proto::PLAN_ROLE_SEND);
+  auto recv_plan = build_plan(::tpu_sync::proto::PLAN_ROLE_RECV);
+
+  constexpr uint64_t kUuid = 9300;
+  auto recv0 = WeightReceiveSession::CreatePushReceiveSession(
+      kUuid, *recv_plan, /*bundle_ids=*/{},
+      [&](uint64_t b, uint32_t s) {
+        return replica0_router.GetHostBuffer(b, s);
+      });
+  auto recv1 = WeightReceiveSession::CreatePushReceiveSession(
+      kUuid, *recv_plan, /*bundle_ids=*/{},
+      [&](uint64_t b, uint32_t s) {
+        return replica1_router.GetHostBuffer(b, s);
+      });
+  ASSERT_THAT(recv0, IsOk());
+  ASSERT_THAT(recv1, IsOk());
+  replica0_router.RegisterPushReceiveSession(kUuid, *recv0);
+  replica1_router.RegisterPushReceiveSession(kUuid, *recv1);
+
+  GrpcTransportServer replica0_nic0(&replica0_router);
+  GrpcTransportServer replica0_nic1(&replica0_router);
+  GrpcTransportServer replica1_nic0(&replica1_router);
+  ASSERT_THAT(replica0_nic0.Start(0), IsOkAndHolds(Gt(0)));
+  ASSERT_THAT(replica0_nic1.Start(0), IsOkAndHolds(Gt(0)));
+  ASSERT_THAT(replica1_nic0.Start(0), IsOkAndHolds(Gt(0)));
+
+  ASSERT_THAT((*recv0)->Start(), IsOk());
+  ASSERT_THAT((*recv1)->Start(), IsOk());
+
+  const std::vector<uint8_t> t0_s0 = {1, 2, 3, 4};
+  const std::vector<uint8_t> t0_s1 = {5, 6, 7, 8};
+  const std::vector<uint8_t> t1_s0 = {0, 10, 11, 0, 0, 20, 21, 0, 0, 30, 31, 0};
+  const std::vector<uint8_t> t2_s0 = {41, 42, 43, 44, 45, 46};
+  std::vector<uint8_t> t3_s0(32, 0);
+  for (size_t i = 0; i < t3_s0.size(); ++i) {
+    t3_s0[i] = static_cast<uint8_t>(100 + i);
+  }
+
+  std::vector<::tpu_sync::proto::JobEntityProto> dst_jobs(2);
+  dst_jobs[0].set_job_id("sampler-0");
+  auto* r0_d0 = dst_jobs[0].add_workers()->add_devices();
+  r0_d0->set_device_id(0);
+  r0_d0->add_data_endpoints(replica0_nic0.address());
+  r0_d0->add_data_endpoints(replica0_nic1.address());
+  dst_jobs[1].set_job_id("sampler-1");
+  auto* r1_d0 = dst_jobs[1].add_workers()->add_devices();
+  r1_d0->set_device_id(0);
+  r1_d0->add_data_endpoints(replica1_nic0.address());
+
+  GrpcTransportClient client;
+  auto send_session = WeightSendSession::CreatePushSendSession(
+      &client, kUuid, send_plan, /*bundle_ids=*/{}, dst_jobs,
+      [&](uint64_t buffer_id,
+          uint32_t shard_id) -> absl::StatusOr<absl::Span<const uint8_t>> {
+        if (buffer_id == 0 && shard_id == 0) return absl::MakeConstSpan(t0_s0);
+        if (buffer_id == 0 && shard_id == 1) return absl::MakeConstSpan(t0_s1);
+        if (buffer_id == 1 && shard_id == 0) return absl::MakeConstSpan(t1_s0);
+        if (buffer_id == 2 && shard_id == 0) return absl::MakeConstSpan(t2_s0);
+        if (buffer_id == 3 && shard_id == 0) return absl::MakeConstSpan(t3_s0);
+        return absl::NotFoundError("unknown source buffer");
+      },
+      WeightSendSessionOptions{.max_concurrency = 4});
+  ASSERT_THAT(send_session, IsOk());
+  ASSERT_THAT((*send_session)->Start(), IsOk());
+
+  EXPECT_THAT((*send_session)->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT((*recv0)->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT((*recv1)->GetDoneFuture().Await(), IsOk());
+
+  // Both NIC channels of replica 0 were exercised by multi-NIC striping.
+  EXPECT_EQ(client.CachedChannelCount(replica0_nic0.address()), 1u);
+  EXPECT_EQ(client.CachedChannelCount(replica0_nic1.address()), 1u);
+
+  for (const TestSendTransportRouter* router :
+       {&replica0_router, &replica1_router}) {
+    EXPECT_THAT(router->ReadHostBuffer(0, 0),
+                ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
+    EXPECT_THAT(router->ReadHostBuffer(0, 1),
+                ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
+    EXPECT_THAT(router->ReadHostBuffer(1, 0),
+                ElementsAre(10, 11, 20, 21, 30, 31));
+    EXPECT_THAT(router->ReadHostBuffer(2, 0),
+                ElementsAre(0, 41, 42, 0, 0, 43, 44, 0, 0, 45, 46, 0));
+    std::vector<uint8_t> expected_t3(32, 0);
+    for (int o = 0; o < 2; ++o) {
+      for (int m = 0; m < 2; ++m) {
+        for (int k = 0; k < 4; ++k) {
+          expected_t3[o * 16 + m * 8 + k] = t3_s0[o * 16 + m * 6 + k];
+        }
+      }
+    }
+    EXPECT_EQ(router->ReadHostBuffer(3, 0), expected_t3);
+  }
+
+  replica0_nic0.Stop();
+  replica0_nic1.Stop();
+  replica1_nic0.Stop();
+}
+
+TEST(WeightSendSessionTest,
+     HostPlanPushSendReadyOrderPipeliningAndValidationErrors) {
+  TestSendTransportRouter router;
+  router.AddHostBuffer(/*buffer_id=*/0, /*shard_id=*/0, /*size_bytes=*/4, 0);
+  router.AddHostBuffer(/*buffer_id=*/1, /*shard_id=*/0, /*size_bytes=*/4, 0);
+
+  auto make_two_tensor_plan = [](::tpu_sync::proto::PlanRole role) {
+    auto plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    plan->set_role(role);
+    plan->set_host_id(0);
+    for (int t_idx = 0; t_idx < 2; ++t_idx) {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(t_idx);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_run_bytes(4);
+    }
+    auto* b10 = plan->add_bundles();
+    b10->set_bundle_id(10);
+    b10->add_tensor_indices(0);
+    auto* b20 = plan->add_bundles();
+    b20->set_bundle_id(20);
+    b20->add_tensor_indices(1);
+    return plan;
+  };
+
+  auto send_plan = make_two_tensor_plan(::tpu_sync::proto::PLAN_ROLE_SEND);
+  auto recv_plan = make_two_tensor_plan(::tpu_sync::proto::PLAN_ROLE_RECV);
+
+  constexpr uint64_t kUuid = 9301;
+  absl::Mutex cb_mu;
+  std::vector<uint64_t> recv_order;
+  auto [t1_recvd_promise, t1_recvd_future] = tsl::MakePromise<>();
+  auto recv_session = WeightReceiveSession::CreatePushReceiveSession(
+      kUuid, *recv_plan, /*bundle_ids=*/{},
+      [&](uint64_t b, uint32_t s) { return router.GetHostBuffer(b, s); },
+      WeightReceiveSessionOptions{
+          .on_layer_received =
+              [&](uint64_t layer_idx) {
+                absl::MutexLock lock(cb_mu);
+                recv_order.push_back(layer_idx);
+                if (layer_idx == 1 && t1_recvd_promise) {
+                  t1_recvd_promise.Set(absl::OkStatus());
+                }
+                return absl::OkStatus();
+              },
+      });
+  ASSERT_THAT(recv_session, IsOk());
+  router.RegisterPushReceiveSession(kUuid, *recv_session);
+
+  GrpcTransportServer server(&router);
+  ASSERT_THAT(server.Start(0), IsOkAndHolds(Gt(0)));
+  ASSERT_THAT((*recv_session)->Start(), IsOk());
+
+  // Tensor 1 becomes ready before Tensor 0; ready-order dispatch sends Tensor 1
+  // immediately without head-of-line blocking on Tensor 0.
+  auto [p0, f0] = tsl::MakePromise<>();
+  auto [p1, f1] = tsl::MakePromise<>();
+  const std::vector<uint8_t> src0 = {1, 2, 3, 4};
+  const std::vector<uint8_t> src1 = {5, 6, 7, 8};
+
+  std::vector<::tpu_sync::proto::JobEntityProto> dst_jobs(1);
+  dst_jobs[0].set_job_id("sampler-0");
+  auto* d0 = dst_jobs[0].add_workers()->add_devices();
+  d0->set_device_id(0);
+  d0->add_data_endpoints(server.address());
+
+  GrpcTransportClient client;
+  auto send_session = WeightSendSession::CreatePushSendSession(
+      &client, kUuid, send_plan, /*bundle_ids=*/{}, dst_jobs,
+      [&](uint64_t buffer_id,
+          uint32_t) -> absl::StatusOr<absl::Span<const uint8_t>> {
+        return buffer_id == 0 ? absl::MakeConstSpan(src0)
+                              : absl::MakeConstSpan(src1);
+      },
+      WeightSendSessionOptions{
+          .data_ready_future_provider =
+              [f0 = f0, f1 = f1](size_t layer_idx) {
+                return layer_idx == 0 ? f0 : f1;
+              },
+          .max_concurrency = 1,
+      });
+  ASSERT_THAT(send_session, IsOk());
+  ASSERT_THAT((*send_session)->Start(), IsOk());
+
+  p1.Set(absl::OkStatus());
+  ASSERT_THAT(t1_recvd_future.Await(), IsOk());
+  p0.Set(absl::OkStatus());
+
+  EXPECT_THAT((*send_session)->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT((*recv_session)->GetDoneFuture().Await(), IsOk());
+  {
+    absl::MutexLock lock(cb_mu);
+    EXPECT_THAT(recv_order, ElementsAre(1, 0));
+  }
+
+  // OOB CopyDescriptor fails asynchronously in WorkerLoop without crashing.
+  {
+    auto oob_plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    oob_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+    oob_plan->set_host_id(0);
+    auto* op = oob_plan->add_tensors()->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(0);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_src_byte_offset(2);
+    op->mutable_desc()->set_run_bytes(4);  // Exceeds 4-byte src0.
+
+    auto oob_session = WeightSendSession::CreatePushSendSession(
+        &client, kUuid + 1, oob_plan, /*bundle_ids=*/{}, dst_jobs,
+        [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src0); });
+    ASSERT_THAT(oob_session, IsOk());
+    ASSERT_THAT((*oob_session)->Start(), IsOk());
+    EXPECT_THAT((*oob_session)->GetDoneFuture().Await(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("exceeds host buffer size")));
+  }
+
+  // CopyOps with src_host != host_id are dropped cleanly (no transfer needed).
+  {
+    auto remote_only_plan =
+        std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    remote_only_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+    remote_only_plan->set_host_id(0);
+    auto* op = remote_only_plan->add_tensors()->add_ops();
+    op->set_src_host(1);  // Belongs to another source host; must be dropped.
+    op->set_src_local_shard_idx(99);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(0);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(4);
+
+    auto dropped_session = WeightSendSession::CreatePushSendSession(
+        &client, kUuid + 2, remote_only_plan, /*bundle_ids=*/{}, /*dst_jobs=*/{},
+        [&](uint64_t, uint32_t) {
+          return absl::FailedPreconditionError("must not read remote shard");
+        });
+    ASSERT_THAT(dropped_session, IsOk());
+    ASSERT_THAT((*dropped_session)->Start(), IsOk());
+    EXPECT_THAT((*dropped_session)->GetDoneFuture().Await(), IsOk());
+  }
+
+  // Missing dst_host worker in dst_jobs fails synchronously on create.
+  {
+    auto plan_dst1 = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    plan_dst1->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+    plan_dst1->set_host_id(0);
+    auto* op = plan_dst1->add_tensors()->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(1);  // dst_jobs[0] only has 1 worker (host 0).
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(4);
+    EXPECT_THAT(
+        WeightSendSession::CreatePushSendSession(
+            &client, kUuid + 3, plan_dst1, /*bundle_ids=*/{}, dst_jobs,
+            [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src0); }),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("missing worker for dst_host=1")));
+  }
+
+  // Excessive chunk expansion (including zero-stride loops) is rejected before
+  // allocating or looping (general, gather, and outer-loop scatter cases).
+  struct LoopSpec {
+    int64_t count;
+    int64_t src_stride;
+    int64_t dst_stride;
+  };
+  auto expect_expansion_rejected = [&](uint64_t test_uuid,
+                                       const std::vector<LoopSpec>& loops) {
+    auto huge_plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    huge_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+    huge_plan->set_host_id(0);
+    auto* op = huge_plan->add_tensors()->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(0);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(2);
+    for (const LoopSpec& spec : loops) {
+      auto* l = op->mutable_desc()->add_loops();
+      l->set_count(spec.count);
+      l->set_src_stride_bytes(spec.src_stride);
+      l->set_dst_stride_bytes(spec.dst_stride);
+    }
+    auto huge_session = WeightSendSession::CreatePushSendSession(
+        &client, test_uuid, huge_plan, /*bundle_ids=*/{}, dst_jobs,
+        [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src0); });
+    ASSERT_THAT(huge_session, IsOk());
+    ASSERT_THAT((*huge_session)->Start(), IsOk());
+    EXPECT_THAT((*huge_session)->GetDoneFuture().Await(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("chunk expansion exceeds limit")));
+  };
+  // General zero-stride inner loop exceeding 1M chunks.
+  expect_expansion_rejected(kUuid + 4, {{2'000'000, 0, 0}});
+  // Gather loop (dst_stride == run_bytes == 2) exceeding 1M items (1 + 1M).
+  expect_expansion_rejected(kUuid + 5, {{1'000'000, 0, 2}});
+  // Outer zero-stride loop exceeding 1M scatter chunks.
+  expect_expansion_rejected(kUuid + 6, {{1'000'001, 0, 0}, {2, 2, 4}});
+
+  // Non-empty HostTransferPlan.bundles must have non-empty tensor_indices and
+  // form an exact partition of host_plan.tensors().
+  {
+    auto empty_bundle_plan =
+        std::make_shared<::tpu_sync::proto::HostTransferPlan>(*send_plan);
+    auto* empty_b = empty_bundle_plan->add_bundles();
+    empty_b->set_bundle_id(30);
+    EXPECT_THAT(
+        WeightSendSession::CreatePushSendSession(
+            &client, kUuid + 7, empty_bundle_plan, /*bundle_ids=*/{}, dst_jobs,
+            [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src0); }),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("non-empty tensor_indices")));
+
+    auto partial_bundle_plan =
+        std::make_shared<::tpu_sync::proto::HostTransferPlan>(*send_plan);
+    partial_bundle_plan->mutable_bundles()->RemoveLast();  // Drops tensor 1.
+    EXPECT_THAT(
+        WeightSendSession::CreatePushSendSession(
+            &client, kUuid + 8, partial_bundle_plan, /*bundle_ids=*/{},
+            dst_jobs,
+            [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src0); }),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("partition all tensors")));
+  }
+
   server.Stop();
 }
 

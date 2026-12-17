@@ -29,6 +29,8 @@
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
@@ -47,6 +49,9 @@ struct WeightSendSessionOptions {
   // When unset, all layers are treated as immediately ready.
   std::function<tsl::Future<>(size_t major_dimension_idx)>
       data_ready_future_provider = nullptr;
+  // Optional worker concurrency cap for V2 HostTransferPlan push-send sessions
+  // (0 uses the default).
+  int max_concurrency = 0;
 };
 
 // Base class for whole-model weight send sessions implementing TransferSession
@@ -68,6 +73,20 @@ class WeightSendSession : public ::tpu_raiden::TransferSession {
                         const std::vector<WeightTransferSpec>& specs,
                         ConstHostBufferProvider host_buffer_provider,
                         WeightSendSessionOptions options = {});
+
+  // Creates an active push-based send session from a V2 |host_plan|
+  // (PLAN_ROLE_SEND), streaming N-D CopyDescriptors lazily across
+  // |dst_jobs| via |client|. CopyOps whose src_host != host_plan->host_id() are
+  // dropped. |bundle_ids| optionally restricts execution to a subset of bundles
+  // (empty selects all).
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePushSendSession(
+      GrpcTransportClient* client, uint64_t uuid,
+      std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,
+      absl::Span<const uint64_t> bundle_ids,
+      absl::Span<const ::tpu_sync::proto::JobEntityProto> dst_jobs,
+      ConstHostBufferProvider host_buffer_provider,
+      WeightSendSessionOptions options = {});
 
   // Creates a passive pull-based send session from |specs| using
   // |host_buffer_provider| to resolve source host buffers for each

@@ -18,9 +18,11 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>  // NOLINT(build/c++11)
 #include <tuple>
@@ -44,6 +46,7 @@
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
@@ -530,7 +533,7 @@ tsl::Future<> WeightReceiveSession::GetDataReadyFuture(
 
 absl::optional<std::shared_ptr<const ::tpu_raiden::TransferPlan>>
 WeightReceiveSession::plan() const {
-  return absl::nullopt;
+  return std::nullopt;
 }
 
 std::chrono::steady_clock::time_point WeightReceiveSession::deadline() const {
@@ -761,6 +764,294 @@ WeightReceiveSession::CreatePushReceiveSession(
   return std::make_shared<PushReceiveSession>(
       static_cast<uint64_t>(expected_uuid), std::move(expected_per_bundle),
       std::move(options));
+}
+
+absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+WeightReceiveSession::CreatePushReceiveSession(
+    uint64_t uuid, const ::tpu_sync::proto::HostTransferPlan& host_plan,
+    absl::Span<const uint64_t> bundle_ids,
+    HostBufferProvider host_buffer_provider,
+    WeightReceiveSessionOptions options) {
+  if (!host_buffer_provider) {
+    return absl::InvalidArgumentError(
+        "HostPlanPushReceiveSession requires a non-empty HostBufferProvider");
+  }
+  if (host_plan.role() != ::tpu_sync::proto::PLAN_ROLE_RECV) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "HostPlanPushReceiveSession requires PLAN_ROLE_RECV, got ",
+        ::tpu_sync::proto::PlanRole_Name(host_plan.role())));
+  }
+  if (host_plan.host_id() < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "HostPlanPushReceiveSession requires host_id >= 0, got ",
+        host_plan.host_id()));
+  }
+
+  absl::flat_hash_map<int32_t, const ::tpu_sync::proto::TensorTransferPlan*>
+      tensor_by_index;
+  tensor_by_index.reserve(host_plan.tensors_size());
+  for (const ::tpu_sync::proto::TensorTransferPlan& tensor :
+       host_plan.tensors()) {
+    if (tensor.tensor_index() < 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "HostPlanPushReceiveSession tensor_index must be non-negative, got ",
+          tensor.tensor_index()));
+    }
+    if (!tensor_by_index.emplace(tensor.tensor_index(), &tensor).second) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "HostPlanPushReceiveSession duplicate tensor_index ",
+          tensor.tensor_index()));
+    }
+  }
+
+  struct SelectedBundle {
+    uint64_t bundle_id = 0;
+    std::vector<const ::tpu_sync::proto::TensorTransferPlan*> tensors;
+  };
+  std::vector<SelectedBundle> selected_bundles;
+
+  if (host_plan.bundles().empty()) {
+    if (!bundle_ids.empty()) {
+      absl::flat_hash_set<uint64_t> seen_req;
+      for (uint64_t bundle_id : bundle_ids) {
+        if (!seen_req.insert(bundle_id).second) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Duplicate bundle_id ", bundle_id));
+        }
+        if (bundle_id != 0 || host_plan.tensors().empty()) {
+          return absl::NotFoundError(absl::StrCat(
+              "Bundle ", bundle_id, " not found in HostTransferPlan"));
+        }
+      }
+    }
+    if (!host_plan.tensors().empty()) {
+      SelectedBundle implicit_bundle{.bundle_id = 0};
+      implicit_bundle.tensors.reserve(host_plan.tensors_size());
+      for (const ::tpu_sync::proto::TensorTransferPlan& tensor :
+           host_plan.tensors()) {
+        implicit_bundle.tensors.push_back(&tensor);
+      }
+      selected_bundles.push_back(std::move(implicit_bundle));
+    }
+  } else {
+    absl::flat_hash_map<uint64_t, const ::tpu_sync::proto::TransferBundle*>
+        bundle_by_id;
+    bundle_by_id.reserve(host_plan.bundles_size());
+    absl::flat_hash_set<int32_t> seen_bundle_tensors;
+    for (const ::tpu_sync::proto::TransferBundle& bundle :
+         host_plan.bundles()) {
+      if (!bundle_by_id.emplace(bundle.bundle_id(), &bundle).second) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "HostPlanPushReceiveSession duplicate bundle_id ",
+            bundle.bundle_id()));
+      }
+      if (bundle.tensor_indices().empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "HostPlanPushReceiveSession bundle ", bundle.bundle_id(),
+            " must have non-empty tensor_indices"));
+      }
+      for (int32_t tensor_index : bundle.tensor_indices()) {
+        if (!seen_bundle_tensors.insert(tensor_index).second) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "HostPlanPushReceiveSession tensor_index ", tensor_index,
+              " appears in multiple bundles"));
+        }
+        if (!tensor_by_index.contains(tensor_index)) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "HostPlanPushReceiveSession bundle ", bundle.bundle_id(),
+              " references missing tensor_index ", tensor_index));
+        }
+      }
+    }
+    if (seen_bundle_tensors.size() != tensor_by_index.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "HostPlanPushReceiveSession bundles cover ",
+          seen_bundle_tensors.size(), " of ", tensor_by_index.size(),
+          " tensors; bundles must partition all tensors"));
+    }
+
+    auto append_bundle = [&](const ::tpu_sync::proto::TransferBundle& bundle) {
+      SelectedBundle entry{.bundle_id = bundle.bundle_id()};
+      entry.tensors.reserve(bundle.tensor_indices_size());
+      for (int32_t tensor_index : bundle.tensor_indices()) {
+        entry.tensors.push_back(tensor_by_index.at(tensor_index));
+      }
+      selected_bundles.push_back(std::move(entry));
+    };
+
+    if (bundle_ids.empty()) {
+      selected_bundles.reserve(host_plan.bundles_size());
+      for (const ::tpu_sync::proto::TransferBundle& bundle :
+           host_plan.bundles()) {
+        append_bundle(bundle);
+      }
+    } else {
+      absl::flat_hash_set<uint64_t> seen_req;
+      seen_req.reserve(bundle_ids.size());
+      selected_bundles.reserve(bundle_ids.size());
+      for (uint64_t bundle_id : bundle_ids) {
+        if (!seen_req.insert(bundle_id).second) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("Duplicate bundle_id ", bundle_id));
+        }
+        auto it = bundle_by_id.find(bundle_id);
+        if (it == bundle_by_id.end()) {
+          return absl::NotFoundError(absl::StrCat(
+              "Bundle ", bundle_id, " not found in HostTransferPlan"));
+        }
+        append_bundle(*it->second);
+      }
+    }
+  }
+
+  struct LocalFanoutCopy {
+    absl::Span<const uint8_t> src;
+    absl::Span<uint8_t> dst;
+  };
+  absl::flat_hash_map<uint64_t, std::vector<LocalFanoutCopy>> fanout_by_tensor;
+
+  BufferCountsPerBundle expected_per_bundle;
+  expected_per_bundle.reserve(selected_bundles.size());
+  for (const SelectedBundle& bundle : selected_bundles) {
+    auto& counts = expected_per_bundle[bundle.bundle_id];
+    for (const ::tpu_sync::proto::TensorTransferPlan* tensor : bundle.tensors) {
+      // Matches HostPlanPushSendSession grouping: one PushChunksRequest per
+      // distinct (src_host, dst_slot = dst_targets[0].local_shard_indices[0])
+      // per tensor.
+      // TODO(raiden-eng): Mirror deterministic sub-chunk counting once sender
+      // splits large MoE batches by byte budget.
+      const uint64_t tensor_index =
+          static_cast<uint64_t>(tensor->tensor_index());
+      absl::flat_hash_set<std::pair<int32_t, int32_t>> distinct_batches;
+      struct ReplicaGroup {
+        int32_t primary_slot = 0;
+        std::vector<int32_t> local_shard_indices;
+      };
+      std::vector<ReplicaGroup> replica_groups;
+      absl::flat_hash_map<int32_t, size_t> group_by_primary;
+      absl::flat_hash_set<int32_t> seen_local_slots;
+
+      for (int op_idx = 0; op_idx < tensor->ops_size(); ++op_idx) {
+        const ::tpu_sync::proto::CopyOp& op = tensor->ops(op_idx);
+        if (op.src_host() < 0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "HostPlanPushReceiveSession tensor=", tensor_index, " op[",
+              op_idx, "] src_host must be non-negative, got ", op.src_host()));
+        }
+        if (op.dst_targets_size() != 1 ||
+            op.dst_targets(0).host() != host_plan.host_id() ||
+            op.dst_targets(0).local_shard_indices().empty()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "HostPlanPushReceiveSession tensor=", tensor_index, " op[",
+              op_idx, "] requires exactly one DstTarget matching host_id=",
+              host_plan.host_id(),
+              " with non-empty strictly ascending non-negative "
+              "local_shard_indices"));
+        }
+        const ::tpu_sync::proto::DstTarget& target = op.dst_targets(0);
+        std::vector<int32_t> indices;
+        indices.reserve(target.local_shard_indices_size());
+        for (int i = 0; i < target.local_shard_indices_size(); ++i) {
+          const int32_t shard_idx = target.local_shard_indices(i);
+          if (shard_idx < 0 || (i > 0 && shard_idx <= indices.back())) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "HostPlanPushReceiveSession tensor=", tensor_index, " op[",
+                op_idx,
+                "] dst_targets[0].local_shard_indices must be non-negative and "
+                "strictly ascending, invalid value ",
+                shard_idx, " at index ", i));
+          }
+          indices.push_back(shard_idx);
+        }
+
+        const int32_t primary_slot = indices[0];
+        auto [it, inserted] =
+            group_by_primary.emplace(primary_slot, replica_groups.size());
+        if (inserted) {
+          for (int32_t shard_idx : indices) {
+            if (!seen_local_slots.insert(shard_idx).second) {
+              return absl::InvalidArgumentError(absl::StrCat(
+                  "HostPlanPushReceiveSession tensor=", tensor_index, " op[",
+                  op_idx, "] local_shard_idx ", shard_idx,
+                  " appears in multiple replica groups"));
+            }
+          }
+          replica_groups.push_back(ReplicaGroup{
+              .primary_slot = primary_slot,
+              .local_shard_indices = std::move(indices),
+          });
+        } else if (replica_groups[it->second].local_shard_indices != indices) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "HostPlanPushReceiveSession tensor=", tensor_index, " op[",
+              op_idx, "] has inconsistent local_shard_indices for primary slot ",
+              primary_slot));
+        }
+
+        distinct_batches.emplace(op.src_host(), primary_slot);
+      }
+
+      if (!distinct_batches.empty()) {
+        counts[tensor_index] = distinct_batches.size();
+      }
+
+      // Resolve primary -> secondary host buffers for local replica fanout.
+      std::vector<LocalFanoutCopy> tensor_fanouts;
+      for (const ReplicaGroup& group : replica_groups) {
+        if (group.local_shard_indices.size() <= 1) {
+          continue;
+        }
+        ABSL_ASSIGN_OR_RETURN(
+            absl::Span<uint8_t> primary_buf,
+            host_buffer_provider(tensor_index,
+                                 static_cast<uint32_t>(group.primary_slot)));
+        for (size_t i = 1; i < group.local_shard_indices.size(); ++i) {
+          const uint32_t secondary_slot =
+              static_cast<uint32_t>(group.local_shard_indices[i]);
+          ABSL_ASSIGN_OR_RETURN(
+              absl::Span<uint8_t> secondary_buf,
+              host_buffer_provider(tensor_index, secondary_slot));
+          if (secondary_buf.size() != primary_buf.size()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "HostPlanPushReceiveSession tensor=", tensor_index,
+                " local fanout buffer size mismatch: primary slot ",
+                group.primary_slot, " has ", primary_buf.size(),
+                " bytes, secondary slot ", secondary_slot, " has ",
+                secondary_buf.size(), " bytes"));
+          }
+          if (secondary_buf.data() != primary_buf.data() &&
+              !primary_buf.empty()) {
+            tensor_fanouts.push_back(LocalFanoutCopy{
+                .src = primary_buf,
+                .dst = secondary_buf,
+            });
+          }
+        }
+      }
+      if (!tensor_fanouts.empty()) {
+        fanout_by_tensor.emplace(tensor_index, std::move(tensor_fanouts));
+      }
+    }
+  }
+
+  if (!fanout_by_tensor.empty()) {
+    OnLayerReceivedCallback user_on_layer_received =
+        std::move(options.on_layer_received);
+    options.on_layer_received =
+        [fanout_by_tensor = std::move(fanout_by_tensor),
+         user_cb = std::move(user_on_layer_received)](
+            uint64_t buffer_id) -> absl::Status {
+      auto it = fanout_by_tensor.find(buffer_id);
+      if (it != fanout_by_tensor.end()) {
+        for (const LocalFanoutCopy& copy : it->second) {
+          std::memmove(copy.dst.data(), copy.src.data(), copy.src.size());
+        }
+      }
+      return user_cb ? user_cb(buffer_id) : absl::OkStatus();
+    };
+  }
+
+  return std::make_shared<PushReceiveSession>(
+      uuid, std::move(expected_per_bundle), std::move(options));
 }
 
 }  // namespace tpu_raiden::weight_sync

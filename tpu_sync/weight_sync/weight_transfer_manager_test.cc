@@ -15,6 +15,7 @@
 #include "tpu_sync/weight_sync/weight_transfer_manager.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -909,7 +910,7 @@ TEST_P(WeightTransferManagerControlPipeTest,
   constexpr uint64_t kRecvHost0PlanId = 502;
   ABSL_ASSERT_OK(orchestrator->RegisterHostTransferPlan(
       kSendHost0PlanId, MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0,
-                                          /*tensor_index=*/10, /*dst_host=*/0,
+                                          /*tensor_index=*/0, /*dst_host=*/0,
                                           /*dst_slot=*/0)));
   ABSL_ASSERT_OK(orchestrator->RegisterHostTransferPlan(
       kSendHost1PlanId, MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1,
@@ -917,11 +918,11 @@ TEST_P(WeightTransferManagerControlPipeTest,
                                           /*dst_slot=*/1)));
   ABSL_ASSERT_OK(orchestrator->RegisterHostTransferPlan(
       kRecvHost0PlanId, MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0,
-                                          /*tensor_index=*/30)));
+                                          /*tensor_index=*/0)));
   EXPECT_THAT(
       orchestrator->RegisterHostTransferPlan(
           kSendHost0PlanId,
-          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 10)),
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0)),
       StatusIs(absl::StatusCode::kAlreadyExists));
 
   TF_ASSERT_OK_AND_ASSIGN(int orch_port, orchestrator->Start());
@@ -945,7 +946,7 @@ TEST_P(WeightTransferManagerControlPipeTest,
     ASSERT_TRUE(resp.has_host_plan());
     EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_SEND);
     EXPECT_EQ(resp.host_plan().host_id(), 0);
-    EXPECT_EQ(resp.host_plan().tensors(0).tensor_index(), 10);
+    EXPECT_EQ(resp.host_plan().tensors(0).tensor_index(), 0);
   }
   {
     TF_ASSERT_OK_AND_ASSIGN(::tpu_sync::proto::FetchTransferPlanResponse resp,
@@ -959,46 +960,81 @@ TEST_P(WeightTransferManagerControlPipeTest,
                          fetch(kRecvHost0PlanId));
     ASSERT_TRUE(resp.has_host_plan());
     EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
-    EXPECT_EQ(resp.host_plan().tensors(0).tensor_index(), 30);
+    EXPECT_EQ(resp.host_plan().tensors(0).tensor_index(), 0);
   }
   EXPECT_THAT(fetch(kRecvHost0PlanId + 1),
               StatusIs(absl::StatusCode::kNotFound));
 
-  // Worker engine fetches SEND host 1 plan from orchestrator on
-  // StartWeightTransferRequest and reaches the V2 execution stub.
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+  // Sender and receiver workers fetch their V2 HostTransferPlans from the
+  // orchestrator and transfer 64 bytes end-to-end.
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> send_store,
                        HostStagingStore::CreateAllocated({64}, 1));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> worker,
-                       WeightTransferEngine::Create(
-                           store, WeightTransferEngine::Options{
-                                      .control_pipe_config = ctrl_config,
-                                      .transfer_plan_holder = orch_ctrl,
-                                  }));
-  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts worker_ports,
-                       worker->Start());
-  const std::string worker_ctrl = LocalAddress(worker_ports.control_port);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> recv_store,
+                       HostStagingStore::CreateAllocated({64}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> send_buf,
+                       send_store->GetMutableBuffer(0, 0));
+  for (size_t i = 0; i < send_buf.size(); ++i) {
+    send_buf[i] = static_cast<uint8_t>(i + 1);
+  }
+  ABSL_ASSERT_OK(send_store->MarkReady(0));
 
-  ::tpu_sync::proto::StartWeightTransferRequest start_req;
-  start_req.set_uuid(900);
-  start_req.set_plan_id(kSendHost1PlanId);
-  auto* dst_job = start_req.mutable_push_send()->add_dst_jobs();
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> sender,
+                       WeightTransferEngine::Create(
+                           send_store, WeightTransferEngine::Options{
+                                           .control_pipe_config = ctrl_config,
+                                           .transfer_plan_holder = orch_ctrl,
+                                       }));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> receiver,
+                       WeightTransferEngine::Create(
+                           recv_store, WeightTransferEngine::Options{
+                                           .control_pipe_config = ctrl_config,
+                                           .transfer_plan_holder = orch_ctrl,
+                                       }));
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts send_ports,
+                       sender->Start());
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts recv_ports,
+                       receiver->Start());
+  const std::string send_ctrl = LocalAddress(send_ports.control_port);
+  const std::string recv_ctrl = LocalAddress(recv_ports.control_port);
+  const std::string recv_data = LocalAddress(recv_ports.data_port);
+
+  ::tpu_sync::proto::StartWeightTransferRequest recv_req;
+  recv_req.set_uuid(900);
+  recv_req.set_plan_id(kRecvHost0PlanId);
+  recv_req.mutable_push_receive();
+  ABSL_ASSERT_OK(client->Call(recv_ctrl, recv_req));
+
+  ::tpu_sync::proto::StartWeightTransferRequest send_req;
+  send_req.set_uuid(900);
+  send_req.set_plan_id(kSendHost0PlanId);
+  auto* dst_job = send_req.mutable_push_send()->add_dst_jobs();
   dst_job->set_job_id("sampler-0");
-  auto* d0 = dst_job->add_workers()->add_devices();
+  auto* w0 = dst_job->add_workers();
+  w0->set_control_endpoint(recv_ctrl);
+  auto* d0 = w0->add_devices();
   d0->set_device_id(0);
-  d0->add_data_endpoints("10.0.0.1:9000");
-  auto* d1 = dst_job->add_workers()->add_devices();
-  d1->set_device_id(1);
-  d1->add_data_endpoints("10.0.0.2:9000");
-  EXPECT_THAT(client->Call(worker_ctrl, start_req),
-              StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("V2 HostTransferPlan")));
+  d0->add_data_endpoints(recv_data);
+  ABSL_ASSERT_OK(client->Call(send_ctrl, send_req));
+
+  ::tpu_sync::proto::WaitWeightTransferRequest wait_req;
+  wait_req.set_uuid(900);
+  wait_req.set_timeout_ms(10000);
+  ABSL_ASSERT_OK(client->Call(send_ctrl, wait_req));
+  ABSL_ASSERT_OK(client->Call(recv_ctrl, wait_req));
+
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> recv_buf,
+                       recv_store->GetBuffer(0, 0));
+  EXPECT_EQ(std::vector<uint8_t>(recv_buf.begin(), recv_buf.end()),
+            std::vector<uint8_t>(send_buf.begin(), send_buf.end()));
 
   // Missing plan on orchestrator returns NotFoundError to the worker.
-  start_req.set_plan_id(kSendHost1PlanId + 99);
-  EXPECT_THAT(client->Call(worker_ctrl, start_req),
+  send_req.set_uuid(901);
+  send_req.set_plan_id(kSendHost1PlanId + 99);
+  EXPECT_THAT(client->Call(send_ctrl, send_req),
               StatusIs(absl::StatusCode::kNotFound));
 
-  worker->Shutdown();
+  sender->Shutdown();
+  receiver->Shutdown();
   orchestrator->Shutdown();
   EXPECT_THAT(orchestrator->RegisterHostTransferPlan(
                   kRecvHost0PlanId + 1,

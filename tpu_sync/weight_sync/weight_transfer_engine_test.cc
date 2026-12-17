@@ -1639,32 +1639,61 @@ TEST(WeightTransferEngineTest, RegisterHostTransferPlanAndV2StartRouting) {
         StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("PLAN_ROLE")));
   }
 
-  // V2 push_send reaches the V2 execution stub.
+  // V2 pull_send and pull_receive remain unimplemented.
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(10);
-    auto* job = req.mutable_push_send()->add_dst_jobs();
-    job->set_job_id("sampler-0");
-    auto* d = job->add_workers()->add_devices();
-    d->set_device_id(0);
-    d->add_data_endpoints("127.0.0.1:9000");
-    req.add_bundle_ids(10);
+    req.mutable_pull_send();
     EXPECT_THAT(client->Call(ctrl_addr, req),
                 StatusIs(absl::StatusCode::kUnimplemented,
-                         HasSubstr("V2 HostTransferPlan")));
+                         HasSubstr("Pull-mode execution")));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(11);
+    req.mutable_pull_receive();
+    EXPECT_THAT(client->Call(ctrl_addr, req),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         HasSubstr("Pull-mode execution")));
   }
 
-  // V2 push_receive reaches the V2 execution stub.
+  // V2 push_receive starts cleanly and requesting a missing bundle fails with
+  // NotFound.
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(2);
     req.set_plan_id(11);
     req.mutable_push_receive();
     req.add_bundle_ids(10);
-    EXPECT_THAT(client->Call(ctrl_addr, req),
-                StatusIs(absl::StatusCode::kUnimplemented,
-                         HasSubstr("V2 HostTransferPlan")));
+    ABSL_EXPECT_OK(client->Call(ctrl_addr, req));
+
+    ::tpu_sync::proto::StartWeightTransferRequest bad_bundle_req;
+    bad_bundle_req.set_uuid(2);
+    bad_bundle_req.set_plan_id(10);
+    auto* job = bad_bundle_req.mutable_push_send()->add_dst_jobs();
+    job->set_job_id("sampler-0");
+    auto* d = job->add_workers()->add_devices();
+    d->set_device_id(0);
+    d->add_data_endpoints("127.0.0.1:9000");
+    bad_bundle_req.add_bundle_ids(999);
+    EXPECT_THAT(client->Call(ctrl_addr, bad_bundle_req),
+                StatusIs(absl::StatusCode::kNotFound));
+  }
+
+  // 0-op V2 host plan completes immediately without needing dst_jobs.
+  {
+    ::tpu_sync::proto::HostTransferPlan empty_send;
+    empty_send.set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+    empty_send.set_host_id(1);
+    ABSL_ASSERT_OK(engine->RegisterHostTransferPlan(14, std::move(empty_send)));
+
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(2);
+    req.set_plan_id(14);
+    req.mutable_push_send();
+    ABSL_EXPECT_OK(client->Call(ctrl_addr, req));
   }
 
   engine->Shutdown();

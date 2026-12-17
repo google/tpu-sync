@@ -26,6 +26,7 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -33,6 +34,8 @@
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
@@ -100,6 +103,16 @@ class WeightTransferSessionManager {
       const std::vector<WeightTransferSpec>& specs,
       WeightTransferSessionOptions options = {});
 
+  // Creates and registers a session executing a V2 |host_plan| for transfer
+  // |uuid|. Supports kPushSend and kPushReceive; pull modes return
+  // UnimplementedError.
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> CreateSession(
+      uint64_t session_id, WeightTransferSessionType type, uint64_t uuid,
+      std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,
+      absl::Span<const uint64_t> bundle_ids,
+      absl::Span<const ::tpu_sync::proto::JobEntityProto> dst_jobs,
+      WeightTransferSessionOptions options = {});
+
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> GetSession(
       uint64_t session_id) const;
 
@@ -132,6 +145,13 @@ class WeightTransferSessionManager {
 
   void RecordCompletedTransferOutcomeLocked(uint64_t uuid, absl::Status status)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreateAndRegisterSession(
+      uint64_t session_id, WeightTransferSessionType type, uint64_t uuid,
+      absl::FunctionRef<
+          absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>()>
+          factory);
 
   GrpcTransportClient* const client_;
   WeightGrpcTransportDelegate* const delegate_;

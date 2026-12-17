@@ -32,6 +32,7 @@
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
@@ -83,6 +84,20 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   // manager.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePushReceiveSession(const std::vector<WeightTransferSpec>& specs,
+                           WeightReceiveSessionOptions options = {});
+
+  // Creates a passive push-based receive session from a V2 |host_plan|
+  // (PLAN_ROLE_RECV), tracking expected incoming chunk batches per tensor
+  // from distinct (src_host, dst_targets[0].local_shard_indices[0]) pairs and
+  // fanning out completed primary shard buffers to any secondary
+  // local_shard_indices[1..] via |host_buffer_provider| before invoking
+  // |options.on_layer_received|. |bundle_ids| optionally restricts tracking to
+  // a subset of bundles (empty selects all).
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePushReceiveSession(uint64_t uuid,
+                           const ::tpu_sync::proto::HostTransferPlan& host_plan,
+                           absl::Span<const uint64_t> bundle_ids,
+                           HostBufferProvider host_buffer_provider,
                            WeightReceiveSessionOptions options = {});
 
   ~WeightReceiveSession() override;

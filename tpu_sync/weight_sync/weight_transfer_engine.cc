@@ -624,6 +624,7 @@ absl::Status WeightTransferEngine::StartTransfer(
                                    ? absl::Milliseconds(request.timeout_ms())
                                    : absl::ZeroDuration()));
 
+  std::vector<WeightTransferSpec> legacy_specs;
   if (plan->is_v2()) {
     const ::tpu_sync::proto::PlanRole expected_role =
         IsReceiveSessionType(session_type)
@@ -636,32 +637,24 @@ absl::Status WeightTransferEngine::StartTransfer(
           " does not match StartWeightTransferRequest transfer_config ",
           TransferConfigLabel(request), " for plan_id=", request.plan_id()));
     }
-    {
-      absl::MutexLock lock(mu_);
-      if (state_ == State::kStopped) {
-        return absl::FailedPreconditionError(
-            "WeightTransferEngine has been shut down");
-      }
-      if (state_ != State::kStarted) {
-        return absl::FailedPreconditionError(
-            "WeightTransferEngine has not been started");
-      }
+    if (session_type == WeightTransferSessionType::kPullSend ||
+        session_type == WeightTransferSessionType::kPullReceive) {
+      // TODO(raiden-eng): Support V2 HostTransferPlan pull-mode execution.
+      return absl::UnimplementedError(
+          "Pull-mode execution of V2 HostTransferPlan is not implemented yet");
     }
-    return absl::UnimplementedError(
-        "Direct execution of V2 HostTransferPlan is not implemented yet");
+  } else {
+    if (request.has_push_send() && !request.push_send().dst_jobs().empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartWeightTransferRequest push_send.dst_jobs is not supported for "
+          "legacy bundle_specs plan_id=",
+          request.plan_id()));
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        legacy_specs,
+        SelectAndBindSpecs(*plan, request.uuid(),
+                           absl::MakeConstSpan(request.bundle_ids())));
   }
-
-  if (request.has_push_send() && !request.push_send().dst_jobs().empty()) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StartWeightTransferRequest push_send.dst_jobs is not supported for "
-        "legacy bundle_specs plan_id=",
-        request.plan_id()));
-  }
-
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<WeightTransferSpec> specs,
-      SelectAndBindSpecs(*plan, request.uuid(),
-                         absl::MakeConstSpan(request.bundle_ids())));
 
   absl::MutexLock lock(mu_);
   if (state_ == State::kStopped) {
@@ -706,10 +699,27 @@ absl::Status WeightTransferEngine::StartTransfer(
   }
 
   const uint64_t session_id = next_session_id_++;
-  ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<::tpu_raiden::TransferSession> session,
-      session_manager_->CreateSession(session_id, session_type, specs,
-                                      std::move(session_options)));
+  std::shared_ptr<::tpu_raiden::TransferSession> session;
+  if (plan->is_v2()) {
+    std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan(
+        plan, &(*plan->host_plan));
+    std::vector<::tpu_sync::proto::JobEntityProto> dst_jobs;
+    if (request.has_push_send()) {
+      dst_jobs.assign(request.push_send().dst_jobs().begin(),
+                      request.push_send().dst_jobs().end());
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        session,
+        session_manager_->CreateSession(
+            session_id, session_type, request.uuid(), std::move(host_plan),
+            absl::MakeConstSpan(request.bundle_ids()), dst_jobs,
+            std::move(session_options)));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        session,
+        session_manager_->CreateSession(session_id, session_type, legacy_specs,
+                                        std::move(session_options)));
+  }
 
   // CreateSession permits a receive for the same uuid while sends are still
   // active; reject here (after CreateSession has expired timed-out sessions and

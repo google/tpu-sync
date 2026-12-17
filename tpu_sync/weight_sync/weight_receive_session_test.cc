@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -27,7 +28,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/base/thread_annotations.h"
-#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -35,12 +35,12 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
@@ -913,7 +913,7 @@ TEST(WeightReceiveSessionTest, TransferSessionInterfaceContracts) {
           WeightReceiveSessionOptions{.deadline = past});
   ASSERT_THAT(recv_or, IsOk());
   ::tpu_raiden::TransferSession* recv_iface = recv_or->get();
-  EXPECT_EQ(recv_iface->plan(), absl::nullopt);
+  EXPECT_EQ(recv_iface->plan(), std::nullopt);
   EXPECT_EQ(recv_iface->deadline(), past);
   EXPECT_THAT(recv_iface->ResolveStagingSlot(0),
               StatusIs(absl::StatusCode::kNotFound));
@@ -1603,6 +1603,205 @@ TEST(WeightReceiveSessionTest,
 
   (*control_pipe)->server()->Stop();
   data_server.Stop();
+}
+
+TEST(WeightReceiveSessionTest,
+     HostPlanPushReceiveCountsDistinctHostSlotBatchesAndBundles) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(1);
+
+  // Tensor 0: 2 ops from (src_host=0, dst_slot=0) coalesce to 1 batch +
+  // 1 op from (src_host=1, dst_slot=0) = 2 batches (replicated across
+  // dst slots [0, 2] -> wire delivery on slots[0]=0).
+  {
+    auto* t = plan.add_tensors();
+    t->set_tensor_index(0);
+    t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    for (int src_slot = 0; src_slot < 2; ++src_slot) {
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(src_slot);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(1);
+      dt->add_local_shard_indices(0);
+      dt->add_local_shard_indices(2);
+      op->mutable_desc()->set_run_bytes(4);
+    }
+    auto* op2 = t->add_ops();
+    op2->set_src_host(1);
+    op2->set_src_local_shard_idx(0);
+    auto* dt2 = op2->add_dst_targets();
+    dt2->set_host(1);
+    dt2->add_local_shard_indices(0);
+    dt2->add_local_shard_indices(2);
+    op2->mutable_desc()->set_run_bytes(4);
+  }
+  // Tensor 1 (in bundle 20): 1 batch from (src_host=0, dst_slot=1).
+  {
+    auto* t = plan.add_tensors();
+    t->set_tensor_index(1);
+    t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    auto* op = t->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(1);
+    dt->add_local_shard_indices(1);
+    op->mutable_desc()->set_run_bytes(4);
+  }
+  auto* b10 = plan.add_bundles();
+  b10->set_bundle_id(10);
+  b10->add_tensor_indices(0);
+  auto* b20 = plan.add_bundles();
+  b20->set_bundle_id(20);
+  b20->add_tensor_indices(1);
+
+  // Select only bundle 10 (Tensor 0, expecting 2 batches). Verify that local
+  // replica fanout copies slot 0 -> slot 2 BEFORE on_layer_received fires.
+  std::vector<uint8_t> t0_slot0 = {11, 22, 33, 44};
+  std::vector<uint8_t> t0_slot2(4, 0);
+  std::vector<uint8_t> t1_slot1(4, 0);
+  auto host_buffers =
+      [&](uint64_t buffer_id,
+          uint32_t shard_id) -> absl::StatusOr<absl::Span<uint8_t>> {
+    if (buffer_id == 0 && shard_id == 0) return absl::MakeSpan(t0_slot0);
+    if (buffer_id == 0 && shard_id == 2) return absl::MakeSpan(t0_slot2);
+    if (buffer_id == 1 && shard_id == 1) return absl::MakeSpan(t1_slot1);
+    return absl::NotFoundError("unknown host buffer");
+  };
+
+  absl::Mutex cb_mu;
+  std::vector<uint64_t> completed;
+  std::vector<uint8_t> slot2_seen_in_callback;
+  const std::vector<uint64_t> only_b10 = {10};
+  auto session = WeightReceiveSession::CreatePushReceiveSession(
+      /*uuid=*/4900, plan, only_b10, host_buffers,
+      WeightReceiveSessionOptions{
+          .on_layer_received =
+              [&](uint64_t layer_idx) {
+                absl::MutexLock lock(cb_mu);
+                completed.push_back(layer_idx);
+                if (layer_idx == 0) {
+                  slot2_seen_in_callback = t0_slot2;
+                }
+                return absl::OkStatus();
+              },
+      });
+  ASSERT_THAT(session, IsOk());
+  ASSERT_THAT((*session)->Start(), IsOk());
+
+  // Unselected Tensor 1 is rejected; Tensor 0 completes after 2 batches and
+  // fans out slot 0 -> slot 2 before invoking on_layer_received.
+  const int shard0 = 0;
+  EXPECT_THAT((*session)->OnDataReceived(1, {}, absl::MakeConstSpan(&shard0, 1)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  ASSERT_THAT((*session)->OnDataReceived(0, {}, absl::MakeConstSpan(&shard0, 1)),
+              IsOk());
+  EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
+  EXPECT_THAT(t0_slot2, ElementsAre(0, 0, 0, 0));
+  ASSERT_THAT((*session)->OnDataReceived(0, {}, absl::MakeConstSpan(&shard0, 1)),
+              IsOk());
+  EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
+  {
+    absl::MutexLock lock(cb_mu);
+    EXPECT_THAT(completed, ElementsAre(0));
+    EXPECT_THAT(slot2_seen_in_callback, ElementsAre(11, 22, 33, 44));
+  }
+  EXPECT_THAT(t0_slot2, ElementsAre(11, 22, 33, 44));
+
+  // Empty 0-piece RECV plan completes immediately on Start().
+  ::tpu_sync::proto::HostTransferPlan empty_plan;
+  empty_plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  empty_plan.set_host_id(1);
+  auto empty_session = WeightReceiveSession::CreatePushReceiveSession(
+      /*uuid=*/4901, empty_plan, /*bundle_ids=*/{}, host_buffers);
+  ASSERT_THAT(empty_session, IsOk());
+  ASSERT_THAT((*empty_session)->Start(), IsOk());
+  EXPECT_THAT((*empty_session)->GetDoneFuture().Await(), IsOk());
+
+  // Validation errors: null provider, wrong role, unknown bundle_id, empty
+  // bundle, non-partitioning bundles, invalid/non-ascending/inconsistent
+  // local_shard_indices, overlapping replica groups, and size mismatch.
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4902, plan, {}, /*host_buffer_provider=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("HostBufferProvider")));
+
+  ::tpu_sync::proto::HostTransferPlan send_role_plan = plan;
+  send_role_plan.set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4902, send_role_plan, {}, host_buffers),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("PLAN_ROLE_RECV")));
+  const std::vector<uint64_t> bad_bundle = {999};
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4903, plan, bad_bundle, host_buffers),
+              StatusIs(absl::StatusCode::kNotFound));
+
+  ::tpu_sync::proto::HostTransferPlan empty_bundle_plan = plan;
+  empty_bundle_plan.add_bundles()->set_bundle_id(30);
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4904, empty_bundle_plan, {}, host_buffers),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("non-empty tensor_indices")));
+
+  ::tpu_sync::proto::HostTransferPlan partial_bundle_plan = plan;
+  partial_bundle_plan.mutable_bundles()->RemoveLast();  // Drops tensor 1.
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4905, partial_bundle_plan, {}, host_buffers),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("partition all tensors")));
+
+  ::tpu_sync::proto::HostTransferPlan bad_order_plan = plan;
+  bad_order_plan.mutable_tensors(0)
+      ->mutable_ops(0)
+      ->mutable_dst_targets(0)
+      ->set_local_shard_indices(1, 0);  // Duplicate [0, 0] is not ascending.
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4906, bad_order_plan, {}, host_buffers),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("strictly ascending")));
+
+  ::tpu_sync::proto::HostTransferPlan inconsistent_group_plan = plan;
+  inconsistent_group_plan.mutable_tensors(0)
+      ->mutable_ops(1)
+      ->mutable_dst_targets(0)
+      ->set_local_shard_indices(1, 3);  // Op 0 has [0, 2], op 1 has [0, 3].
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4907, inconsistent_group_plan, {}, host_buffers),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("inconsistent local_shard_indices")));
+
+  ::tpu_sync::proto::HostTransferPlan overlap_group_plan = plan;
+  {
+    auto* op = overlap_group_plan.mutable_tensors(0)->add_ops();
+    op->set_src_host(2);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(1);
+    dt->add_local_shard_indices(2);  // Already secondary in [0, 2].
+    op->mutable_desc()->set_run_bytes(4);
+  }
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
+                  4908, overlap_group_plan, {}, host_buffers),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("multiple replica groups")));
+
+  std::vector<uint8_t> wrong_size_slot2(2, 0);
+  EXPECT_THAT(
+      WeightReceiveSession::CreatePushReceiveSession(
+          4909, plan, only_b10,
+          [&](uint64_t buffer_id,
+              uint32_t shard_id) -> absl::StatusOr<absl::Span<uint8_t>> {
+            if (buffer_id == 0 && shard_id == 0) return absl::MakeSpan(t0_slot0);
+            if (buffer_id == 0 && shard_id == 2) {
+              return absl::MakeSpan(wrong_size_slot2);
+            }
+            return absl::NotFoundError("unknown");
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("buffer size mismatch")));
 }
 
 }  // namespace

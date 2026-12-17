@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -35,6 +37,9 @@ namespace tpu_raiden::weight_sync {
 struct CompiledTransferPlan {
   uint64_t plan_id = 0;
   std::vector<WeightTransferSpec> bundle_specs;
+  std::optional<::tpu_sync::proto::HostTransferPlan> host_plan;
+
+  bool is_v2() const { return host_plan.has_value(); }
 };
 
 // Thread-safe, non-evicting cache mapping `plan_id` to immutable
@@ -54,8 +59,14 @@ class TransferPlanCache {
 
   // Inserts |plan| under |plan_id|. Fails on null/invalid plan
   // (InvalidArgument) or if |plan_id| already exists (AlreadyExists).
+  // TODO(raiden-eng): Deprecate and remove once all callers migrate to
+  // PutHostPlan().
   absl::Status Put(uint64_t plan_id,
                    std::shared_ptr<const CompiledTransferPlan> plan);
+
+  // Validates and inserts V2 |host_plan| under |plan_id|.
+  absl::Status PutHostPlan(uint64_t plan_id,
+                           ::tpu_sync::proto::HostTransferPlan host_plan);
 
   // Returns the cached plan for |plan_id|, or NotFoundError if absent.
   absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>> Get(

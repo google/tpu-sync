@@ -34,6 +34,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -46,6 +47,7 @@
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
@@ -82,21 +84,40 @@ ControlPipeConfig ResolveControlPipeConfig(
 }
 
 absl::StatusOr<WeightTransferSessionType> ToSessionType(
-    ::tpu_sync::proto::WeightTransferMode mode) {
-  switch (mode) {
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND:
+    const ::tpu_sync::proto::StartWeightTransferRequest& req) {
+  switch (req.transfer_config_case()) {
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPushSend:
       return WeightTransferSessionType::kPushSend;
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_SEND:
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPullSend:
       return WeightTransferSessionType::kPullSend;
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE:
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPushReceive:
       return WeightTransferSessionType::kPushReceive;
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE:
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPullReceive:
       return WeightTransferSessionType::kPullReceive;
-    default:
-      return absl::InvalidArgumentError(absl::StrCat(
-          "StartWeightTransferRequest mode is invalid: ",
-          static_cast<int>(mode)));
+    case ::tpu_sync::proto::StartWeightTransferRequest::TRANSFER_CONFIG_NOT_SET:
+      return absl::InvalidArgumentError(
+          "StartWeightTransferRequest transfer_config must be set");
   }
+  return absl::InvalidArgumentError(absl::StrCat(
+      "StartWeightTransferRequest transfer_config is invalid: ",
+      static_cast<int>(req.transfer_config_case())));
+}
+
+absl::string_view TransferConfigLabel(
+    const ::tpu_sync::proto::StartWeightTransferRequest& req) {
+  switch (req.transfer_config_case()) {
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPushSend:
+      return "push_send";
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPullSend:
+      return "pull_send";
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPushReceive:
+      return "push_receive";
+    case ::tpu_sync::proto::StartWeightTransferRequest::kPullReceive:
+      return "pull_receive";
+    case ::tpu_sync::proto::StartWeightTransferRequest::TRANSFER_CONFIG_NOT_SET:
+      return "UNSET";
+  }
+  return "UNKNOWN";
 }
 
 bool IsReceiveSessionType(WeightTransferSessionType type) {
@@ -108,16 +129,15 @@ absl::Status ValidateStartRequest(
     const ::tpu_sync::proto::StartWeightTransferRequest& req) {
   if (req.uuid() == 0 ||
       req.uuid() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("StartWeightTransferRequest uuid must be in [1, ",
-                     std::numeric_limits<int64_t>::max(), "], got ",
-                     req.uuid()));
-  }
-  if (req.mode() == ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_UNSPECIFIED ||
-      !::tpu_sync::proto::WeightTransferMode_IsValid(req.mode())) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "StartWeightTransferRequest mode is invalid for uuid=", req.uuid(),
-        ": ", static_cast<int>(req.mode())));
+        "StartWeightTransferRequest uuid must be in [1, ",
+        std::numeric_limits<int64_t>::max(), "], got ", req.uuid()));
+  }
+  if (req.transfer_config_case() ==
+      ::tpu_sync::proto::StartWeightTransferRequest::TRANSFER_CONFIG_NOT_SET) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartWeightTransferRequest transfer_config must be set for uuid=",
+        req.uuid()));
   }
   if (req.timeout_ms() < 0) {
     return absl::InvalidArgumentError(
@@ -125,15 +145,85 @@ absl::Status ValidateStartRequest(
                      "non-negative, got ",
                      req.timeout_ms()));
   }
-  if (req.controller_address().size() > kMaxEndpointLength) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("StartWeightTransferRequest controller_address exceeds ",
-                     kMaxEndpointLength, " bytes"));
-  }
   if (req.bundle_ids_size() > kMaxBundleIdsPerRequest) {
     return absl::InvalidArgumentError(
         absl::StrCat("StartWeightTransferRequest bundle_ids count exceeds ",
                      kMaxBundleIdsPerRequest));
+  }
+  if (req.has_pull_send() &&
+      req.pull_send().controller_address().size() > kMaxEndpointLength) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartWeightTransferRequest pull_send.controller_address exceeds ",
+        kMaxEndpointLength, " bytes"));
+  }
+  if (req.has_pull_receive() &&
+      req.pull_receive().controller_address().size() > kMaxEndpointLength) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartWeightTransferRequest pull_receive.controller_address exceeds ",
+        kMaxEndpointLength, " bytes"));
+  }
+  if (req.has_push_send()) {
+    const ::tpu_sync::proto::PushSendConfig& push_send = req.push_send();
+    absl::flat_hash_set<absl::string_view> seen_job_ids;
+    seen_job_ids.reserve(push_send.dst_jobs_size());
+    for (int j = 0; j < push_send.dst_jobs_size(); ++j) {
+      const ::tpu_sync::proto::JobEntityProto& job = push_send.dst_jobs(j);
+      if (job.job_id().empty() || job.job_id().size() > kMaxEndpointLength) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartWeightTransferRequest push_send.dst_jobs[", j,
+            "].job_id must be non-empty and at most ", kMaxEndpointLength,
+            " bytes"));
+      }
+      if (!seen_job_ids.insert(job.job_id()).second) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartWeightTransferRequest push_send.dst_jobs contains duplicate "
+            "job_id '",
+            job.job_id(), "'"));
+      }
+      if (job.workers().empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartWeightTransferRequest push_send.dst_jobs[", j,
+            "].workers must not be empty"));
+      }
+      for (int w = 0; w < job.workers_size(); ++w) {
+        const ::tpu_sync::proto::WorkerEndpoint& worker = job.workers(w);
+        if (worker.control_endpoint().size() > kMaxEndpointLength) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "StartWeightTransferRequest push_send.dst_jobs[", j, "].workers[",
+              w, "].control_endpoint exceeds ", kMaxEndpointLength, " bytes"));
+        }
+        if (worker.devices().empty()) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "StartWeightTransferRequest push_send.dst_jobs[", j, "].workers[",
+              w, "].devices must not be empty"));
+        }
+        for (int d = 0; d < worker.devices_size(); ++d) {
+          const ::tpu_sync::proto::DeviceEndpoint& device = worker.devices(d);
+          if (device.device_id() < 0) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "StartWeightTransferRequest push_send.dst_jobs[", j,
+                "].workers[", w, "].devices[", d,
+                "].device_id must be non-negative, got ", device.device_id()));
+          }
+          if (device.data_endpoints().empty()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "StartWeightTransferRequest push_send.dst_jobs[", j,
+                "].workers[", w, "].devices[", d,
+                "].data_endpoints must not be empty"));
+          }
+          for (int e = 0; e < device.data_endpoints_size(); ++e) {
+            const std::string& endpoint = device.data_endpoints(e);
+            if (endpoint.empty() || endpoint.size() > kMaxEndpointLength) {
+              return absl::InvalidArgumentError(absl::StrCat(
+                  "StartWeightTransferRequest push_send.dst_jobs[", j,
+                  "].workers[", w, "].devices[", d, "].data_endpoints[", e,
+                  "] must be non-empty and at most ", kMaxEndpointLength,
+                  " bytes"));
+            }
+          }
+        }
+      }
+    }
   }
   return absl::OkStatus();
 }
@@ -200,9 +290,8 @@ absl::StatusOr<std::vector<WeightTransferSpec>> SelectAndBindSpecs(
       }
       auto it = by_bundle_id.find(bundle_id);
       if (it == by_bundle_id.end()) {
-        return absl::NotFoundError(
-            absl::StrCat("Bundle ", bundle_id, " not found in plan_id=",
-                         plan.plan_id));
+        return absl::NotFoundError(absl::StrCat(
+            "Bundle ", bundle_id, " not found in plan_id=", plan.plan_id));
       }
       selected.push_back(*it->second);
     }
@@ -244,13 +333,17 @@ HandleFetchTransferPlan(
                         plan_cache->Get(req.plan_id()));
   ::tpu_sync::proto::FetchTransferPlanResponse resp;
   resp.set_plan_id(plan->plan_id);
-  resp.mutable_bundle_specs()->Reserve(
-      static_cast<int>(plan->bundle_specs.size()));
-  for (const WeightTransferSpec& spec : plan->bundle_specs) {
-    ::tpu_sync::proto::WeightTransferSpecProto* spec_proto =
-        resp.add_bundle_specs();
-    spec_proto->set_bundle_id(spec.bundle_id);
-    *spec_proto->mutable_request() = spec.request;
+  if (plan->is_v2()) {
+    *resp.mutable_host_plan() = *plan->host_plan;
+  } else {
+    resp.mutable_bundle_specs()->Reserve(
+        static_cast<int>(plan->bundle_specs.size()));
+    for (const WeightTransferSpec& spec : plan->bundle_specs) {
+      ::tpu_sync::proto::WeightTransferSpecProto* spec_proto =
+          resp.add_bundle_specs();
+      spec_proto->set_bundle_id(spec.bundle_id);
+      *spec_proto->mutable_request() = spec.request;
+    }
   }
   return resp;
 }
@@ -492,11 +585,23 @@ absl::Status WeightTransferEngine::RegisterTransferPlan(
   return plan_cache_.Put(plan_id, std::move(plan));
 }
 
+absl::Status WeightTransferEngine::RegisterHostTransferPlan(
+    uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
+  {
+    absl::MutexLock lock(mu_);
+    if (state_ == State::kStopped) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has been shut down");
+    }
+  }
+  return plan_cache_.PutHostPlan(plan_id, std::move(host_plan));
+}
+
 absl::Status WeightTransferEngine::StartTransfer(
     const ::tpu_sync::proto::StartWeightTransferRequest& request) {
   ABSL_RETURN_IF_ERROR(ValidateStartRequest(request));
   ABSL_ASSIGN_OR_RETURN(const WeightTransferSessionType session_type,
-                        ToSessionType(request.mode()));
+                        ToSessionType(request));
 
   // Reject before invoking FetchTransferPlan if the engine is not started;
   // re-check under mu_ after GetOrCompute in case Shutdown() raced.
@@ -518,6 +623,41 @@ absl::Status WeightTransferEngine::StartTransfer(
                                request.timeout_ms() > 0
                                    ? absl::Milliseconds(request.timeout_ms())
                                    : absl::ZeroDuration()));
+
+  if (plan->is_v2()) {
+    const ::tpu_sync::proto::PlanRole expected_role =
+        IsReceiveSessionType(session_type)
+            ? ::tpu_sync::proto::PLAN_ROLE_RECV
+            : ::tpu_sync::proto::PLAN_ROLE_SEND;
+    if (plan->host_plan->role() != expected_role) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "HostTransferPlan role ",
+          ::tpu_sync::proto::PlanRole_Name(plan->host_plan->role()),
+          " does not match StartWeightTransferRequest transfer_config ",
+          TransferConfigLabel(request), " for plan_id=", request.plan_id()));
+    }
+    {
+      absl::MutexLock lock(mu_);
+      if (state_ == State::kStopped) {
+        return absl::FailedPreconditionError(
+            "WeightTransferEngine has been shut down");
+      }
+      if (state_ != State::kStarted) {
+        return absl::FailedPreconditionError(
+            "WeightTransferEngine has not been started");
+      }
+    }
+    return absl::UnimplementedError(
+        "Direct execution of V2 HostTransferPlan is not implemented yet");
+  }
+
+  if (request.has_push_send() && !request.push_send().dst_jobs().empty()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartWeightTransferRequest push_send.dst_jobs is not supported for "
+        "legacy bundle_specs plan_id=",
+        request.plan_id()));
+  }
+
   ABSL_ASSIGN_OR_RETURN(
       std::vector<WeightTransferSpec> specs,
       SelectAndBindSpecs(*plan, request.uuid(),
@@ -553,7 +693,10 @@ absl::Status WeightTransferEngine::StartTransfer(
         [store = host_staging_](uint64_t layer_idx) {
           return store->MarkReady(layer_idx);
         };
-    session_options.controller_address = request.controller_address();
+    if (request.has_pull_receive()) {
+      session_options.controller_address =
+          request.pull_receive().controller_address();
+    }
   } else {
     session_options.host_buffer_owner = host_staging_;
     session_options.data_ready_future_provider =
@@ -639,9 +782,7 @@ absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
   }
   struct WaiterGuard {
     std::atomic<size_t>* active_waiters;
-    ~WaiterGuard() {
-      active_waiters->fetch_sub(1, std::memory_order_acq_rel);
-    }
+    ~WaiterGuard() { active_waiters->fetch_sub(1, std::memory_order_acq_rel); }
   } waiter_guard{&active_waiters_};
 
   struct WaitState {
@@ -689,10 +830,8 @@ absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
       effective_deadline = rpc_deadline;
       timeout_source = TimeoutSource::kRpcDeadline;
     }
-    if (timeout_ms > 0 &&
-        absl::Milliseconds(timeout_ms) <= kMaxWaitDuration) {
-      const absl::Time request_deadline =
-          now + absl::Milliseconds(timeout_ms);
+    if (timeout_ms > 0 && absl::Milliseconds(timeout_ms) <= kMaxWaitDuration) {
+      const absl::Time request_deadline = now + absl::Milliseconds(timeout_ms);
       if (request_deadline <= effective_deadline) {
         effective_deadline = request_deadline;
         timeout_source = TimeoutSource::kRequestTimeout;
@@ -707,18 +846,18 @@ absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
   // cannot deadlock with a concurrent Shutdown() running the cancel callback.
   if (!completed) {
     if (timeout_source == TimeoutSource::kRpcDeadline) {
-      return absl::DeadlineExceededError(absl::StrCat(
-          "Timed out waiting for weight transfer uuid=", uuid,
-          " (RPC deadline exceeded)"));
+      return absl::DeadlineExceededError(
+          absl::StrCat("Timed out waiting for weight transfer uuid=", uuid,
+                       " (RPC deadline exceeded)"));
     }
     if (timeout_source == TimeoutSource::kMaxDuration) {
-      return absl::DeadlineExceededError(absl::StrCat(
-          "Timed out waiting for weight transfer uuid=", uuid,
-          " (max wait duration exceeded)"));
+      return absl::DeadlineExceededError(
+          absl::StrCat("Timed out waiting for weight transfer uuid=", uuid,
+                       " (max wait duration exceeded)"));
     }
-    return absl::DeadlineExceededError(absl::StrCat(
-        "Timed out waiting for weight transfer uuid=", uuid, " after ",
-        timeout_ms, "ms"));
+    return absl::DeadlineExceededError(
+        absl::StrCat("Timed out waiting for weight transfer uuid=", uuid,
+                     " after ", timeout_ms, "ms"));
   }
   return result;
 }

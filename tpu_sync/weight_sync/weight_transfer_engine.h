@@ -34,6 +34,7 @@
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
@@ -108,6 +109,15 @@ class WeightTransferEngine {
   // has been shut down.
   absl::Status RegisterTransferPlan(
       uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
+
+  // Registers an immutable V2 per-host transfer |host_plan| under |plan_id| in
+  // the engine's local TransferPlanCache so this engine can use it directly and
+  // serve it to remote peers via FetchTransferPlanRequest.
+  // Returns InvalidArgumentError if |host_plan| is invalid, AlreadyExistsError
+  // if |plan_id| is already registered, or FailedPreconditionError if the
+  // engine has been shut down.
+  absl::Status RegisterHostTransferPlan(
+      uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan);
 
   // Starts the data transport server and the control-plane server, returning
   // their bound ports.

@@ -37,6 +37,7 @@
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/parallel_dispatcher.h"
@@ -74,21 +75,6 @@ std::string FormatEndpoint(absl::string_view host, int port) {
     return absl::StrCat("[", host, "]:", port);
   }
   return absl::StrCat(host, ":", port);
-}
-
-absl::string_view ModeLabel(::tpu_sync::proto::WeightTransferMode mode) {
-  switch (mode) {
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_SEND:
-      return "PULL_SEND";
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE:
-      return "PULL_RECEIVE";
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND:
-      return "PUSH_SEND";
-    case ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE:
-      return "PUSH_RECEIVE";
-    default:
-      return "UNSPECIFIED";
-  }
 }
 
 int64_t DurationToRequestTimeoutMs(absl::Duration duration) {
@@ -173,18 +159,25 @@ void EnqueueStartTransferRequests(ParallelDispatcher& dispatcher,
                                   ControlPipeClient* absl_nonnull client,
                                   absl::Span<const absl::string_view> endpoints,
                                   uint64_t uuid, uint64_t plan_id,
-                                  ::tpu_sync::proto::WeightTransferMode mode,
+                                  bool is_pull_send,
                                   absl::string_view controller_address,
                                   absl::Time deadline,
                                   std::vector<tsl::Future<void>>& futures) {
   ::tpu_sync::proto::StartWeightTransferRequest base_req;
   base_req.set_uuid(uuid);
   base_req.set_plan_id(plan_id);
-  base_req.set_mode(mode);
-  base_req.set_controller_address(std::string(controller_address));
-  EnqueueWorkerRequests(dispatcher, client, endpoints, base_req,
-                        absl::StrCat("StartTransfer (", ModeLabel(mode), ")"),
-                        uuid, deadline, futures);
+  if (is_pull_send) {
+    base_req.mutable_pull_send()->set_controller_address(
+        std::string(controller_address));
+  } else {
+    base_req.mutable_pull_receive()->set_controller_address(
+        std::string(controller_address));
+  }
+  EnqueueWorkerRequests(
+      dispatcher, client, endpoints, base_req,
+      absl::StrCat("StartTransfer (",
+                   is_pull_send ? "PULL_SEND" : "PULL_RECEIVE", ")"),
+      uuid, deadline, futures);
 }
 
 }  // namespace
@@ -245,6 +238,11 @@ absl::Status WeightTransferManager::RegisterTransferPlan(
   return engine_->RegisterTransferPlan(plan_id, std::move(plan));
 }
 
+absl::Status WeightTransferManager::RegisterHostTransferPlan(
+    uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
+  return engine_->RegisterHostTransferPlan(plan_id, std::move(host_plan));
+}
+
 tsl::Future<void> WeightTransferManager::StartTransfer(
     const JobEntity& src, absl::Span<const JobEntity> dsts, uint64_t uuid,
     uint64_t plan_id, absl::Duration timeout) {
@@ -285,14 +283,12 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
 
   std::vector<tsl::Future<void>> futures;
   futures.reserve(src_endpoints.size() + dst_endpoints.size());
-  EnqueueStartTransferRequests(
-      dispatcher_, client, src_endpoints, uuid, plan_id,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_SEND, controller_address,
-      deadline, futures);
-  EnqueueStartTransferRequests(
-      dispatcher_, client, dst_endpoints, uuid, plan_id,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE, controller_address,
-      deadline, futures);
+  EnqueueStartTransferRequests(dispatcher_, client, src_endpoints, uuid,
+                               plan_id, /*is_pull_send=*/true,
+                               controller_address, deadline, futures);
+  EnqueueStartTransferRequests(dispatcher_, client, dst_endpoints, uuid,
+                               plan_id, /*is_pull_send=*/false,
+                               controller_address, deadline, futures);
   return tsl::JoinFutures(futures);
 }
 

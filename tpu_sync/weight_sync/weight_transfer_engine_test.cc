@@ -40,6 +40,7 @@
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
@@ -345,7 +346,7 @@ TEST(WeightTransferEngineTest, PlanFetchErrorsAreNotCached) {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     EXPECT_THAT(client->Call(LocalAddress(ports.control_port), req),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          HasSubstr("transfer_plan_holder")));
@@ -385,7 +386,7 @@ TEST(WeightTransferEngineTest, PlanFetchErrorsAreNotCached) {
   ::tpu_sync::proto::StartWeightTransferRequest req;
   req.set_uuid(1);
   req.set_plan_id(7);
-  req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+  req.mutable_push_receive();
 
   EXPECT_THAT(client->Call(control_addr, req),
               StatusIs(absl::StatusCode::kInvalidArgument));
@@ -420,7 +421,7 @@ TEST(WeightTransferEngineTest, ShutdownUnblocksActivePushSendWaitingOnStaging) {
   ::tpu_sync::proto::StartWeightTransferRequest req;
   req.set_uuid(55);
   req.set_plan_id(1);
-  req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  req.mutable_push_send();
   ABSL_ASSERT_OK(client->Call(LocalAddress(ports.control_port), req));
   tsl::Future<> done_future =
       WeightTransferEngineTestPeer::GetTransferDoneFuture(*engine, 55);
@@ -517,7 +518,7 @@ TEST(WeightTransferEngineTest, StartTransferSelectsRequestedBundleSubset) {
   ::tpu_sync::proto::StartWeightTransferRequest recv_req;
   recv_req.set_uuid(303);
   recv_req.set_plan_id(9);
-  recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+  recv_req.mutable_push_receive();
   recv_req.add_bundle_ids(1);
   ABSL_ASSERT_OK(
       coordinator->Call(LocalAddress(recv_ports.control_port), recv_req));
@@ -528,7 +529,7 @@ TEST(WeightTransferEngineTest, StartTransferSelectsRequestedBundleSubset) {
   ::tpu_sync::proto::StartWeightTransferRequest send_req;
   send_req.set_uuid(303);
   send_req.set_plan_id(9);
-  send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  send_req.mutable_push_send();
   send_req.add_bundle_ids(1);
   ABSL_ASSERT_OK(
       coordinator->Call(LocalAddress(send_ports.control_port), send_req));
@@ -577,7 +578,7 @@ TEST(WeightTransferEngineTest, PlanFetchRunsWithoutHoldingEngineLock) {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(77);
     req.set_plan_id(1);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     rpc_resp = client->Call(LocalAddress(ports.control_port), req);
   });
 
@@ -625,7 +626,7 @@ TEST(WeightTransferEngineTest,
     ::tpu_sync::proto::StartWeightTransferRequest send_req;
     send_req.set_uuid(101);
     send_req.set_plan_id(1);
-    send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+    send_req.mutable_push_send();
     ABSL_ASSERT_OK(client->Call(control_addr, send_req));
     tsl::Future<> send_done =
         WeightTransferEngineTestPeer::GetTransferDoneFuture(*engine, 101);
@@ -635,7 +636,7 @@ TEST(WeightTransferEngineTest,
     ::tpu_sync::proto::StartWeightTransferRequest recv_req;
     recv_req.set_uuid(101);
     recv_req.set_plan_id(2);
-    recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    recv_req.mutable_push_receive();
     EXPECT_THAT(client->Call(control_addr, recv_req),
                 StatusIs(absl::StatusCode::kFailedPrecondition));
     EXPECT_EQ(store->uuid(), std::nullopt);
@@ -664,7 +665,7 @@ TEST(WeightTransferEngineTest,
     ::tpu_sync::proto::StartWeightTransferRequest recv_req;
     recv_req.set_uuid(201);
     recv_req.set_plan_id(2);
-    recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    recv_req.mutable_push_receive();
     ABSL_ASSERT_OK(client->Call(control_addr, recv_req));
     ABSL_EXPECT_OK(
         WeightTransferEngineTestPeer::GetTransferDoneFuture(*engine, 201)
@@ -675,7 +676,7 @@ TEST(WeightTransferEngineTest,
     ::tpu_sync::proto::StartWeightTransferRequest stale_send_req;
     stale_send_req.set_uuid(202);
     stale_send_req.set_plan_id(1);
-    stale_send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+    stale_send_req.mutable_push_send();
     EXPECT_THAT(
         client->Call(control_addr, stale_send_req),
         StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("uuid=201")));
@@ -685,7 +686,7 @@ TEST(WeightTransferEngineTest,
     ::tpu_sync::proto::StartWeightTransferRequest relay_send_req;
     relay_send_req.set_uuid(201);
     relay_send_req.set_plan_id(1);
-    relay_send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+    relay_send_req.mutable_push_send();
     ABSL_ASSERT_OK(client->Call(control_addr, relay_send_req));
     tsl::Future<> send_done =
         WeightTransferEngineTestPeer::GetTransferDoneFuture(*engine, 201);
@@ -732,7 +733,7 @@ TEST(WeightTransferEngineTest,
     ::tpu_sync::proto::StartWeightTransferRequest quick_req;
     quick_req.set_uuid(kFirstUuid + i);
     quick_req.set_plan_id(2);
-    quick_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+    quick_req.mutable_push_send();
     ABSL_ASSERT_OK(client->Call(control_addr, quick_req));
     ABSL_ASSERT_OK(WeightTransferEngineTestPeer::GetTransferDoneFuture(
                        *engine, kFirstUuid + i)
@@ -746,13 +747,13 @@ TEST(WeightTransferEngineTest,
   ::tpu_sync::proto::StartWeightTransferRequest active_req;
   active_req.set_uuid(active_uuid);
   active_req.set_plan_id(1);
-  active_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  active_req.mutable_push_send();
   ABSL_ASSERT_OK(client->Call(control_addr, active_req));
 
   ::tpu_sync::proto::StartWeightTransferRequest quick_sibling_req;
   quick_sibling_req.set_uuid(active_uuid);
   quick_sibling_req.set_plan_id(2);
-  quick_sibling_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  quick_sibling_req.mutable_push_send();
   ABSL_ASSERT_OK(client->Call(control_addr, quick_sibling_req));
 
   tsl::Future<> evicted_done =
@@ -773,7 +774,7 @@ TEST(WeightTransferEngineTest,
   ::tpu_sync::proto::StartWeightTransferRequest recv_req;
   recv_req.set_uuid(active_uuid);
   recv_req.set_plan_id(2);
-  recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+  recv_req.mutable_push_receive();
   EXPECT_THAT(client->Call(control_addr, recv_req),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 
@@ -911,7 +912,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(0);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
@@ -920,7 +921,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_uuid(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) +
                  1);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
@@ -933,22 +934,21 @@ TEST_P(WeightTransferEngineControlPipeTest,
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
-    req.set_mode(static_cast<::tpu_sync::proto::WeightTransferMode>(99));
+    req.mutable_pull_send()->set_controller_address(std::string(1025, 'a'));
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE);
-    req.set_controller_address(std::string(1025, 'a'));
+    req.mutable_pull_receive()->set_controller_address(std::string(1025, 'a'));
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PULL_RECEIVE);
+    req.mutable_pull_receive();
     req.set_timeout_ms(-5);
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
@@ -957,7 +957,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(42);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kNotFound));
   }
@@ -965,7 +965,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     req.add_bundle_ids(99);
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kNotFound));
@@ -975,7 +975,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     req.add_bundle_ids(0);
     req.add_bundle_ids(0);
     EXPECT_THAT(
@@ -987,7 +987,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     req.add_bundle_ids(0);
     req.add_bundle_ids(1);
     req.add_bundle_ids(2);
@@ -1000,7 +1000,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(7);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     for (uint64_t i = 0; i < 65537; ++i) {
       req.add_bundle_ids(i);
     }
@@ -1064,7 +1064,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
   ::tpu_sync::proto::StartWeightTransferRequest recv_req;
   recv_req.set_uuid(101);
   recv_req.set_plan_id(7);
-  recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+  recv_req.mutable_push_receive();
   recv_req.set_timeout_ms(10000);
   ABSL_ASSERT_OK(
       coordinator->Call(LocalAddress(recv_ports.control_port), recv_req));
@@ -1083,7 +1083,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
   ::tpu_sync::proto::StartWeightTransferRequest send_req;
   send_req.set_uuid(101);
   send_req.set_plan_id(7);
-  send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  send_req.mutable_push_send();
   send_req.set_timeout_ms(10000);
   ABSL_ASSERT_OK(
       coordinator->Call(LocalAddress(send_ports.control_port), send_req));
@@ -1264,7 +1264,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(100);
     req.set_plan_id(999);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     EXPECT_THAT(client->Call(engine_addr, req),
                 StatusIs(absl::StatusCode::kNotFound));
     EXPECT_EQ(fetch_calls.load(std::memory_order_relaxed), 1);
@@ -1275,7 +1275,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(101);
     req.set_plan_id(55);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     req.set_timeout_ms(10000);
     ABSL_ASSERT_OK(client->Call(engine_addr, req));
     ABSL_EXPECT_OK(
@@ -1289,7 +1289,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(102);
     req.set_plan_id(55);
-    req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+    req.mutable_push_receive();
     req.set_timeout_ms(10000);
     ABSL_ASSERT_OK(client->Call(engine_addr, req));
     ABSL_EXPECT_OK(
@@ -1392,14 +1392,14 @@ TEST_P(WeightTransferEngineControlPipeTest, RegisterAndFetchTransferPlan) {
   ::tpu_sync::proto::StartWeightTransferRequest recv_req;
   recv_req.set_uuid(501);
   recv_req.set_plan_id(kRecvPlanId);
-  recv_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE);
+  recv_req.mutable_push_receive();
   recv_req.set_timeout_ms(10000);
   ABSL_ASSERT_OK(client->Call(recv_ctrl, recv_req));
 
   ::tpu_sync::proto::StartWeightTransferRequest send_req;
   send_req.set_uuid(501);
   send_req.set_plan_id(kSendPlanId);
-  send_req.set_mode(::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND);
+  send_req.mutable_push_send();
   send_req.set_timeout_ms(10000);
   ABSL_ASSERT_OK(client->Call(holder_ctrl, send_req));
 
@@ -1417,6 +1417,259 @@ TEST_P(WeightTransferEngineControlPipeTest, RegisterAndFetchTransferPlan) {
   receiver->Shutdown();
   holder->Shutdown();
   EXPECT_THAT(holder->RegisterTransferPlan(/*plan_id=*/99, MakeTestPlan(99)),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+::tpu_sync::proto::HostTransferPlan MakeV2TestHostPlan(
+    ::tpu_sync::proto::PlanRole role, int32_t host_id, int32_t dst_host = 0,
+    int32_t dst_slot = 0) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(host_id);
+  ::tpu_sync::proto::TensorTransferPlan* t0 = plan.add_tensors();
+  t0->set_tensor_index(0);
+  t0->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+  ::tpu_sync::proto::CopyOp* op = t0->add_ops();
+  op->set_src_host(role == ::tpu_sync::proto::PLAN_ROLE_SEND ? host_id : 0);
+  op->set_src_local_shard_idx(0);
+  ::tpu_sync::proto::DstTarget* target = op->add_dst_targets();
+  target->set_host(role == ::tpu_sync::proto::PLAN_ROLE_RECV ? host_id
+                                                             : dst_host);
+  target->add_local_shard_indices(dst_slot);
+  op->mutable_desc()->set_run_bytes(32);
+
+  ::tpu_sync::proto::TransferBundle* b10 = plan.add_bundles();
+  b10->set_bundle_id(10);
+  b10->add_tensor_indices(0);
+  return plan;
+}
+
+TEST(WeightTransferEngineTest, RegisterHostTransferPlanAndV2StartRouting) {
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
+                       HostStagingStore::CreateAllocated({64}, 1));
+  const ControlPipeConfig ctrl_config =
+      MakeControlConfig(ControlPipeBackendType::kGrpc);
+  std::unique_ptr<ControlPipeClient> client =
+      CreateControlPipeClient(ctrl_config);
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> engine,
+                       WeightTransferEngine::Create(
+                           store, WeightTransferEngine::Options{
+                                      .control_pipe_config = ctrl_config,
+                                  }));
+
+  // RegisterHostTransferPlan rejects invalid role and negative host_id.
+  ::tpu_sync::proto::HostTransferPlan invalid_plan;
+  invalid_plan.set_host_id(1);
+  EXPECT_THAT(engine->RegisterHostTransferPlan(10, invalid_plan),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("role")));
+  EXPECT_THAT(engine->RegisterHostTransferPlan(
+                  10, MakeV2TestHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                         /*host_id=*/-1)),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("host_id >= 0")));
+
+  // Register valid SEND (plan_id=10), RECV (plan_id=11), and legacy
+  // (plan_id=12) plans.
+  ABSL_ASSERT_OK(engine->RegisterHostTransferPlan(
+      10, MakeV2TestHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, /*host_id=*/1,
+                             /*dst_host=*/0, /*dst_slot=*/1)));
+  EXPECT_THAT(engine->RegisterHostTransferPlan(
+                  10, MakeV2TestHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1)),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+  ABSL_ASSERT_OK(engine->RegisterHostTransferPlan(
+      11,
+      MakeV2TestHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, /*host_id=*/1)));
+  {
+    auto legacy_plan = std::make_shared<CompiledTransferPlan>();
+    legacy_plan->plan_id = 12;
+    legacy_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
+    ABSL_ASSERT_OK(engine->RegisterTransferPlan(12, std::move(legacy_plan)));
+  }
+
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+  const std::string ctrl_addr = LocalAddress(ports.control_port);
+
+  // Malformed push_send.dst_jobs entries are rejected.
+  {
+    auto make_push_req = []() {
+      ::tpu_sync::proto::StartWeightTransferRequest req;
+      req.set_uuid(1);
+      req.set_plan_id(10);
+      req.mutable_push_send();
+      return req;
+    };
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      auto* d = j->add_workers()->add_devices();
+      d->set_device_id(0);
+      d->add_data_endpoints("127.0.0.1:9000");
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("job_id")));
+    }
+    {
+      auto req = make_push_req();
+      req.mutable_push_send()->add_dst_jobs()->set_job_id(
+          std::string(1025, 'r'));
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("job_id")));
+    }
+    {
+      auto req = make_push_req();
+      for (int i = 0; i < 2; ++i) {
+        auto* j = req.mutable_push_send()->add_dst_jobs();
+        j->set_job_id("dup-sampler");
+        auto* d = j->add_workers()->add_devices();
+        d->set_device_id(0);
+        d->add_data_endpoints("127.0.0.1:9000");
+      }
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("duplicate job_id")));
+    }
+    {
+      auto req = make_push_req();
+      req.mutable_push_send()->add_dst_jobs()->set_job_id("sampler-0");
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("workers must not be empty")));
+    }
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      j->set_job_id("sampler-0");
+      auto* w = j->add_workers();
+      w->set_control_endpoint(std::string(1025, 'c'));
+      auto* d = w->add_devices();
+      d->set_device_id(0);
+      d->add_data_endpoints("127.0.0.1:9000");
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("control_endpoint")));
+    }
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      j->set_job_id("sampler-0");
+      j->add_workers();
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("devices must not be empty")));
+    }
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      j->set_job_id("sampler-0");
+      auto* d = j->add_workers()->add_devices();
+      d->set_device_id(-1);
+      d->add_data_endpoints("127.0.0.1:9000");
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("device_id")));
+    }
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      j->set_job_id("sampler-0");
+      auto* d = j->add_workers()->add_devices();
+      d->set_device_id(0);
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("data_endpoints must not be empty")));
+    }
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      j->set_job_id("sampler-0");
+      auto* d = j->add_workers()->add_devices();
+      d->set_device_id(0);
+      d->add_data_endpoints("");
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("must be non-empty")));
+    }
+    {
+      auto req = make_push_req();
+      auto* j = req.mutable_push_send()->add_dst_jobs();
+      j->set_job_id("sampler-0");
+      auto* d = j->add_workers()->add_devices();
+      d->set_device_id(0);
+      d->add_data_endpoints(std::string(1025, 'e'));
+      EXPECT_THAT(client->Call(ctrl_addr, req),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("at most")));
+    }
+  }
+
+  // Legacy bundle_specs plans reject non-empty push_send.dst_jobs.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(12);
+    auto* j = req.mutable_push_send()->add_dst_jobs();
+    j->set_job_id("sampler-0");
+    auto* d = j->add_workers()->add_devices();
+    d->set_device_id(0);
+    d->add_data_endpoints("127.0.0.1:9000");
+    EXPECT_THAT(client->Call(ctrl_addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("legacy bundle_specs")));
+  }
+
+  // HostTransferPlan role mismatch against request transfer_config is rejected.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(10);
+    req.mutable_push_receive();
+    EXPECT_THAT(
+        client->Call(ctrl_addr, req),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("PLAN_ROLE")));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(11);
+    req.mutable_push_send();
+    EXPECT_THAT(
+        client->Call(ctrl_addr, req),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("PLAN_ROLE")));
+  }
+
+  // V2 push_send reaches the V2 execution stub.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(10);
+    auto* job = req.mutable_push_send()->add_dst_jobs();
+    job->set_job_id("sampler-0");
+    auto* d = job->add_workers()->add_devices();
+    d->set_device_id(0);
+    d->add_data_endpoints("127.0.0.1:9000");
+    req.add_bundle_ids(10);
+    EXPECT_THAT(client->Call(ctrl_addr, req),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         HasSubstr("V2 HostTransferPlan")));
+  }
+
+  // V2 push_receive reaches the V2 execution stub.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(2);
+    req.set_plan_id(11);
+    req.mutable_push_receive();
+    req.add_bundle_ids(10);
+    EXPECT_THAT(client->Call(ctrl_addr, req),
+                StatusIs(absl::StatusCode::kUnimplemented,
+                         HasSubstr("V2 HostTransferPlan")));
+  }
+
+  engine->Shutdown();
+  EXPECT_THAT(engine->RegisterHostTransferPlan(
+                  13, MakeV2TestHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 

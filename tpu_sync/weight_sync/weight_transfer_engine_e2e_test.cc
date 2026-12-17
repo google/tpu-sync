@@ -45,6 +45,7 @@
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
+#include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
@@ -116,15 +117,26 @@ void CopyIntoBuffer(HostStagingStore& store, uint64_t buffer_id,
   std::copy(bytes.begin(), bytes.end(), dst.begin());
 }
 
-absl::Status CallStartTransfer(ControlPipeClient& client,
-                               const std::string& control_addr, uint64_t uuid,
-                               uint64_t plan_id,
-                               ::tpu_sync::proto::WeightTransferMode mode,
-                               int64_t timeout_ms) {
+absl::Status CallStartTransfer(
+    ControlPipeClient& client, const std::string& control_addr, uint64_t uuid,
+    uint64_t plan_id, WeightTransferSessionType mode, int64_t timeout_ms) {
   ::tpu_sync::proto::StartWeightTransferRequest req;
   req.set_uuid(uuid);
   req.set_plan_id(plan_id);
-  req.set_mode(mode);
+  switch (mode) {
+    case WeightTransferSessionType::kPushSend:
+      req.mutable_push_send();
+      break;
+    case WeightTransferSessionType::kPullSend:
+      req.mutable_pull_send();
+      break;
+    case WeightTransferSessionType::kPushReceive:
+      req.mutable_push_receive();
+      break;
+    case WeightTransferSessionType::kPullReceive:
+      req.mutable_pull_receive();
+      break;
+  }
   req.set_timeout_ms(timeout_ms);
   return client.Call(control_addr, req).status();
 }
@@ -362,15 +374,15 @@ TEST_P(WeightTransferEngineE2ETest,
   // concurrent blocking WaitWeightTransfer RPCs before layers are staged.
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_a_ctrl, /*uuid=*/1, kPlanId,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_b_ctrl, /*uuid=*/1, kPlanId,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/1, kPlanId,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/15000));
 
   absl::Status wait_send_ep1;
@@ -444,15 +456,15 @@ TEST_P(WeightTransferEngineE2ETest,
 
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_a_ctrl, /*uuid=*/2, kPlanId,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_b_ctrl, /*uuid=*/2, kPlanId,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/2, kPlanId,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/15000));
 
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/2,
@@ -555,7 +567,7 @@ TEST_P(WeightTransferEngineE2ETest,
   // Wait timeout returns DEADLINE_EXCEEDED without cancelling the transfer.
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_ctrl, /*uuid=*/10, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/10000));
   EXPECT_THAT(CallWaitTransfer(*coordinator, sampler_ctrl, /*uuid=*/10,
                                /*timeout_ms=*/50),
@@ -566,7 +578,7 @@ TEST_P(WeightTransferEngineE2ETest,
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/10, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/10000));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/10,
                                   /*timeout_ms=*/10000));
@@ -582,7 +594,7 @@ TEST_P(WeightTransferEngineE2ETest,
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/20, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/10000));
   const absl::Status wait_err = CallWaitTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/20, /*timeout_ms=*/10000);
@@ -641,7 +653,7 @@ TEST_P(WeightTransferEngineE2ETest,
       CreateControlPipeClient(config);
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_ctrl, /*uuid=*/40, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/10000));
 
   // Unbounded request timeout_ms (0) is bounded by rpc_deadline.
@@ -688,7 +700,7 @@ TEST_P(WeightTransferEngineE2ETest,
     const std::string bounded_ctrl = LocalAddress(bounded_ports.control_port);
     ABSL_ASSERT_OK(CallStartTransfer(
         *coordinator, bounded_ctrl, /*uuid=*/41,
-        /*plan_id=*/1, ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+        /*plan_id=*/1, WeightTransferSessionType::kPushReceive,
         /*timeout_ms=*/10000));
     EXPECT_THAT(
         CallWaitTransfer(*coordinator, bounded_ctrl, /*uuid=*/41,
@@ -717,7 +729,7 @@ TEST_P(WeightTransferEngineE2ETest,
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/40, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/10000));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/40,
                                   /*timeout_ms=*/10000));
@@ -779,7 +791,7 @@ TEST_P(WeightTransferEngineE2ETest,
       CreateControlPipeClient(config);
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_ctrl, /*uuid=*/42, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/10000));
 
   absl::Status first_wait_status;
@@ -808,7 +820,7 @@ TEST_P(WeightTransferEngineE2ETest,
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/42, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/10000));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/42,
                                   /*timeout_ms=*/10000));
@@ -819,7 +831,7 @@ TEST_P(WeightTransferEngineE2ETest,
   // Once the slot is released, a new blocking WaitWeightTransfer is accepted.
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, sampler_ctrl, /*uuid=*/43, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/10000));
   EXPECT_THAT(CallWaitTransfer(*coordinator, sampler_ctrl, /*uuid=*/43,
                                /*timeout_ms=*/50),
@@ -856,7 +868,7 @@ TEST_P(WeightTransferEngineE2ETest,
       CreateControlPipeClient(config);
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/30, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/0));
   tsl::Future<> done_future =
       WeightTransferEngineTestPeer::GetTransferDoneFuture(*trainer,
@@ -976,19 +988,19 @@ TEST_P(WeightTransferEngineE2ETest,
   constexpr uint64_t kRelayUuid = 77;
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, leaf_ctrl, kRelayUuid, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, relay_ctrl, kRelayUuid, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_RECEIVE,
+      WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, relay_ctrl, kRelayUuid, /*plan_id=*/2,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/15000));
   ABSL_ASSERT_OK(CallStartTransfer(
       *coordinator, trainer_ctrl, kRelayUuid, /*plan_id=*/1,
-      ::tpu_sync::proto::WEIGHT_TRANSFER_MODE_PUSH_SEND,
+      WeightTransferSessionType::kPushSend,
       /*timeout_ms=*/15000));
 
   absl::Status wait_relay;

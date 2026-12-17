@@ -29,9 +29,11 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/time.h"
+#include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
@@ -260,6 +262,193 @@ TEST(TransferPlanCacheTest,
   EXPECT_EQ(attempt, 4);
 
   (*pipe)->server()->Stop();
+}
+
+::tpu_sync::proto::HostTransferPlan MakeV2HostPlan(
+    ::tpu_sync::proto::PlanRole role, int32_t host_id, int32_t tensor_index) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(host_id);
+  ::tpu_sync::proto::TensorTransferPlan* tensor = plan.add_tensors();
+  tensor->set_tensor_index(tensor_index);
+  tensor->set_staging_format(
+      ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+  ::tpu_sync::proto::CopyOp* op = tensor->add_ops();
+  op->set_src_host(role == ::tpu_sync::proto::PLAN_ROLE_SEND ? host_id : 0);
+  op->set_src_local_shard_idx(0);
+  ::tpu_sync::proto::DstTarget* target = op->add_dst_targets();
+  target->set_host(role == ::tpu_sync::proto::PLAN_ROLE_RECV ? host_id : 0);
+  target->add_local_shard_indices(0);
+  op->mutable_desc()->set_run_bytes(16);
+  return plan;
+}
+
+TEST(TransferPlanCacheTest, PutHostPlanStoresAndGetsByPlanId) {
+  TransferPlanCache cache;
+
+  // Store legacy, SEND host 0, SEND host 1, and RECV host 0 under distinct
+  // plan_ids.
+  std::shared_ptr<const CompiledTransferPlan> legacy = MakePlan(70, {0});
+  ABSL_ASSERT_OK(cache.Put(70, legacy));
+  ABSL_ASSERT_OK(cache.PutHostPlan(
+      71, MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 10)));
+  ABSL_ASSERT_OK(cache.PutHostPlan(
+      72, MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1, 11)));
+  ABSL_ASSERT_OK(cache.PutHostPlan(
+      73, MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0, 12)));
+
+  // Duplicate plan_id fails with AlreadyExists (across both legacy and V2).
+  EXPECT_THAT(
+      cache.PutHostPlan(
+          70, MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 10)),
+      StatusIs(absl::StatusCode::kAlreadyExists, HasSubstr("plan_id=70")));
+  EXPECT_THAT(
+      cache.PutHostPlan(
+          71, MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 10)),
+      StatusIs(absl::StatusCode::kAlreadyExists, HasSubstr("plan_id=71")));
+
+  EXPECT_THAT(cache.Get(70), IsOkAndHolds(legacy));
+  EXPECT_FALSE(legacy->is_v2());
+
+  TF_ASSERT_OK_AND_ASSIGN(auto got_send0, cache.Get(71));
+  TF_ASSERT_OK_AND_ASSIGN(auto got_send1, cache.Get(72));
+  TF_ASSERT_OK_AND_ASSIGN(auto got_recv0, cache.Get(73));
+  EXPECT_TRUE(got_send0->is_v2());
+  EXPECT_EQ(got_send0->host_plan->tensors(0).tensor_index(), 10);
+  EXPECT_EQ(got_send1->host_plan->tensors(0).tensor_index(), 11);
+  EXPECT_EQ(got_recv0->host_plan->tensors(0).tensor_index(), 12);
+  EXPECT_THAT(cache.Get(74), StatusIs(absl::StatusCode::kNotFound));
+}
+
+TEST(TransferPlanCacheTest, RejectsInvalidV2Plans) {
+  TransferPlanCache cache;
+
+  // CompiledTransferPlan cannot combine bundle_specs and host_plan.
+  {
+    auto mixed = std::make_shared<CompiledTransferPlan>();
+    mixed->plan_id = 1;
+    mixed->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
+    mixed->host_plan = MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0);
+    EXPECT_THAT(cache.Put(1, mixed),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("bundle_specs")));
+  }
+
+  // Invalid HostTransferPlan role or negative host_id rejected by PutHostPlan.
+  ::tpu_sync::proto::HostTransferPlan invalid_host_plan;
+  invalid_host_plan.set_role(::tpu_sync::proto::PLAN_ROLE_UNSPECIFIED);
+  EXPECT_THAT(cache.PutHostPlan(1, invalid_host_plan),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("role")));
+  invalid_host_plan.set_role(static_cast<::tpu_sync::proto::PlanRole>(99));
+  EXPECT_THAT(cache.PutHostPlan(1, invalid_host_plan),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("role")));
+  invalid_host_plan.set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  invalid_host_plan.set_host_id(-1);
+  EXPECT_THAT(
+      cache.PutHostPlan(1, invalid_host_plan),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("host_id >= 0")));
+}
+
+TEST(TransferPlanCacheTest,
+     GetOrComputeV2FetchesConcurrentMissesAndValidatesResponses) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> pipe,
+                       CreateGrpcControlPipe());
+
+  std::atomic<int> rpc_calls{0};
+  pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::FetchTransferPlanRequest>(
+          [&rpc_calls](const ControlContext& /*ctx*/,
+                       const ::tpu_sync::proto::FetchTransferPlanRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::FetchTransferPlanResponse> {
+            rpc_calls.fetch_add(1, std::memory_order_relaxed);
+            ::tpu_sync::proto::FetchTransferPlanResponse resp;
+            resp.set_plan_id(req.plan_id());
+            if (req.plan_id() == 100) {
+              *resp.mutable_host_plan() =
+                  MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 10);
+              return resp;
+            }
+            if (req.plan_id() == 101) {
+              *resp.mutable_host_plan() =
+                  MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 1, 20);
+              return resp;
+            }
+            if (req.plan_id() == 201) {
+              // Invalid: sets both bundle_specs and host_plan.
+              resp.add_bundle_specs()->set_bundle_id(0);
+              *resp.mutable_host_plan() =
+                  MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0);
+              return resp;
+            }
+            if (req.plan_id() == 202) {
+              // Invalid: unspecified role on host_plan.
+              resp.mutable_host_plan()->set_role(
+                  ::tpu_sync::proto::PLAN_ROLE_UNSPECIFIED);
+              return resp;
+            }
+            if (req.plan_id() == 203) {
+              // Invalid: negative host_id on host_plan.
+              *resp.mutable_host_plan() =
+                  MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, -1, 0);
+              return resp;
+            }
+            return absl::NotFoundError("unknown plan_id");
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int port, pipe->server()->Start(0));
+  TransferPlanCache cache(pipe.get(), absl::StrCat("127.0.0.1:", port));
+
+  // Concurrent misses for the same V2 plan_id converge on one cached plan.
+  constexpr int kNumThreads = 4;
+  std::vector<absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>>
+      results(kNumThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kNumThreads);
+  for (int i = 0; i < kNumThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      results[i] = cache.GetOrCompute(100, absl::ZeroDuration());
+    });
+  }
+  for (std::thread& t : threads) {
+    t.join();
+  }
+  const int calls_after_100 = rpc_calls.load(std::memory_order_relaxed);
+  EXPECT_GE(calls_after_100, 1);
+  ABSL_ASSERT_OK(results[0]);
+  const std::shared_ptr<const CompiledTransferPlan>& plan_100 = *results[0];
+  EXPECT_TRUE(plan_100->is_v2());
+  EXPECT_EQ(plan_100->host_plan->tensors(0).tensor_index(), 10);
+  for (int i = 1; i < kNumThreads; ++i) {
+    EXPECT_THAT(results[i], IsOkAndHolds(plan_100));
+  }
+  // Cache hit sends no extra RPC.
+  EXPECT_THAT(cache.GetOrCompute(100, absl::ZeroDuration()),
+              IsOkAndHolds(plan_100));
+  EXPECT_EQ(rpc_calls.load(std::memory_order_relaxed), calls_after_100);
+
+  // Distinct V2 plan_id fetches independently.
+  TF_ASSERT_OK_AND_ASSIGN(auto plan_101,
+                       cache.GetOrCompute(101, absl::ZeroDuration()));
+  EXPECT_TRUE(plan_101->is_v2());
+  EXPECT_EQ(plan_101->host_plan->role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
+  EXPECT_EQ(plan_101->host_plan->tensors(0).tensor_index(), 20);
+
+  // Invalid responses fail and are not cached.
+  EXPECT_THAT(cache.GetOrCompute(201, absl::ZeroDuration()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("both bundle_specs and host_plan")));
+  EXPECT_THAT(cache.Get(201), StatusIs(absl::StatusCode::kNotFound));
+
+  EXPECT_THAT(cache.GetOrCompute(202, absl::ZeroDuration()),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("role")));
+  EXPECT_THAT(cache.Get(202), StatusIs(absl::StatusCode::kNotFound));
+
+  EXPECT_THAT(
+      cache.GetOrCompute(203, absl::ZeroDuration()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("host_id >= 0")));
+  EXPECT_THAT(cache.Get(203), StatusIs(absl::StatusCode::kNotFound));
+
+  pipe->server()->Stop();
 }
 
 }  // namespace

@@ -97,6 +97,15 @@ ParseCompiledTransferPlan(absl::string_view serialized_plan) {
   }
   auto plan = std::make_shared<CompiledTransferPlan>();
   plan->plan_id = proto.plan_id();
+  if (proto.has_host_plan()) {
+    if (!proto.bundle_specs().empty()) {
+      return absl::InvalidArgumentError(
+          "FetchTransferPlanResponse cannot set both host_plan and "
+          "bundle_specs");
+    }
+    plan->host_plan = std::move(*proto.mutable_host_plan());
+    return plan;
+  }
   plan->bundle_specs.reserve(proto.bundle_specs_size());
   for (::tpu_sync::proto::WeightTransferSpecProto& spec_proto :
        *proto.mutable_bundle_specs()) {

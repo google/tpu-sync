@@ -16,31 +16,109 @@ syntax = "proto3";
 
 package tpu_sync.proto;
 
+import "tpu_sync/proto/transfer_plan.proto";
 import "tpu_sync/rpc/raiden_service.proto";
 
 // Control-plane messages for distributed weight transfers, dispatched over the
 // control pipe by full protobuf message name.
 
-// Transfer execution mode requested on a participant host.
-enum WeightTransferMode {
-  WEIGHT_TRANSFER_MODE_UNSPECIFIED = 0;
-  WEIGHT_TRANSFER_MODE_PUSH_SEND = 1;
-  WEIGHT_TRANSFER_MODE_PULL_SEND = 2;
-  WEIGHT_TRANSFER_MODE_PUSH_RECEIVE = 3;
-  WEIGHT_TRANSFER_MODE_PULL_RECEIVE = 4;
+// A single accelerator device (local shard) attached to a worker host, with
+// its data-plane endpoints ordered by NIC/NUMA affinity.
+// Mirrors tpu_raiden::weight_sync::JobEntity::Device.
+message DeviceEndpoint {
+  int64 device_id = 1;
+  // Ordered data-plane endpoints ("host:port") reachable for this device,
+  // e.g. ordered by NIC/NUMA affinity for multi-NIC hosts.
+  repeated string data_endpoints = 2;
+}
+
+// One worker host belonging to a logical job.
+// Mirrors tpu_raiden::weight_sync::JobEntity::Worker.
+message WorkerEndpoint {
+  // Optional control-plane RPC endpoint ("host:port") for this worker host.
+  string control_endpoint = 1;
+  // Devices attached to this worker, in host-local shard index order
+  // (index matches DstTarget.local_shard_indices).
+  repeated DeviceEndpoint devices = 2;
+}
+
+// Logical distributed job represented hierarchically as job -> worker hosts ->
+// devices (with NUMA/NIC-local data endpoints). Mirrors
+// tpu_raiden::weight_sync::JobEntity.
+//
+// Example (2-host job, 2 NUMA nodes / NICs per host):
+//   {
+//     job_id: "job-0",
+//     workers: [
+//       {
+//         control_endpoint: "10.10.0.10:50050",
+//         devices: [
+//           { device_id: 0, data_endpoints: ["10.10.0.10:50051"] },  // NUMA 0
+//           { device_id: 1, data_endpoints: ["10.20.0.10:50051"] }   // NUMA 1
+//         ]
+//       },
+//       {
+//         control_endpoint: "10.10.0.11:50050",
+//         devices: [
+//           { device_id: 2, data_endpoints: ["10.10.0.11:50051"] },  // NUMA 0
+//           { device_id: 3, data_endpoints: ["10.20.0.11:50051"] }   // NUMA 1
+//         ]
+//       }
+//     ]
+//   }
+message JobEntityProto {
+  // Unique non-empty identifier for the logical job (e.g. "job-0").
+  string job_id = 1;
+  // Participating worker hosts in host index order (0..H-1).
+  repeated WorkerEndpoint workers = 2;
+}
+
+// Mode-specific config for push-send execution on a source worker host.
+message PushSendConfig {
+  // Destination jobs to push weights to (for V2 HostTransferPlan fanout; must
+  // be empty for legacy bundle_specs plans).
+  // Transfer semantics:
+  //   1. Push weights to all listed destination jobs.
+  //   2. This host handles only local source shards and drops CopyOps whose
+  //      src_host != host_id.
+  //   3. Each destination job may contain multiple worker hosts
+  //      (workers[dst_host]); the sender resolves each CopyOp's
+  //      (dst_host, local_shard_indices[0]) via
+  //      dst_jobs[r].workers[dst_host].devices[local_shard_idx].data_endpoints.
+  repeated JobEntityProto dst_jobs = 1;
+}
+
+// Mode-specific config for pull-send execution on a source worker host.
+message PullSendConfig {
+  // Registry host control endpoint for publishing ready bundles.
+  string controller_address = 1;
+}
+
+// Mode-specific config for push-receive execution on a destination worker host.
+message PushReceiveConfig {}
+
+// Mode-specific config for pull-receive execution on a destination worker host.
+message PullReceiveConfig {
+  // Registry host control endpoint for querying available peers.
+  string controller_address = 1;
 }
 
 // Coordinator -> Trainer/Sampler: starts a weight transfer on the host engine.
 message StartWeightTransferRequest {
+  reserved 3, 4;
   uint64 uuid = 1;
   uint64 plan_id = 2;
-  WeightTransferMode mode = 3;
-  // Registry host control endpoint (used in pull mode).
-  string controller_address = 4;
   // Optional bundle subset for send/relay; empty selects all bundles in plan.
   repeated uint64 bundle_ids = 5;
   // Transfer deadline in milliseconds; 0 means no deadline.
   int64 timeout_ms = 6;
+  // Mode-specific transfer configuration; must be set.
+  oneof transfer_config {
+    PushSendConfig push_send = 7;
+    PullSendConfig pull_send = 8;
+    PushReceiveConfig push_receive = 9;
+    PullReceiveConfig pull_receive = 10;
+  }
 }
 
 message StartWeightTransferResponse {}
@@ -106,4 +184,6 @@ message FetchTransferPlanRequest {
 message FetchTransferPlanResponse {
   uint64 plan_id = 1;
   repeated WeightTransferSpecProto bundle_specs = 2;
+  // V2 per-host transfer plan; mutually exclusive with legacy bundle_specs.
+  HostTransferPlan host_plan = 3;
 }

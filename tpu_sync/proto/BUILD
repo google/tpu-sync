@@ -210,7 +210,10 @@ cc_grpc_library(
 proto_library(
     name = "weight_transfer_service_proto",
     srcs = ["weight_transfer_service.proto"],
-    deps = ["//tpu_sync/rpc:raiden_service_proto"],
+    deps = [
+        ":transfer_plan_proto",
+        "//tpu_sync/rpc:raiden_service_proto",
+    ],
 )
 
 cc_proto_library(

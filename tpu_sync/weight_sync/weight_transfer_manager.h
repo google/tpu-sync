@@ -30,6 +30,7 @@
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/platform/grpc_credential_factory.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/parallel_dispatcher.h"
 #include "tpu_sync/weight_sync/transfer_plan_cache.h"
@@ -85,13 +86,21 @@ class WeightTransferManager {
   absl::Status RegisterTransferPlan(
       uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
 
+  // Registers an immutable V2 per-host transfer |host_plan| under |plan_id| in
+  // the manager's TransferPlanCache so remote workers can fetch it via
+  // FetchTransferPlanRequest.
+  // Returns InvalidArgumentError on invalid |host_plan|, AlreadyExistsError if
+  // |plan_id| is already registered, or FailedPreconditionError if shut down.
+  absl::Status RegisterHostTransferPlan(
+      uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan);
+
   // Starts a pull-mode transfer |uuid| using |plan_id| from |src| to
   // destination jobs in |dsts| (using |timeout|, or the client's default
-  // timeout when ZeroDuration). Enqueues WEIGHT_TRANSFER_MODE_PULL_SEND to all
-  // workers in |src| and WEIGHT_TRANSFER_MODE_PULL_RECEIVE to all workers
-  // across |dsts| (with this manager's |controller_address()|) concurrently on
-  // the dispatcher pool and returns a joined future resolving once every
-  // worker RPC finishes.
+  // timeout when ZeroDuration). Enqueues StartWeightTransferRequest with
+  // pull_send to all workers in |src| and pull_receive to all workers across
+  // |dsts| (with this manager's |controller_address()|) concurrently on the
+  // dispatcher pool and returns a joined future resolving once every worker
+  // RPC finishes.
   tsl::Future<void> StartTransfer(const JobEntity& src,
                                   absl::Span<const JobEntity> dsts,
                                   uint64_t uuid, uint64_t plan_id,

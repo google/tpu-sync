@@ -221,7 +221,7 @@ NB_MODULE(_weight_transfer_manager, m) {
             std::vector<JobEntity> dsts = ParseJobEntities(dsts_obj);
             absl::Duration timeout = ValueOrThrow(ParseTimeout(timeout_s));
             nb::gil_scoped_release release;
-            ThrowIfError(self.InstallWeights(dsts, uuid, timeout));
+            ThrowIfError(self.InstallWeights(dsts, uuid, timeout).Await());
           },
           nb::arg("dsts"), nb::arg("uuid"), nb::arg("timeout_s"));
 }

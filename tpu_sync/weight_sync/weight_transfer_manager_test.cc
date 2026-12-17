@@ -81,12 +81,15 @@ class MockWorkerServer {
  public:
   using Handler = std::function<absl::Status(
       const ::tpu_sync::proto::StartWeightTransferRequest&)>;
+  using InstallHandler = std::function<absl::Status(
+      const ::tpu_sync::proto::InstallWeightsRequest&)>;
 
   static absl::StatusOr<std::unique_ptr<MockWorkerServer>> Create(
-      const ControlPipeConfig& config, Handler handler) {
+      const ControlPipeConfig& config, Handler handler,
+      InstallHandler install_handler = nullptr) {
     std::unique_ptr<ControlPipeServer> server = CreateControlPipeServer(config);
-    auto mock = std::unique_ptr<MockWorkerServer>(
-        new MockWorkerServer(std::move(server), std::move(handler)));
+    auto mock = std::unique_ptr<MockWorkerServer>(new MockWorkerServer(
+        std::move(server), std::move(handler), std::move(install_handler)));
     MockWorkerServer* raw = mock.get();
     mock->server_->dispatcher()
         .RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
@@ -98,11 +101,30 @@ class MockWorkerServer {
                 absl::MutexLock lock(raw->mu_);
                 raw->requests_.push_back(req);
               }
-              absl::Status status = raw->handler_(req);
-              if (!status.ok()) {
-                return status;
+              if (raw->handler_ != nullptr) {
+                absl::Status status = raw->handler_(req);
+                if (!status.ok()) {
+                  return status;
+                }
               }
               return ::tpu_sync::proto::StartWeightTransferResponse{};
+            });
+    mock->server_->dispatcher()
+        .RegisterHandler<::tpu_sync::proto::InstallWeightsRequest>(
+            [raw](const ControlContext& /*ctx*/,
+                  const ::tpu_sync::proto::InstallWeightsRequest& req)
+                -> absl::StatusOr<::tpu_sync::proto::InstallWeightsResponse> {
+              {
+                absl::MutexLock lock(raw->mu_);
+                raw->install_requests_.push_back(req);
+              }
+              if (raw->install_handler_ != nullptr) {
+                absl::Status status = raw->install_handler_(req);
+                if (!status.ok()) {
+                  return status;
+                }
+              }
+              return ::tpu_sync::proto::InstallWeightsResponse{};
             });
     absl::StatusOr<int> port = mock->server_->Start(0);
     if (!port.ok()) {
@@ -110,6 +132,11 @@ class MockWorkerServer {
     }
     mock->endpoint_ = absl::StrCat("127.0.0.1:", *port);
     return mock;
+  }
+
+  static absl::StatusOr<std::unique_ptr<MockWorkerServer>> CreateForInstall(
+      const ControlPipeConfig& config, InstallHandler install_handler) {
+    return Create(config, /*handler=*/nullptr, std::move(install_handler));
   }
 
   ~MockWorkerServer() {
@@ -125,15 +152,26 @@ class MockWorkerServer {
     return requests_;
   }
 
+  std::vector<::tpu_sync::proto::InstallWeightsRequest> install_requests()
+      const {
+    absl::MutexLock lock(mu_);
+    return install_requests_;
+  }
+
  private:
-  MockWorkerServer(std::unique_ptr<ControlPipeServer> server, Handler handler)
-      : server_(std::move(server)), handler_(std::move(handler)) {}
+  MockWorkerServer(std::unique_ptr<ControlPipeServer> server, Handler handler,
+                   InstallHandler install_handler)
+      : server_(std::move(server)),
+        handler_(std::move(handler)),
+        install_handler_(std::move(install_handler)) {}
 
   std::unique_ptr<ControlPipeServer> server_;
   Handler handler_;
+  InstallHandler install_handler_;
   std::string endpoint_;
   mutable absl::Mutex mu_;
   std::vector<::tpu_sync::proto::StartWeightTransferRequest> requests_;
+  std::vector<::tpu_sync::proto::InstallWeightsRequest> install_requests_;
 };
 
 ControlPipeConfig MakeControlConfig(ControlPipeBackendType backend) {
@@ -292,12 +330,15 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
                             }},
                         }}));
 
-  // StartTransfer requires Start() first.
+  // StartTransfer and InstallWeights require Start() first.
   EXPECT_THAT(manager
                   ->StartTransfer(src_job, {dst_job}, /*uuid=*/10,
                                   /*plan_id=*/1, absl::Seconds(1))
                   .Await(),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)).Await(),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
 
   // Plan validation before Start().
   EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/1, nullptr),
@@ -348,10 +389,33 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
           .Await(),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("timeout")));
 
-  // WaitTransfer and InstallWeights remain unimplemented stubs.
+  // InstallWeights argument validation.
+  EXPECT_THAT(
+      manager->InstallWeights(/*dsts=*/{}, /*uuid=*/10, absl::Seconds(1))
+          .Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("destination")));
+  EXPECT_THAT(
+      manager->InstallWeights({dst_job}, /*uuid=*/0, absl::Seconds(1)).Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("uuid")));
+  EXPECT_THAT(
+      manager
+          ->InstallWeights(
+              {dst_job},
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1,
+              absl::Seconds(1))
+          .Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("uuid")));
+  EXPECT_THAT(
+      manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(-1))
+          .Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("timeout")));
+  EXPECT_THAT(
+      manager->InstallWeights({dst_job}, /*uuid=*/10, absl::InfiniteDuration())
+          .Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("timeout")));
+
+  // WaitTransfer remains an unimplemented stub.
   EXPECT_THAT(manager->WaitTransfer({dst_job}, /*uuid=*/10, absl::Seconds(1)),
-              StatusIs(absl::StatusCode::kUnimplemented));
-  EXPECT_THAT(manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)),
               StatusIs(absl::StatusCode::kUnimplemented));
 
   // Shutdown is idempotent and rejects subsequent operations.
@@ -367,6 +431,9 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
                                   /*plan_id=*/1, absl::Seconds(1))
                   .Await(),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(
+      manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)).Await(),
+      StatusIs(absl::StatusCode::kFailedPrecondition));
 }
 
 class WeightTransferManagerControlPipeTest
@@ -699,6 +766,111 @@ TEST_P(WeightTransferManagerControlPipeTest,
                        HasSubstr(dst_fail->endpoint())));
   ASSERT_EQ(src_worker->requests().size(), 1);
   EXPECT_EQ(src_worker->requests()[0].timeout_ms(), 0);
+
+  manager->Shutdown();
+}
+
+TEST_P(WeightTransferManagerControlPipeTest,
+       InstallWeightsDispatchesInParallel) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferManager> manager,
+      WeightTransferManager::Create(
+          WeightTransferManager::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
+  EXPECT_THAT(port, Gt(0));
+
+  TimedBarrier all_workers_barrier(3);
+  auto install_handler =
+      [&](const ::tpu_sync::proto::InstallWeightsRequest& /*req*/)
+      -> absl::Status {
+    if (!all_workers_barrier.ArriveAndWait(absl::Seconds(5))) {
+      return absl::DeadlineExceededError(
+          "Destination workers were not dispatched concurrently");
+    }
+    return absl::OkStatus();
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst0_w0,
+      MockWorkerServer::CreateForInstall(ctrl_config, install_handler));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst0_w1,
+      MockWorkerServer::CreateForInstall(ctrl_config, install_handler));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst1_w0,
+      MockWorkerServer::CreateForInstall(ctrl_config, install_handler));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_0,
+      JobEntity::Create(
+          "sampler-0",
+          {
+              JobEntity::Worker{.control_endpoint = dst0_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = dst0_w1->endpoint()},
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_1,
+      JobEntity::Create(
+          "sampler-1",
+          {JobEntity::Worker{.control_endpoint = dst1_w0->endpoint()}}));
+
+  constexpr uint64_t kUuid = 55;
+  tsl::Future<void> future =
+      manager->InstallWeights({dst_job_0, dst_job_1}, kUuid, absl::Seconds(10));
+  ABSL_ASSERT_OK(future.Await());
+
+  for (const MockWorkerServer* dst_worker :
+       {dst0_w0.get(), dst0_w1.get(), dst1_w0.get()}) {
+    const auto reqs = dst_worker->install_requests();
+    ASSERT_EQ(reqs.size(), 1);
+    EXPECT_EQ(reqs[0].uuid(), kUuid);
+    EXPECT_GT(reqs[0].timeout_ms(), 0);
+  }
+
+  manager->Shutdown();
+}
+
+TEST_P(WeightTransferManagerControlPipeTest,
+       InstallWeightsPropagatesDestinationFailure) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferManager> manager,
+      WeightTransferManager::Create(
+          WeightTransferManager::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
+  EXPECT_THAT(port, Gt(0));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst_ok,
+      MockWorkerServer::CreateForInstall(
+          ctrl_config, [](const ::tpu_sync::proto::InstallWeightsRequest&) {
+            return absl::OkStatus();
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst_fail,
+      MockWorkerServer::CreateForInstall(
+          ctrl_config, [](const ::tpu_sync::proto::InstallWeightsRequest&) {
+            return absl::FailedPreconditionError("no staged weights");
+          }));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job,
+      JobEntity::Create(
+          "sampler-0",
+          {
+              JobEntity::Worker{.control_endpoint = dst_ok->endpoint()},
+              JobEntity::Worker{.control_endpoint = dst_fail->endpoint()},
+          }));
+
+  constexpr uint64_t kUuid = 56;
+  EXPECT_THAT(
+      manager->InstallWeights({dst_job}, kUuid, absl::ZeroDuration()).Await(),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr(dst_fail->endpoint())));
+  ASSERT_EQ(dst_ok->install_requests().size(), 1);
+  EXPECT_EQ(dst_ok->install_requests()[0].uuid(), kUuid);
+  EXPECT_EQ(dst_ok->install_requests()[0].timeout_ms(), 0);
 
   manager->Shutdown();
 }

@@ -104,9 +104,11 @@ class WeightTransferManager {
 
   // Installs staged weights for transfer |uuid| across destination jobs in
   // |dsts| (using |timeout|, or the client's default timeout when
-  // ZeroDuration).
-  absl::Status InstallWeights(absl::Span<const JobEntity> dsts, uint64_t uuid,
-                              absl::Duration timeout);
+  // ZeroDuration). Enqueues InstallWeightsRequest to all workers across |dsts|
+  // concurrently on the dispatcher pool and returns a joined future resolving
+  // once every worker RPC finishes.
+  tsl::Future<void> InstallWeights(absl::Span<const JobEntity> dsts,
+                                   uint64_t uuid, absl::Duration timeout);
 
  private:
   WeightTransferManager(

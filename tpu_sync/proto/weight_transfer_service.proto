@@ -90,8 +90,12 @@ message PushSendConfig {
 
 // Mode-specific config for pull-send execution on a source worker host.
 message PullSendConfig {
-  // Registry host control endpoint for publishing ready bundles.
+  // Default registry host control endpoint ("host:port") for publishing ready
+  // bundles not listed in `bundle_controllers`.
   string controller_address = 1;
+  // Per-bundle registry host control endpoints ("host:port"). Each bundle maps
+  // to one control server; different bundles may share the same control server.
+  map<uint64, string> bundle_controllers = 2;
 }
 
 // Mode-specific config for push-receive execution on a destination worker host.
@@ -99,8 +103,12 @@ message PushReceiveConfig {}
 
 // Mode-specific config for pull-receive execution on a destination worker host.
 message PullReceiveConfig {
-  // Registry host control endpoint for querying available peers.
+  // Default registry host control endpoint ("host:port") for querying available
+  // peers and publishing completed bundles not listed in `bundle_controllers`.
   string controller_address = 1;
+  // Per-bundle registry host control endpoints ("host:port"). Each bundle maps
+  // to one control server; different bundles may share the same control server.
+  map<uint64, string> bundle_controllers = 2;
 }
 
 // Coordinator -> Trainer/Sampler: starts a weight transfer on the host engine.

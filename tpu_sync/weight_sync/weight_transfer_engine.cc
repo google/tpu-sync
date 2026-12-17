@@ -150,17 +150,41 @@ absl::Status ValidateStartRequest(
         absl::StrCat("StartWeightTransferRequest bundle_ids count exceeds ",
                      kMaxBundleIdsPerRequest));
   }
-  if (req.has_pull_send() &&
-      req.pull_send().controller_address().size() > kMaxEndpointLength) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StartWeightTransferRequest pull_send.controller_address exceeds ",
-        kMaxEndpointLength, " bytes"));
+  auto validate_bundle_controllers =
+      [](const auto& bundle_controllers,
+         absl::string_view field_prefix) -> absl::Status {
+    if (bundle_controllers.size() > kMaxBundleIdsPerRequest) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartWeightTransferRequest ", field_prefix,
+          ".bundle_controllers count exceeds ", kMaxBundleIdsPerRequest));
+    }
+    for (const auto& [bundle_id, endpoint] : bundle_controllers) {
+      if (endpoint.empty() || endpoint.size() > kMaxEndpointLength) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartWeightTransferRequest ", field_prefix, ".bundle_controllers[",
+            bundle_id, "] must be non-empty and at most ", kMaxEndpointLength,
+            " bytes"));
+      }
+    }
+    return absl::OkStatus();
+  };
+  if (req.has_pull_send()) {
+    if (req.pull_send().controller_address().size() > kMaxEndpointLength) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartWeightTransferRequest pull_send.controller_address exceeds ",
+          kMaxEndpointLength, " bytes"));
+    }
+    ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
+        req.pull_send().bundle_controllers(), "pull_send"));
   }
-  if (req.has_pull_receive() &&
-      req.pull_receive().controller_address().size() > kMaxEndpointLength) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StartWeightTransferRequest pull_receive.controller_address exceeds ",
-        kMaxEndpointLength, " bytes"));
+  if (req.has_pull_receive()) {
+    if (req.pull_receive().controller_address().size() > kMaxEndpointLength) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartWeightTransferRequest pull_receive.controller_address exceeds ",
+          kMaxEndpointLength, " bytes"));
+    }
+    ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
+        req.pull_receive().bundle_controllers(), "pull_receive"));
   }
   if (req.has_push_send()) {
     const ::tpu_sync::proto::PushSendConfig& push_send = req.push_send();
@@ -689,6 +713,9 @@ absl::Status WeightTransferEngine::StartTransfer(
     if (request.has_pull_receive()) {
       session_options.controller_address =
           request.pull_receive().controller_address();
+      session_options.bundle_controllers.insert(
+          request.pull_receive().bundle_controllers().begin(),
+          request.pull_receive().bundle_controllers().end());
     }
   } else {
     session_options.host_buffer_owner = host_staging_;

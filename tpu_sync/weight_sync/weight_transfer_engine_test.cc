@@ -948,6 +948,36 @@ TEST_P(WeightTransferEngineControlPipeTest,
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
+    (*req.mutable_pull_send()->mutable_bundle_controllers())[0] = "";
+    EXPECT_THAT(client->Call(control_addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    (*req.mutable_pull_send()->mutable_bundle_controllers())[0] =
+        std::string(1025, 'a');
+    EXPECT_THAT(client->Call(control_addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    (*req.mutable_pull_receive()->mutable_bundle_controllers())[0] = "";
+    EXPECT_THAT(client->Call(control_addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    (*req.mutable_pull_receive()->mutable_bundle_controllers())[0] =
+        std::string(1025, 'a');
+    EXPECT_THAT(client->Call(control_addr, req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
     req.mutable_pull_receive();
     req.set_timeout_ms(-5);
     EXPECT_THAT(client->Call(control_addr, req),

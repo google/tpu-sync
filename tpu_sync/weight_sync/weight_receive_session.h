@@ -44,11 +44,14 @@ struct WeightReceiveSessionOptions {
       std::chrono::steady_clock::time_point::max();
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
   // Required for pull receive: non-owning |control_pipe| (must outlive the
-  // session) whose client queries |controller_address| via
+  // session) whose client queries each bundle's control server via
   // GetAvailablePeersRequest and publishes |publish_peer_endpoint| via
-  // PublishBundlesRequest as each bundle completes.
+  // PublishBundlesRequest as each bundle completes. A bundle uses its entry in
+  // |bundle_controllers| if present, falling back to |controller_address|.
+  // Different bundles may share the same control server endpoint.
   ControlPipe* control_pipe = nullptr;
   std::string controller_address;
+  absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
   std::string publish_peer_endpoint;
 };
 

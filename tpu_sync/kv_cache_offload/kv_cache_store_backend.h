@@ -228,6 +228,10 @@ class KVCacheStoreBackend {
   // "HostOffloadBackend", "posix").
   virtual std::string name() const = 0;
 
+  // Returns true if this backend implements direct device-to-storage I/O.
+  // Reports backend capability only; does not probe TPU/BAR2 P2P support.
+  virtual bool SupportsDirectStorage() const { return false; }
+
   // Queries cached block hashes according to `options` (see LookupOptions for
   // prefix vs. subset/snapshot matching, host-residency filtering, and
   // pinning). Custom implementations must honor `options.match_mode`,

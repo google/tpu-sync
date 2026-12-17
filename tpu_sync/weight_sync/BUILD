@@ -909,6 +909,7 @@ cc_library(
         ":transfer_plan_cache",
         ":weight_transfer_engine",
         ":weight_transfer_rpc_traits",
+        ":weight_transfer_spec",
         "//tpu_sync/common/control_pipe:control_pipe_interfaces",
         "//tpu_sync/common/control_pipe:control_pipe_types",
         "//tpu_sync/platform:grpc_credential_factory",

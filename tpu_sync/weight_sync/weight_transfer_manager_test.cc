@@ -1613,6 +1613,134 @@ TEST_P(WeightTransferManagerControlPipeTest,
   manager->Shutdown();
 }
 
+TEST_P(WeightTransferManagerControlPipeTest,
+       StartTransferAssignsBundleControllersAcrossSrcWorkers) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+
+  auto make_legacy_plan = [](uint64_t plan_id,
+                             absl::Span<const uint64_t> bundle_ids) {
+    auto plan = std::make_shared<CompiledTransferPlan>();
+    plan->plan_id = plan_id;
+    for (uint64_t bundle_id : bundle_ids) {
+      plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = bundle_id});
+    }
+    return plan;
+  };
+  auto make_v2_plan = []() {
+    ::tpu_sync::proto::HostTransferPlan plan =
+        MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 1);
+    plan.clear_bundles();
+    auto* b1 = plan.add_bundles();
+    b1->set_bundle_id(1);
+    b1->add_tensor_indices(0);
+    auto* b2 = plan.add_bundles();
+    b2->set_bundle_id(2);
+    auto* b3 = plan.add_bundles();
+    b3->set_bundle_id(3);
+    return plan;
+  };
+
+  auto ok_handler = [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+    return absl::OkStatus();
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w0,
+                       MockWorkerServer::Create(ctrl_config, ok_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w1,
+                       MockWorkerServer::Create(ctrl_config, ok_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w2,
+                       MockWorkerServer::Create(ctrl_config, ok_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst_w0,
+                       MockWorkerServer::Create(ctrl_config, ok_handler));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_job,
+      JobEntity::Create(
+          "trainer-0",
+          {
+              JobEntity::Worker{.control_endpoint = src_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = src_w1->endpoint()},
+              JobEntity::Worker{.control_endpoint = src_w2->endpoint()},
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job,
+      JobEntity::Create(
+          "sampler-0",
+          {JobEntity::Worker{.control_endpoint = dst_w0->endpoint()}}));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferManager> manager,
+      WeightTransferManager::Create(WeightTransferManager::Options{
+          .control_pipe_config = ctrl_config,
+      }));
+  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
+  const std::string expected_default_ctrl = LocalAddress(port);
+  // Register out of order to verify deterministic round-robin on sorted IDs.
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      500, make_legacy_plan(500, {40ULL, 10ULL, 30ULL, 20ULL})));
+  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(501, make_v2_plan()));
+  // Fewer bundles than source workers: uses one source worker per bundle.
+  ABSL_ASSERT_OK(
+      manager->RegisterTransferPlan(502, make_legacy_plan(502, {8ULL, 5ULL})));
+
+  ABSL_ASSERT_OK(manager
+                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/70,
+                                     /*plan_id=*/500, absl::Seconds(5))
+                     .Await());
+  ABSL_ASSERT_OK(manager
+                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/71,
+                                     /*plan_id=*/501, absl::Seconds(5))
+                     .Await());
+  ABSL_ASSERT_OK(manager
+                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/72,
+                                     /*plan_id=*/502, absl::Seconds(5))
+                     .Await());
+  // Unregistered plan falls back to default controller_address only.
+  ABSL_ASSERT_OK(manager
+                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/73,
+                                     /*plan_id=*/999, absl::Seconds(5))
+                     .Await());
+
+  const auto src_reqs = src_w0->requests();
+  const auto dst_reqs = dst_w0->requests();
+  ASSERT_EQ(src_reqs.size(), 4);
+  ASSERT_EQ(dst_reqs.size(), 4);
+
+  EXPECT_EQ(src_reqs[0].pull_send().controller_address(),
+            expected_default_ctrl);
+  EXPECT_THAT(src_reqs[0].pull_send().bundle_controllers(),
+              UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
+                                   ::testing::Pair(20, src_w1->endpoint()),
+                                   ::testing::Pair(30, src_w2->endpoint()),
+                                   ::testing::Pair(40, src_w0->endpoint())));
+  EXPECT_EQ(dst_reqs[0].pull_receive().controller_address(),
+            expected_default_ctrl);
+  EXPECT_THAT(dst_reqs[0].pull_receive().bundle_controllers(),
+              UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
+                                   ::testing::Pair(20, src_w1->endpoint()),
+                                   ::testing::Pair(30, src_w2->endpoint()),
+                                   ::testing::Pair(40, src_w0->endpoint())));
+
+  EXPECT_THAT(src_reqs[1].pull_send().bundle_controllers(),
+              UnorderedElementsAre(::testing::Pair(1, src_w0->endpoint()),
+                                   ::testing::Pair(2, src_w1->endpoint()),
+                                   ::testing::Pair(3, src_w2->endpoint())));
+  EXPECT_THAT(dst_reqs[1].pull_receive().bundle_controllers(),
+              UnorderedElementsAre(::testing::Pair(1, src_w0->endpoint()),
+                                   ::testing::Pair(2, src_w1->endpoint()),
+                                   ::testing::Pair(3, src_w2->endpoint())));
+
+  EXPECT_THAT(src_reqs[2].pull_send().bundle_controllers(),
+              UnorderedElementsAre(::testing::Pair(5, src_w0->endpoint()),
+                                   ::testing::Pair(8, src_w1->endpoint())));
+  EXPECT_THAT(dst_reqs[2].pull_receive().bundle_controllers(),
+              UnorderedElementsAre(::testing::Pair(5, src_w0->endpoint()),
+                                   ::testing::Pair(8, src_w1->endpoint())));
+
+  EXPECT_THAT(src_reqs[3].pull_send().bundle_controllers(), IsEmpty());
+  EXPECT_THAT(dst_reqs[3].pull_receive().bundle_controllers(), IsEmpty());
+  manager->Shutdown();
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Backends, WeightTransferManagerControlPipeTest,
     ::testing::Values(ControlPipeBackendType::kGrpc,

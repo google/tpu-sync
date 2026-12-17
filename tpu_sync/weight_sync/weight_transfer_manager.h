@@ -122,8 +122,9 @@ class WeightTransferManager {
   //
   // Otherwise dispatches in pull mode: enqueues StartWeightTransferRequest with
   // pull_send to all workers in |src| and pull_receive to all workers across
-  // |dsts| (with this manager's |controller_address()|) concurrently on the
-  // dispatcher pool.
+  // |dsts| (carrying this manager's |controller_address()| as default plus any
+  // per-bundle |bundle_controllers| assigned across `src.workers()`)
+  // concurrently on the dispatcher pool.
   tsl::Future<void> StartTransfer(const JobEntity& src,
                                   absl::Span<const JobEntity> dsts,
                                   uint64_t uuid, uint64_t plan_id,
@@ -157,6 +158,9 @@ class WeightTransferManager {
   uint64_t AllocateInternalPlanIdLocked(uint64_t reserved_logical_id)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  absl::flat_hash_map<uint64_t, std::string> AssignBundleControllers(
+      uint64_t plan_id,
+      absl::Span<const absl::string_view> src_endpoints) const;
   const std::string control_host_;
   const absl_nonnull std::unique_ptr<WeightTransferEngine> engine_;
   ParallelDispatcher dispatcher_;

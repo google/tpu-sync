@@ -146,6 +146,11 @@ class WeightTransferEngine {
 
   // Returns the outbound ControlPipeClient, or nullptr if shut down.
   ControlPipeClient* control_client() const;
+  // Returns the locally registered plan for |plan_id|, or NotFoundError.
+  absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>> GetRegisteredPlan(
+      uint64_t plan_id) const {
+    return plan_cache_.Get(plan_id);
+  }
 
   void RegisterControlHandlers();
   absl::Status StartTransfer(

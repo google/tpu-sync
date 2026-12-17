@@ -211,7 +211,10 @@ absl::Status WeightSynchronizerBase::InitDeviceBuffers(
     client = const_cast<xla::PjRtClient*>(first_handle.device->client());
   }
 
-  if (client) {
+  const char* disable_dma_map_env = std::getenv("TPU_RAIDEN_DISABLE_HOST_DMA_MAP");
+  const bool disable_dma_map =
+      disable_dma_map_env != nullptr && disable_dma_map_env[0] == '1';
+  if (client && !disable_dma_map) {
     auto alloc = HostMemoryAllocator::Create(client);
     if (alloc.ok()) {
       host_allocator_ = *std::move(alloc);
@@ -1575,6 +1578,22 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2dLayer(
           }));
 }
 
+namespace {
+
+size_t ResolveH2dChunkSize() {
+  const char* raw = std::getenv("TPU_RAIDEN_H2D_CHUNK_SIZE");
+  if (raw == nullptr || raw[0] == '\0') return 0;
+  int64_t parsed = 0;
+  if (!absl::SimpleAtoi(raw, &parsed) || parsed <= 0) {
+    LOG(WARNING) << "Ignoring invalid TPU_RAIDEN_H2D_CHUNK_SIZE='" << raw
+                 << "'; expected positive integer.";
+    return 0;
+  }
+  return static_cast<size_t>(parsed);
+}
+
+}  // namespace
+
 raiden::PjRtCopyFuture WeightSynchronizerBase::ScheduleH2dCopies(
     std::vector<bool> tile_layer,
     std::shared_ptr<H2dRoundTracker> h2d_tracker) {
@@ -1588,17 +1607,24 @@ raiden::PjRtCopyFuture WeightSynchronizerBase::ScheduleH2dCopies(
     layer_spans->push_back(
         std::make_shared<LayerH2dSpan>(h2d_tracker, num_shards_));
   }
+  const size_t h2d_chunk_size = ResolveH2dChunkSize();
   // Each shard has its own device and tiling scratchpad, so shards are tiled
   // and copied concurrently on their own NUMA node. Layers of a shard stay in
   // order because they share the scratchpad.
   return raiden::PjRtCopyFuture::FromFuture(
       ForEachShardNumaLocal<std::vector<raiden::BufferHolder>>(
           *shard_pool_,
-          [this, tile_layer = std::move(tile_layer),
+          [this, h2d_chunk_size, tile_layer = std::move(tile_layer),
            layer_spans = std::move(layer_spans)](
               size_t shard_idx) -> LayerCopies {
-            std::vector<xla::Future<raiden::BufferHolder>> futures;
-            futures.reserve(num_weight_layers_);
+            std::vector<xla::Future<raiden::BufferHolder>> pending;
+            pending.reserve(h2d_chunk_size > 0
+                                ? std::min(h2d_chunk_size, num_weight_layers_)
+                                : num_weight_layers_);
+            std::vector<raiden::BufferHolder> completed_holders;
+            if (h2d_chunk_size > 0) {
+              completed_holders.reserve(num_weight_layers_);
+            }
             for (size_t layer_idx = 0; layer_idx < num_weight_layers_;
                  ++layer_idx) {
               absl::StatusOr<xla::Future<raiden::BufferHolder>> future =
@@ -1612,13 +1638,40 @@ raiden::PjRtCopyFuture WeightSynchronizerBase::ScheduleH2dCopies(
                 }
                 // Fail only once the copies already started for this shard
                 // stop reading host staging.
-                futures.push_back(
+                pending.push_back(
                     xla::Future<raiden::BufferHolder>(future.status()));
                 break;
               }
-              futures.push_back(*std::move(future));
+              pending.push_back(*std::move(future));
+              if (h2d_chunk_size > 0 && pending.size() >= h2d_chunk_size &&
+                  layer_idx + 1 < num_weight_layers_) {
+                absl::StatusOr<std::vector<raiden::BufferHolder>> chunk_res =
+                    xla::JoinFutures(absl::MakeSpan(pending)).Await();
+                if (!chunk_res.ok()) {
+                  for (size_t skipped = layer_idx + 1;
+                       skipped < num_weight_layers_; ++skipped) {
+                    (*layer_spans)[skipped]->OnShardDone();
+                  }
+                  return LayerCopies(chunk_res.status());
+                }
+                for (auto& holder : *chunk_res) {
+                  completed_holders.push_back(std::move(holder));
+                }
+                pending.clear();
+              }
             }
-            return xla::JoinFutures(absl::MakeSpan(futures));
+            if (completed_holders.empty()) {
+              return xla::JoinFutures(absl::MakeSpan(pending));
+            }
+            return xla::JoinFutures(absl::MakeSpan(pending))
+                .Map([completed = std::move(completed_holders)](
+                         std::vector<raiden::BufferHolder> tail) mutable {
+                  completed.reserve(completed.size() + tail.size());
+                  for (auto& holder : tail) {
+                    completed.push_back(std::move(holder));
+                  }
+                  return std::move(completed);
+                });
           }));
 }
 

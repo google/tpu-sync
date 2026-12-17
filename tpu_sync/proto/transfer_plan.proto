@@ -1,0 +1,116 @@
+// Copyright 2026 Google LLC.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package tpu_sync.proto;
+
+// Wire representation of weight sync v2 per-host transfer plans.
+// Zero imports so this schema stays libtpu-compatible and OSS-exportable.
+
+// How a host stages shard bytes. Values match weight_sync::v2::StagingFormat.
+enum StagingFormat {
+  STAGING_FORMAT_UNSPECIFIED = 0;
+  STAGING_FORMAT_ROW_MAJOR_LOGICAL = 1;
+  STAGING_FORMAT_DEVICE_TILED = 2;
+}
+
+// Which side of a weight transfer a HostTransferPlan describes.
+enum PlanRole {
+  PLAN_ROLE_UNSPECIFIED = 0;
+  PLAN_ROLE_SEND = 1;
+  PLAN_ROLE_RECV = 2;
+}
+
+// One loop level of an N-D strided byte copy (outermost first).
+message StrideLoop {
+  int64 count = 1;
+  int64 src_stride_bytes = 2;
+  int64 dst_stride_bytes = 3;
+}
+
+// N-D strided byte copy between a source shard buffer and destination shard
+// buffer.
+message CopyDescriptor {
+  int64 src_byte_offset = 1;
+  int64 dst_byte_offset = 2;
+  int64 run_bytes = 3;
+  repeated StrideLoop loops = 4;
+}
+
+// One destination host and its strictly ascending non-empty host-local shard
+// indices (in [0, num_local_devices)) receiving identical bytes. On the wire, a
+// CopyOp is delivered once per DstTarget to local_shard_indices[0]; the
+// receiver fans out to any remaining local shards locally.
+message DstTarget {
+  int32 host = 1;
+  repeated int32 local_shard_indices = 2;
+}
+
+// One byte-level copy operation for a tensor, owned by a single source shard
+// (src_host, src_local_shard_idx). `dst_targets` is non-empty and strictly
+// ascending by `host`.
+message CopyOp {
+  // Source host ID owning the source shard buffer.
+  // For PLAN_ROLE_SEND, must match HostTransferPlan.host_id; drop/reject any
+  // CopyOp with src_host != host_id. For PLAN_ROLE_RECV, identifies the remote
+  // sender host pushing into HostTransferPlan.host_id (and may differ from
+  // host_id).
+  int32 src_host = 1;
+  // Host-local shard index on `src_host` (in [0, num_local_devices)), matching
+  // HostStagingStore local shard indexing.
+  int32 src_local_shard_idx = 2;
+  repeated DstTarget dst_targets = 3;
+  CopyDescriptor desc = 4;
+}
+
+// All copy operations for one canonical tensor index on one host.
+message TensorTransferPlan {
+  int32 tensor_index = 1;
+  repeated CopyOp ops = 2;
+  StagingFormat staging_format = 3;
+}
+
+// Batch of canonical tensor indices dispatched and tracked together for
+// pipelined transfer, completion callbacks, or selective `bundle_id` dispatch.
+message TransferBundle {
+  uint64 bundle_id = 1;
+  repeated int32 tensor_indices = 2;
+}
+
+// Complete per-host send or receive transfer plan.
+// TODO(raiden-eng): Add 128-bit plan/handshake digests additively (e.g.
+// `inputs_digest`, hashing canonical src/dst layouts + converter options,
+// excluding IPs/device IDs/weight bytes). At transfer start, trainer and
+// sampler compare `inputs_digest` before streaming raw bytes: e.g. if trainer
+// uses `fp8_moe=true` (digest X) but a sampler uses `fp8_moe=false` (digest Y),
+// the handshake fails fast instead of silently writing bad bytes into staging
+// buffers, while matching sampler replicas share digest X and reuse one plan.
+message HostTransferPlan {
+  PlanRole role = 1;
+  int32 host_id = 2;
+  // Strictly ascending by tensor_index; every entry in a HostTransferPlan must
+  // have non-empty ops.
+  // TODO(raiden-eng): Deduplicate repeated `TensorTransferPlan` op lists
+  // across structurally identical layers.
+  repeated TensorTransferPlan tensors = 3;
+  // Optional. When non-empty, unique `bundle_id`s whose non-empty
+  // `tensor_indices` form an exact partition of the `tensor_index` values
+  // present in `tensors`.
+  // Example: if `tensors` has entries with `tensor_index` values [0, 1, 3]
+  // (canonical tensor 2 has no ops on this host), valid `bundles` could be
+  // [{bundle_id: 10, tensor_indices: [0, 1]},
+  //  {bundle_id: 20, tensor_indices: [3]}] (disjoint, covering [0, 1, 3]).
+  repeated TransferBundle bundles = 4;
+}

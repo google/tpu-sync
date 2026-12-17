@@ -224,3 +224,20 @@ py_proto_library(
     visibility = ["//visibility:public"],
     deps = [":weight_transfer_service_proto"],
 )
+
+proto_library(
+    name = "transfer_plan_proto",
+    srcs = ["transfer_plan.proto"],
+)
+
+cc_proto_library(
+    name = "transfer_plan_cc_proto",
+    visibility = ["//visibility:public"],
+    deps = [":transfer_plan_proto"],
+)
+
+py_proto_library(
+    name = "transfer_plan_py_pb2",
+    visibility = ["//visibility:public"],
+    deps = [":transfer_plan_proto"],
+)

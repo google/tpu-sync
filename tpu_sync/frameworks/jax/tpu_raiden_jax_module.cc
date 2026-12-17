@@ -48,6 +48,7 @@
 #include "tpu_sync/frameworks/jax/nb_statusor.h"  // IWYU pragma: keep
 #include "tpu_sync/frameworks/jax/raw_transfer_internal.h"
 #include "tpu_sync/frameworks/jax/weight_synchronizer.h"
+#include "tpu_sync/frameworks/jax/weight_transfer_engine_bindings.h"
 #include "tpu_sync/kv_cache_offload/backends/backend.h"
 #include "tpu_sync/kv_cache_offload/kv_cache_store.h"
 #include "tpu_sync/kv_cache_offload/kv_cache_store_backend_factory.h"
@@ -1059,6 +1060,8 @@ NB_MODULE(_tpu_raiden_jax, m) {
   m.attr("kv_cache_store_supports_per_worker_kv_transfer_spec") = true;
 
   tpu_raiden::telemetry::BindTelemetryApi(m);
+
+  tpu_raiden::jax::BindWeightTransferEngine(m);
 
   // TPU buffer provider for Mooncake TENT. Mounted here, mirroring
   // _tpu_raiden_torch, so the wheel needs no second JAX-linked .so.

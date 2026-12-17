@@ -182,6 +182,7 @@ nanobind_extension(
         ":nb_statusor",
         ":raw_transfer_jax",
         ":weight_synchronizer_jax",
+        ":weight_transfer_engine_bindings",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/kv_cache_offload:kv_cache_store",
         "//tpu_sync/kv_cache_offload:kv_cache_store_backend_factory",
@@ -322,6 +323,26 @@ nanobind_extension(
     deps = [
         ":weight_synchronizer_ffi",
         "//tpu_sync/weight_sync:weight_synchronizer_base",
+        "@nanobind",
+    ],
+)
+
+cc_library(
+    name = "weight_transfer_engine_bindings",
+    srcs = ["weight_transfer_engine_bindings.cc"],
+    hdrs = ["weight_transfer_engine_bindings.h"],
+    copts = [
+        "-fexceptions",
+        "-frtti",
+    ] + _X86_MARCH_COPTS,
+    features = ["-use_header_modules"],
+    deps = [
+        "//tpu_sync/common/control_pipe:control_pipe_types",
+        "//tpu_sync/weight_sync:host_staging_store",
+        "//tpu_sync/weight_sync:weight_transfer_engine",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@nanobind",
     ],
 )

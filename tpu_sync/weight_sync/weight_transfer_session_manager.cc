@@ -273,7 +273,6 @@ WeightTransferSessionManager::CreateSession(
                     .data_ready_future_provider =
                         std::move(options.data_ready_future_provider),
                     .control_pipe = control_pipe_,
-                    .controller_address = std::move(options.controller_address),
                     .bundle_controllers = std::move(options.bundle_controllers),
                     .publish_peer_endpoint =
                         std::move(options.publish_peer_endpoint),
@@ -293,7 +292,6 @@ WeightTransferSessionManager::CreateSession(
                     .deadline = options.deadline,
                     .on_layer_received = std::move(options.on_layer_received),
                     .control_pipe = control_pipe_,
-                    .controller_address = std::move(options.controller_address),
                     .bundle_controllers = std::move(options.bundle_controllers),
                     .publish_peer_endpoint =
                         std::move(options.publish_peer_endpoint),

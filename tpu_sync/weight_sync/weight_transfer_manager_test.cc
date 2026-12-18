@@ -813,6 +813,11 @@ TEST_P(WeightTransferManagerControlPipeTest,
 
   constexpr uint64_t kUuid = 42;
   constexpr uint64_t kPlanId = 99;
+  auto pull_plan = std::make_shared<CompiledTransferPlan>();
+  pull_plan->plan_id = kPlanId;
+  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
+  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 1});
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(kPlanId, std::move(pull_plan)));
   tsl::Future<void> future = manager->StartTransfer(
       src_job, {dst_job_0, dst_job_1}, kUuid, kPlanId, absl::Seconds(10));
   ABSL_ASSERT_OK(future.Await());
@@ -823,7 +828,9 @@ TEST_P(WeightTransferManagerControlPipeTest,
     EXPECT_EQ(reqs[0].uuid(), kUuid);
     EXPECT_EQ(reqs[0].plan_id(), kPlanId);
     ASSERT_TRUE(reqs[0].has_pull_send());
-    EXPECT_EQ(reqs[0].pull_send().controller_address(), expected_ctrl);
+    EXPECT_THAT(reqs[0].pull_send().bundle_controllers(),
+                UnorderedElementsAre(::testing::Pair(0, src_w0->endpoint()),
+                                     ::testing::Pair(1, src_w1->endpoint())));
     EXPECT_GT(reqs[0].timeout_ms(), 0);
   }
   for (const MockWorkerServer* dst_worker :
@@ -833,7 +840,9 @@ TEST_P(WeightTransferManagerControlPipeTest,
     EXPECT_EQ(reqs[0].uuid(), kUuid);
     EXPECT_EQ(reqs[0].plan_id(), kPlanId);
     ASSERT_TRUE(reqs[0].has_pull_receive());
-    EXPECT_EQ(reqs[0].pull_receive().controller_address(), expected_ctrl);
+    EXPECT_THAT(reqs[0].pull_receive().bundle_controllers(),
+                UnorderedElementsAre(::testing::Pair(0, src_w0->endpoint()),
+                                     ::testing::Pair(1, src_w1->endpoint())));
     EXPECT_GT(reqs[0].timeout_ms(), 0);
   }
 
@@ -885,6 +894,11 @@ TEST_P(WeightTransferManagerControlPipeTest,
       JobEntity::Create(
           "sampler-0",
           {JobEntity::Worker{.control_endpoint = dst_worker->endpoint()}}));
+
+  auto pull_plan = std::make_shared<CompiledTransferPlan>();
+  pull_plan->plan_id = 3;
+  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(3, std::move(pull_plan)));
 
   EXPECT_THAT(
       manager
@@ -942,6 +956,11 @@ TEST_P(WeightTransferManagerControlPipeTest,
               JobEntity::Worker{.control_endpoint = dst_ok->endpoint()},
               JobEntity::Worker{.control_endpoint = dst_fail->endpoint()},
           }));
+
+  auto pull_plan = std::make_shared<CompiledTransferPlan>();
+  pull_plan->plan_id = 4;
+  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(4, std::move(pull_plan)));
 
   EXPECT_THAT(manager
                   ->StartTransfer(src_job, {dst_job}, /*uuid=*/8,
@@ -1673,7 +1692,7 @@ TEST_P(WeightTransferManagerControlPipeTest,
           .control_pipe_config = ctrl_config,
       }));
   TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
-  const std::string expected_default_ctrl = LocalAddress(port);
+  EXPECT_THAT(port, Gt(0));
   // Register out of order to verify deterministic round-robin on sorted IDs.
   ABSL_ASSERT_OK(manager->RegisterTransferPlan(
       500, make_legacy_plan(500, {40ULL, 10ULL, 30ULL, 20ULL})));
@@ -1694,26 +1713,23 @@ TEST_P(WeightTransferManagerControlPipeTest,
                      ->StartTransfer(src_job, {dst_job}, /*uuid=*/72,
                                      /*plan_id=*/502, absl::Seconds(5))
                      .Await());
-  // Unregistered plan falls back to default controller_address only.
-  ABSL_ASSERT_OK(manager
-                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/73,
-                                     /*plan_id=*/999, absl::Seconds(5))
-                     .Await());
+  // Unregistered plan is rejected because per-bundle controllers are enforced.
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/73,
+                                  /*plan_id=*/999, absl::Seconds(5))
+                  .Await(),
+              StatusIs(absl::StatusCode::kNotFound));
 
   const auto src_reqs = src_w0->requests();
   const auto dst_reqs = dst_w0->requests();
-  ASSERT_EQ(src_reqs.size(), 4);
-  ASSERT_EQ(dst_reqs.size(), 4);
+  ASSERT_EQ(src_reqs.size(), 3);
+  ASSERT_EQ(dst_reqs.size(), 3);
 
-  EXPECT_EQ(src_reqs[0].pull_send().controller_address(),
-            expected_default_ctrl);
   EXPECT_THAT(src_reqs[0].pull_send().bundle_controllers(),
               UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
                                    ::testing::Pair(20, src_w1->endpoint()),
                                    ::testing::Pair(30, src_w2->endpoint()),
                                    ::testing::Pair(40, src_w0->endpoint())));
-  EXPECT_EQ(dst_reqs[0].pull_receive().controller_address(),
-            expected_default_ctrl);
   EXPECT_THAT(dst_reqs[0].pull_receive().bundle_controllers(),
               UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
                                    ::testing::Pair(20, src_w1->endpoint()),
@@ -1735,9 +1751,6 @@ TEST_P(WeightTransferManagerControlPipeTest,
   EXPECT_THAT(dst_reqs[2].pull_receive().bundle_controllers(),
               UnorderedElementsAre(::testing::Pair(5, src_w0->endpoint()),
                                    ::testing::Pair(8, src_w1->endpoint())));
-
-  EXPECT_THAT(src_reqs[3].pull_send().bundle_controllers(), IsEmpty());
-  EXPECT_THAT(dst_reqs[3].pull_receive().bundle_controllers(), IsEmpty());
   manager->Shutdown();
 }
 

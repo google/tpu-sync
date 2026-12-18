@@ -259,7 +259,8 @@ TEST(WeightGrpcTransportDelegateTest, PullEndToEndWithServerAndSessions) {
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
               .control_pipe = control_pipe->get(),
-              .controller_address = absl::StrCat("127.0.0.1:", *control_port),
+              .bundle_controllers = {
+                  {0, absl::StrCat("127.0.0.1:", *control_port)}},
               .publish_peer_endpoint = "127.0.0.1:19020",
           });
   ASSERT_THAT(recv_or, IsOk());

@@ -50,8 +50,8 @@ namespace tpu_raiden::weight_sync {
 class WeightTransferManager {
  public:
   struct Options {
-    // Hostname or IP advertised to remote workers as |controller_address|
-    // ("<control_host>:<bound_port>") in StartWeightTransferRequest.
+    // Hostname or IP advertised by |controller_address()|
+    // ("<control_host>:<bound_port>").
     std::string control_host = "127.0.0.1";
     // Port to bind the control-plane server on; 0 selects an ephemeral port.
     int control_port = 0;
@@ -120,10 +120,10 @@ class WeightTransferManager {
   // succeeds dispatches push_send (with serialized |dsts| and each host's
   // internal send plan ID) in parallel to all source workers.
   //
-  // Otherwise dispatches in pull mode: enqueues StartWeightTransferRequest with
-  // pull_send to all workers in |src| and pull_receive to all workers across
-  // |dsts| (carrying this manager's |controller_address()| as default plus any
-  // per-bundle |bundle_controllers| assigned across `src.workers()`)
+  // Otherwise dispatches in pull mode: requires |plan_id| to be registered
+  // locally so per-bundle |bundle_controllers| can be assigned across
+  // `src.workers()`, and enqueues StartWeightTransferRequest with pull_send to
+  // all workers in |src| and pull_receive to all workers across |dsts|
   // concurrently on the dispatcher pool.
   tsl::Future<void> StartTransfer(const JobEntity& src,
                                   absl::Span<const JobEntity> dsts,
@@ -158,7 +158,8 @@ class WeightTransferManager {
   uint64_t AllocateInternalPlanIdLocked(uint64_t reserved_logical_id)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  absl::flat_hash_map<uint64_t, std::string> AssignBundleControllers(
+  absl::StatusOr<absl::flat_hash_map<uint64_t, std::string>>
+  AssignBundleControllers(
       uint64_t plan_id,
       absl::Span<const absl::string_view> src_endpoints) const;
   const std::string control_host_;

@@ -573,7 +573,7 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
                 shared_pull_layer0_promise->Set(absl::OkStatus());
                 return absl::OkStatus();
               },
-              .controller_address = src_controller_addr,
+              .bundle_controllers = {{0, src_controller_addr}},
               .publish_peer_endpoint = relay_server.address(),
           });
   ABSL_ASSERT_OK(relay_pull_recv);
@@ -591,7 +591,7 @@ TEST(WeightTransferSessionManagerTest, EndToEndWeightRelayPushAndPull) {
           /*session_id=*/2, WeightTransferSessionType::kPullReceive,
           dst1_pull_specs,
           WeightTransferSessionOptions{
-              .controller_address = relay_controller_addr,
+              .bundle_controllers = {{0, relay_controller_addr}},
               .publish_peer_endpoint = dst1_server.address(),
           });
   ABSL_ASSERT_OK(dst1_pull_recv);
@@ -635,7 +635,7 @@ TEST(WeightTransferSessionManagerTest,
       manager.CreateSession(/*session_id=*/1,
                             WeightTransferSessionType::kPullReceive, specs,
                             WeightTransferSessionOptions{
-                                .controller_address = "127.0.0.1:9999",
+                                .bundle_controllers = {{0, "127.0.0.1:9999"}},
                                 .publish_peer_endpoint = "127.0.0.1:19030",
                             }),
       StatusIs(absl::StatusCode::kInvalidArgument));

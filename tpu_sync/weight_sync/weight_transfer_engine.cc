@@ -185,19 +185,16 @@ using BundlesByController = std::map<std::string, std::vector<uint64_t>>;
 template <typename MapT>
 absl::StatusOr<BundlesByController> GroupBundlesByController(
     absl::Span<const WeightTransferSpec> specs, const MapT& bundle_controllers,
-    absl::string_view default_controller, absl::string_view mode_name) {
+    absl::string_view mode_name) {
   BundlesByController grouped;
   for (const WeightTransferSpec& spec : specs) {
     auto it = bundle_controllers.find(spec.bundle_id);
-    const absl::string_view resolved = it != bundle_controllers.end()
-                                           ? absl::string_view(it->second)
-                                           : default_controller;
-    if (resolved.empty()) {
+    if (it == bundle_controllers.end() || it->second.empty()) {
       return absl::InvalidArgumentError(absl::StrCat(
-          mode_name, " has no controller_address or bundle_controllers ",
-          "entry for bundle_id=", spec.bundle_id));
+          mode_name,
+          " has no bundle_controllers entry for bundle_id=", spec.bundle_id));
     }
-    grouped[std::string(resolved)].push_back(spec.bundle_id);
+    grouped[it->second].push_back(spec.bundle_id);
   }
   return grouped;
 }
@@ -290,6 +287,11 @@ absl::Status ValidateStartRequest(
   auto validate_bundle_controllers =
       [](const auto& bundle_controllers,
          absl::string_view field_prefix) -> absl::Status {
+    if (bundle_controllers.empty()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("StartWeightTransferRequest ", field_prefix,
+                       ".bundle_controllers must be non-empty"));
+    }
     if (bundle_controllers.size() > kMaxBundleIdsPerRequest) {
       return absl::InvalidArgumentError(absl::StrCat(
           "StartWeightTransferRequest ", field_prefix,
@@ -303,20 +305,10 @@ absl::Status ValidateStartRequest(
     return absl::OkStatus();
   };
   if (req.has_pull_send()) {
-    if (!req.pull_send().controller_address().empty()) {
-      ABSL_RETURN_IF_ERROR(ValidateHostPortEndpoint(
-          req.pull_send().controller_address(),
-          "StartWeightTransferRequest pull_send.controller_address"));
-    }
     ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
         req.pull_send().bundle_controllers(), "pull_send"));
   }
   if (req.has_pull_receive()) {
-    if (!req.pull_receive().controller_address().empty()) {
-      ABSL_RETURN_IF_ERROR(ValidateHostPortEndpoint(
-          req.pull_receive().controller_address(),
-          "StartWeightTransferRequest pull_receive.controller_address"));
-    }
     ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
         req.pull_receive().bundle_controllers(), "pull_receive"));
   }
@@ -854,8 +846,6 @@ absl::Status WeightTransferEngine::StartTransfer(
           return store->MarkReady(layer_idx);
         };
     if (request.has_pull_receive()) {
-      session_options.controller_address =
-          request.pull_receive().controller_address();
       session_options.bundle_controllers.insert(
           request.pull_receive().bundle_controllers().begin(),
           request.pull_receive().bundle_controllers().end());
@@ -868,8 +858,6 @@ absl::Status WeightTransferEngine::StartTransfer(
           return store->GetDataReadyFuture(layer_idx);
         };
     if (request.has_pull_send()) {
-      session_options.controller_address =
-          request.pull_send().controller_address();
       session_options.bundle_controllers.insert(
           request.pull_send().bundle_controllers().begin(),
           request.pull_send().bundle_controllers().end());
@@ -985,7 +973,7 @@ absl::Status WeightTransferEngine::StartTransfer(
   if (request.has_pull_receive() && !plan->is_v2()) {
     if (absl::StatusOr<BundlesByController> grouped = GroupBundlesByController(
             legacy_specs, request.pull_receive().bundle_controllers(),
-            request.pull_receive().controller_address(), "PullReceive");
+            "PullReceive");
         grouped.ok()) {
       LOG(INFO) << "WeightTransferEngine::StartTransfer (pull_receive, uuid="
                 << request.uuid() << ", plan_id=" << request.plan_id()

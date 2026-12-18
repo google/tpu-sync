@@ -272,7 +272,7 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPullsWholeModelFromSpec) {
     return absl::OkStatus();
   };
   options.control_pipe = controller->pipe.get();
-  options.controller_address = controller->address;
+  options.bundle_controllers = {{0, controller->address}};
   options.publish_peer_endpoint = "127.0.0.1:19001";
 
   auto buffer_provider =
@@ -337,7 +337,7 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionPropagatesServerError) {
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
-              .controller_address = controller->address,
+              .bundle_controllers = {{0, controller->address}},
               .publish_peer_endpoint = "127.0.0.1:19002",
           });
   ASSERT_THAT(session_or, IsOk());
@@ -487,7 +487,7 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionUsesFirstPeerForBundle) {
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst_l0); },
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
-              .controller_address = controller->address,
+              .bundle_controllers = {{10, controller->address}},
               .publish_peer_endpoint = "127.0.0.1:19002",
           });
   ASSERT_THAT(session, IsOk());
@@ -560,7 +560,7 @@ TEST(WeightReceiveSessionTest,
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
               .control_pipe = control_pipe->get(),
-              .controller_address = controller_addr,
+              .bundle_controllers = {{7, controller_addr}},
               .publish_peer_endpoint = "127.0.0.1:19003",
           });
   ASSERT_THAT(session, IsOk());
@@ -575,7 +575,7 @@ TEST(WeightReceiveSessionTest,
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
               .control_pipe = control_pipe->get(),
-              .controller_address = controller_addr,
+              .bundle_controllers = {{99, controller_addr}},
               .publish_peer_endpoint = "127.0.0.1:19003",
           });
   ASSERT_THAT(missing, IsOk());
@@ -699,8 +699,7 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionDistributedBundleControllers) {
       make_bundle_spec(/*bundle_id=*/30, /*layer_idx=*/2),
   };
 
-  // Case 1: Empty controller_address with every bundle mapped explicitly
-  // (bundles 10 and 30 share ctrl_a; bundle 20 uses ctrl_b).
+  // Bundles 10 and 30 share ctrl_a; bundle 20 uses ctrl_b.
   {
     std::vector<std::vector<uint8_t>> dst(3, std::vector<uint8_t>(4, 0));
     absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
@@ -716,45 +715,6 @@ TEST(WeightReceiveSessionTest, PullReceiveSessionDistributedBundleControllers) {
                     {20, (*ctrl_b)->address},
                     {30, (*ctrl_a)->address},
                 },
-                .publish_peer_endpoint = "127.0.0.1:19010",
-            });
-    ASSERT_THAT(session, IsOk());
-    ASSERT_THAT((*session)->Start(), IsOk());
-    EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
-    EXPECT_THAT(dst[0], ElementsAre(1, 2, 3, 4));
-    EXPECT_THAT(dst[1], ElementsAre(5, 6, 7, 8));
-    EXPECT_THAT(dst[2], ElementsAre(9, 10, 11, 12));
-
-    {
-      absl::MutexLock lock_a((*ctrl_a)->mu);
-      EXPECT_THAT((*ctrl_a)->queried_bundles, UnorderedElementsAre(10, 30));
-      EXPECT_THAT((*ctrl_a)->published_bundles, UnorderedElementsAre(10, 30));
-      (*ctrl_a)->queried_bundles.clear();
-      (*ctrl_a)->published_bundles.clear();
-    }
-    {
-      absl::MutexLock lock_b((*ctrl_b)->mu);
-      EXPECT_THAT((*ctrl_b)->queried_bundles, UnorderedElementsAre(20));
-      EXPECT_THAT((*ctrl_b)->published_bundles, UnorderedElementsAre(20));
-      (*ctrl_b)->queried_bundles.clear();
-      (*ctrl_b)->published_bundles.clear();
-    }
-  }
-
-  // Case 2: Default controller_address fallback (ctrl_a for bundles 10 and 30)
-  // with per-bundle override for bundle 20 (ctrl_b).
-  {
-    std::vector<std::vector<uint8_t>> dst(3, std::vector<uint8_t>(4, 0));
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
-        WeightReceiveSession::CreatePullReceiveSession(
-            &data_client, specs,
-            [&](uint64_t buf_id, uint32_t) {
-              return absl::MakeSpan(dst[buf_id]);
-            },
-            WeightReceiveSessionOptions{
-                .control_pipe = (*ctrl_a)->pipe.get(),
-                .controller_address = (*ctrl_a)->address,
-                .bundle_controllers = {{20, (*ctrl_b)->address}},
                 .publish_peer_endpoint = "127.0.0.1:19010",
             });
     ASSERT_THAT(session, IsOk());
@@ -792,7 +752,11 @@ TEST(WeightReceiveSessionTest,
   ASSERT_THAT(control_pipe, IsOk());
   const WeightReceiveSessionOptions valid_control_options{
       .control_pipe = control_pipe->get(),
-      .controller_address = "127.0.0.1:9999",
+      .bundle_controllers = {
+          {0, "127.0.0.1:9999"},
+          {1, "127.0.0.1:9999"},
+          {5, "127.0.0.1:9999"},
+      },
       .publish_peer_endpoint = "127.0.0.1:19004",
   };
 
@@ -802,13 +766,13 @@ TEST(WeightReceiveSessionTest,
     EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
                     &client, specs, provider,
                     WeightReceiveSessionOptions{
-                        .controller_address = "127.0.0.1:9999",
+                        .bundle_controllers = {{0, "127.0.0.1:9999"}},
                         .publish_peer_endpoint = "127.0.0.1:19004",
                     }),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
-  // Empty controller_address and empty bundle_controllers is rejected.
+  // Empty bundle_controllers is rejected.
   {
     std::vector<WeightTransferSpec> specs;
     EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
@@ -828,15 +792,13 @@ TEST(WeightReceiveSessionTest,
                     &client, MakeSingleBundleSpecs(std::move(req), 1), provider,
                     WeightReceiveSessionOptions{
                         .control_pipe = control_pipe->get(),
-                        .controller_address = "127.0.0.1:9999",
                         .bundle_controllers = {{1, ""}},
                         .publish_peer_endpoint = "127.0.0.1:19004",
                     }),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
-  // Missing bundle_controllers entry when controller_address is empty is
-  // rejected.
+  // Missing bundle_controllers entry is rejected.
   {
     ::tpu_sync::rpc::StartTransferRequest req;
     req.set_uuid(10);
@@ -858,7 +820,7 @@ TEST(WeightReceiveSessionTest,
                     &client, MakeSingleBundleSpecs(std::move(req)), provider,
                     WeightReceiveSessionOptions{
                         .control_pipe = control_pipe->get(),
-                        .controller_address = "127.0.0.1:9999",
+                        .bundle_controllers = {{0, "127.0.0.1:9999"}},
                     }),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
@@ -1106,7 +1068,7 @@ TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
           },
           WeightReceiveSessionOptions{
               .control_pipe = control_pipe->get(),
-              .controller_address = "127.0.0.1:9999",
+              .bundle_controllers = {{0, "127.0.0.1:9999"}},
               .publish_peer_endpoint = "127.0.0.1:19005",
           });
   ASSERT_THAT(pull_recv_or, IsOk());
@@ -1334,7 +1296,11 @@ TEST(WeightReceiveSessionTest,
     return absl::OkStatus();
   };
   options.control_pipe = control_pipe->get();
-  options.controller_address = controller_addr;
+  options.bundle_controllers = {
+      {10, controller_addr},
+      {20, controller_addr},
+      {30, controller_addr},
+  };
   options.publish_peer_endpoint = "127.0.0.1:19006";
 
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
@@ -1689,7 +1655,11 @@ TEST(WeightReceiveSessionTest,
           },
           WeightReceiveSessionOptions{
               .control_pipe = control_pipe->get(),
-              .controller_address = controller_addr,
+              .bundle_controllers = {
+                  {10, controller_addr},
+                  {20, controller_addr},
+                  {30, controller_addr},
+              },
               .publish_peer_endpoint = "127.0.0.1:19100",
           });
   ASSERT_THAT(session, IsOk());
@@ -1783,7 +1753,7 @@ TEST(WeightReceiveSessionTest,
             [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
             WeightReceiveSessionOptions{
                 .control_pipe = control_pipe->get(),
-                .controller_address = controller_addr,
+                .bundle_controllers = {{5, controller_addr}},
                 .publish_peer_endpoint = "127.0.0.1:19101",
             });
     ASSERT_THAT(session, IsOk());
@@ -1815,7 +1785,7 @@ TEST(WeightReceiveSessionTest,
                   return absl::InternalError("h2d failed");
                 },
                 .control_pipe = control_pipe->get(),
-                .controller_address = controller_addr,
+                .bundle_controllers = {{6, controller_addr}},
                 .publish_peer_endpoint = "127.0.0.1:19102",
             });
     ASSERT_THAT(session, IsOk());

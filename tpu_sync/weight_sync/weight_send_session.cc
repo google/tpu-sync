@@ -1652,8 +1652,7 @@ WeightSendSession::CreatePullSendSession(
       ParseSendSpecs("PullSendSession", specs, host_buffer_provider));
 
   BundlesByController bundles_by_controller;
-  if (!options.controller_address.empty() ||
-      !options.bundle_controllers.empty()) {
+  if (!options.bundle_controllers.empty()) {
     if (options.control_pipe == nullptr ||
         options.control_pipe->client() == nullptr) {
       return absl::InvalidArgumentError(
@@ -1667,17 +1666,12 @@ WeightSendSession::CreatePullSendSession(
     }
     for (const WeightTransferSpec& spec : specs) {
       auto it = options.bundle_controllers.find(spec.bundle_id);
-      const absl::string_view resolved =
-          it != options.bundle_controllers.end()
-              ? absl::string_view(it->second)
-              : absl::string_view(options.controller_address);
-      if (resolved.empty()) {
+      if (it == options.bundle_controllers.end() || it->second.empty()) {
         return absl::InvalidArgumentError(absl::StrCat(
-            "PullSendSession has no controller_address or bundle_controllers "
-            "entry for bundle_id=",
+            "PullSendSession has no bundle_controllers entry for bundle_id=",
             spec.bundle_id));
       }
-      bundles_by_controller[std::string(resolved)].push_back(spec.bundle_id);
+      bundles_by_controller[it->second].push_back(spec.bundle_id);
     }
   }
 

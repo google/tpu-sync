@@ -61,13 +61,12 @@ namespace {
 using BundleControllerMap = absl::flat_hash_map<uint64_t, std::string>;
 
 absl::string_view ResolveControllerAddress(
-    const BundleControllerMap& bundle_controllers,
-    absl::string_view default_controller_address, uint64_t bundle_id) {
+    const BundleControllerMap& bundle_controllers, uint64_t bundle_id) {
   auto it = bundle_controllers.find(bundle_id);
   if (it != bundle_controllers.end()) {
     return it->second;
   }
-  return default_controller_address;
+  return {};
 }
 
 // Queries |control_pipe| at |controller_address| for available source peers
@@ -107,15 +106,14 @@ absl::Status PublishBundle(ControlPipe* control_pipe,
 }
 
 // Builds a best-effort bundle completion callback that publishes each completed
-// bundle to its resolved control server (|bundle_controllers| override or
-// fallback |controller_address|) over |control_pipe|.
+// bundle to its assigned control server in |bundle_controllers| over
+// |control_pipe|.
 std::function<void(uint64_t)> MakePublishBundleCallback(
-    ControlPipe* control_pipe, std::string controller_address,
+    ControlPipe* control_pipe,
     std::shared_ptr<const BundleControllerMap> bundle_controllers,
     std::string publish_peer_endpoint, uint64_t uuid,
     std::chrono::steady_clock::time_point deadline) {
-  return [control_pipe, controller_address = std::move(controller_address),
-          bundle_controllers = std::move(bundle_controllers),
+  return [control_pipe, bundle_controllers = std::move(bundle_controllers),
           publish_peer_endpoint = std::move(publish_peer_endpoint), uuid,
           deadline](uint64_t bundle_id) {
     absl::Duration timeout = absl::ZeroDuration();
@@ -129,8 +127,8 @@ std::function<void(uint64_t)> MakePublishBundleCallback(
       }
       timeout = absl::FromChrono(deadline - now);
     }
-    const absl::string_view target_controller = ResolveControllerAddress(
-        *bundle_controllers, controller_address, bundle_id);
+    const absl::string_view target_controller =
+        ResolveControllerAddress(*bundle_controllers, bundle_id);
     absl::Status status =
         PublishBundle(control_pipe, target_controller, uuid, bundle_id,
                       publish_peer_endpoint, timeout);
@@ -165,13 +163,11 @@ class PullReceiveSession final : public WeightReceiveSession {
       : WeightReceiveSession(
             uuid, std::move(expected_per_bundle), options.deadline,
             std::move(options.on_layer_received),
-            MakePublishBundleCallback(
-                options.control_pipe, options.controller_address,
-                bundle_controllers, std::move(options.publish_peer_endpoint),
-                uuid, options.deadline)),
+            MakePublishBundleCallback(options.control_pipe, bundle_controllers,
+                                      std::move(options.publish_peer_endpoint),
+                                      uuid, options.deadline)),
         client_(client),
         control_pipe_(options.control_pipe),
-        controller_address_(std::move(options.controller_address)),
         bundle_controllers_(std::move(bundle_controllers)),
         tasks_(std::move(tasks)),
         max_concurrency_(max_concurrency) {}
@@ -237,8 +233,8 @@ class PullReceiveSession final : public WeightReceiveSession {
         peer_timeout = absl::FromChrono(deadline_ - now);
       }
 
-      const absl::string_view target_controller = ResolveControllerAddress(
-          *bundle_controllers_, controller_address_, task.bundle_id);
+      const absl::string_view target_controller =
+          ResolveControllerAddress(*bundle_controllers_, task.bundle_id);
       absl::StatusOr<std::vector<std::string>> peers =
           GetAvailablePeers(control_pipe_, target_controller, uuid_,
                             task.bundle_id, peer_timeout);
@@ -290,7 +286,6 @@ class PullReceiveSession final : public WeightReceiveSession {
 
   GrpcTransportClient* const client_;
   ControlPipe* const control_pipe_;
-  const std::string controller_address_;
   const std::shared_ptr<const BundleControllerMap> bundle_controllers_;
   std::vector<PullTask> tasks_;
   const int max_concurrency_;
@@ -607,6 +602,10 @@ WeightReceiveSession::CreatePullReceiveSession(
     return absl::InvalidArgumentError(
         "PullReceiveSession requires a non-null ControlPipe");
   }
+  if (options.bundle_controllers.empty()) {
+    return absl::InvalidArgumentError(
+        "PullReceiveSession requires non-empty bundle_controllers");
+  }
   for (const auto& [bundle_id, endpoint] : options.bundle_controllers) {
     if (endpoint.empty()) {
       return absl::InvalidArgumentError(absl::StrCat(
@@ -614,12 +613,6 @@ WeightReceiveSession::CreatePullReceiveSession(
           "for bundle_id=",
           bundle_id));
     }
-  }
-  if (options.controller_address.empty() &&
-      options.bundle_controllers.empty()) {
-    return absl::InvalidArgumentError(
-        "PullReceiveSession requires a non-empty controller_address or "
-        "bundle_controllers");
   }
   if (options.publish_peer_endpoint.empty()) {
     return absl::InvalidArgumentError(
@@ -656,12 +649,10 @@ WeightReceiveSession::CreatePullReceiveSession(
       return absl::InvalidArgumentError(absl::StrCat(
           "Duplicate bundle_id ", bundle_id, " in PullReceiveSession"));
     }
-    if (ResolveControllerAddress(options.bundle_controllers,
-                                 options.controller_address, bundle_id)
+    if (ResolveControllerAddress(options.bundle_controllers, bundle_id)
             .empty()) {
       return absl::InvalidArgumentError(absl::StrCat(
-          "PullReceiveSession has no controller_address or bundle_controllers "
-          "entry for bundle_id=",
+          "PullReceiveSession has no bundle_controllers entry for bundle_id=",
           bundle_id));
     }
     const ::tpu_sync::rpc::StartTransferRequest& spec = bundle_spec.request;

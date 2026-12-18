@@ -409,7 +409,7 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveWholeModelEndToEnd) {
           &client, recv_specs, dst_provider,
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
-              .controller_address = controller->address,
+              .bundle_controllers = {{0, controller->address}},
               .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_session_or, IsOk());
@@ -480,7 +480,7 @@ TEST(WeightSendSessionTest, PullSendFanoutServesMultipleReceivers) {
         &client, recv_specs, [dst](uint64_t, uint32_t) { return dst; },
         WeightReceiveSessionOptions{
             .control_pipe = controller->pipe.get(),
-            .controller_address = controller->address,
+            .bundle_controllers = {{0, controller->address}},
             .publish_peer_endpoint = "127.0.0.1:19011",
         });
   };
@@ -816,7 +816,7 @@ TEST(WeightSendSessionTest, PullSendWaitsForDataReadyFutureBeforeServing) {
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
-              .controller_address = controller->address,
+              .bundle_controllers = {{0, controller->address}},
               .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_or, IsOk());
@@ -886,7 +886,7 @@ TEST(WeightSendSessionTest, PullSendFailsOnDataReadyError) {
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
-              .controller_address = controller->address,
+              .bundle_controllers = {{0, controller->address}},
               .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_or, IsOk());
@@ -1359,7 +1359,11 @@ TEST(WeightSendSessionTest, PullSendAndPullReceiveMultipleBundlesEndToEnd) {
           },
           WeightReceiveSessionOptions{
               .control_pipe = controller->pipe.get(),
-              .controller_address = controller->address,
+              .bundle_controllers = {
+                  {10, controller->address},
+                  {20, controller->address},
+                  {30, controller->address},
+              },
               .publish_peer_endpoint = "127.0.0.1:19010",
           });
   ASSERT_THAT(recv_session, IsOk());

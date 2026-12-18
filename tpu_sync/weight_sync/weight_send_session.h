@@ -58,11 +58,10 @@ struct WeightSendSessionOptions {
   // Optional pull-send publishing configuration: non-owning |control_pipe|
   // (must outlive the session) whose client publishes |publish_peer_endpoint|
   // via PublishBundlesRequest in PullSendSession::Start(). When
-  // |controller_address| or |bundle_controllers| is non-empty, every bundle in
-  // |specs| must resolve to a non-empty controller endpoint, and both
-  // |control_pipe| and |publish_peer_endpoint| must be set.
+  // |bundle_controllers| is non-empty, every bundle in |specs| must have a
+  // non-empty entry in |bundle_controllers|, and both |control_pipe| and
+  // |publish_peer_endpoint| must be set.
   ControlPipe* control_pipe = nullptr;
-  std::string controller_address;
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
   std::string publish_peer_endpoint;
   // Optional upper bound on the PublishBundles phase in PullSendSession::Start

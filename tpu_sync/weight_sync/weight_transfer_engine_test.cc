@@ -934,14 +934,14 @@ TEST_P(WeightTransferEngineControlPipeTest,
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
-    req.mutable_pull_send()->set_controller_address(std::string(1025, 'a'));
+    req.mutable_pull_send();
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
-    req.mutable_pull_receive()->set_controller_address(std::string(1025, 'a'));
+    req.mutable_pull_receive();
     EXPECT_THAT(client->Call(control_addr, req),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
@@ -1674,7 +1674,8 @@ TEST(WeightTransferEngineTest, RegisterHostTransferPlanAndV2StartRouting) {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(10);
-    req.mutable_pull_send();
+    (*req.mutable_pull_send()->mutable_bundle_controllers())[10] =
+        "127.0.0.1:1";
     EXPECT_THAT(client->Call(ctrl_addr, req),
                 StatusIs(absl::StatusCode::kUnimplemented,
                          HasSubstr("Pull-mode execution")));
@@ -1683,7 +1684,8 @@ TEST(WeightTransferEngineTest, RegisterHostTransferPlanAndV2StartRouting) {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(11);
-    req.mutable_pull_receive();
+    (*req.mutable_pull_receive()->mutable_bundle_controllers())[10] =
+        "127.0.0.1:1";
     EXPECT_THAT(client->Call(ctrl_addr, req),
                 StatusIs(absl::StatusCode::kUnimplemented,
                          HasSubstr("Pull-mode execution")));

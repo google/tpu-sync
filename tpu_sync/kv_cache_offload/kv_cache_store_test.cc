@@ -5170,6 +5170,7 @@ TEST_F(RemoteWriteSourceTest, DestinationCommitsSettlesWithZeroPollCalls) {
   EXPECT_EQ(fake_destination_.poll_calls(), 0)
       << "Destination commit must be received reactively over the WriteRemote "
          "stream without any PollWriteRemote RPCs";
+  EXPECT_EQ(src_store->InFlightRemoteWritesCountForTesting(), 0);
 }
 
 // The STORED_UNREGISTERED and PARTIAL_EXIST hash lists survive the streamed
@@ -5234,6 +5235,7 @@ TEST_F(RemoteWriteSourceTest, StreamBrokenMidFlightRecoversViaWaitingPoll) {
   EXPECT_EQ(fake_destination_.write_calls(), 1);
   EXPECT_EQ(fake_destination_.poll_calls(), 1)
       << "Recovery must issue exactly one PollWriteRemote call";
+  EXPECT_EQ(src_store->InFlightRemoteWritesCountForTesting(), 0);
 }
 
 TEST_F(RemoteWriteSourceTest,
@@ -5403,6 +5405,7 @@ TEST_F(RemoteWriteSourceTest, AFailedRemoteSaveKeepsTheCallerPin) {
 
   EXPECT_EQ(src_store->GetPinCount("a"), 1)
       << "a failed remote save must leave the caller's pin alone";
+  EXPECT_EQ(src_store->InFlightRemoteWritesCountForTesting(), 0);
 }
 
 // The all-exist path settles synchronously inside Save with no verdict
@@ -5641,6 +5644,7 @@ TEST_F(RemoteWriteSourceTest, AHoldThatRunsOutReleasesThePinAndFailsTheBatch) {
   EXPECT_EQ(src_store->GetPinCount("a"), 1);
   EXPECT_EQ(fake_destination_.poll_calls(), 0)
       << "nothing should have been asked: the hold was over";
+  EXPECT_EQ(src_store->InFlightRemoteWritesCountForTesting(), 0);
 }
 
 // Teardown cancels the calls it abandons (without waiting for them), so the
@@ -5712,6 +5716,35 @@ TEST_F(RemoteWriteSourceTest, TeardownDoesNotWaitForARecoveryAskToBeAnswered) {
   // Teardown released the internal pin. The caller's is still there: the save
   // did not succeed, and only success consumes it.
   EXPECT_EQ(backend->GetPinCount("a"), 1);
+}
+
+// A committed write must not consume another holder's pin at teardown.
+TEST_F(RemoteWriteSourceTest, DestroyingAStoreAfterCommitPreservesOtherPins) {
+  RaidenId src{"rw_src_commit_dtor", "0", "kv", 0};
+  RaidenId dst{"rw_dst_commit_dtor", "0", "kv", 0};
+  auto src_store = MakeStore(src);
+  Populate(*src_store, src, {"a"});
+  StartFakeDestination(dst);
+
+  proto::PollWriteRemoteResponse verdict;
+  verdict.set_state(proto::PollWriteRemoteResponse::COMMITTED);
+  verdict.add_committed_hashes("a");
+  fake_destination_.SetPollResponse(verdict);
+
+  ABSL_ASSERT_OK(src_store->Save({"a"}, dst));
+  auto [done, failed, existing, unregistered] = AwaitWriteSettled(*src_store);
+  ASSERT_THAT(done, ::testing::ElementsAre("a"));
+  EXPECT_EQ(src_store->InFlightRemoteWritesCountForTesting(), 0);
+
+  std::shared_ptr<KVCacheStoreBackend> backend = src_store->backend();
+  ASSERT_EQ(backend->GetPinCount("a"), 0);
+  ASSERT_TRUE(backend->Pin({"a"}));
+  ASSERT_EQ(backend->GetPinCount("a"), 1);
+
+  src_store.reset();
+
+  EXPECT_EQ(backend->GetPinCount("a"), 1)
+      << "teardown released another holder's pin";
 }
 
 // TakeRemoteWrite is the atomic claim function: across multiple concurrent

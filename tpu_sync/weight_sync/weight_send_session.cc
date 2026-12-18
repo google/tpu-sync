@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,17 +33,21 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
@@ -50,10 +55,24 @@
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
 #include "tpu_sync/weight_sync/shard_push_entry.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
+
+using BundlesByController = std::map<std::string, std::vector<uint64_t>>;
+
+// Hard upper bound on the total PublishBundles seeding phase in
+// PullSendSession::Start() even when |deadline_| is infinite.
+constexpr absl::Duration kMaxPullSendPublishDuration = absl::Minutes(2);
+
+std::string FormatBundlesByController(const BundlesByController& grouped) {
+  return absl::StrJoin(grouped, ", ", [](std::string* out, const auto& entry) {
+    absl::StrAppend(out, entry.first, "=[", absl::StrJoin(entry.second, ", "),
+                    "]");
+  });
+}
 
 struct WeightChunkBatchKey {
   uint64_t buffer_id = 0;
@@ -996,10 +1015,18 @@ class PullSendSession final
 
   PullSendSession(uint64_t uuid,
                   absl::flat_hash_map<WeightChunkBatchKey, ServeEntry> entries,
-                  size_t total_expected_pulls, WeightSendSessionOptions options)
+                  size_t total_expected_pulls, ControlPipe* control_pipe,
+                  BundlesByController bundles_by_controller,
+                  std::string publish_peer_endpoint,
+                  std::chrono::steady_clock::time_point publish_deadline,
+                  WeightSendSessionOptions options)
       : WeightSendSession(uuid, options.deadline,
                           std::move(options.host_buffer_owner),
                           std::move(options.data_ready_future_provider)),
+        control_pipe_(control_pipe),
+        bundles_by_controller_(std::move(bundles_by_controller)),
+        publish_peer_endpoint_(std::move(publish_peer_endpoint)),
+        publish_deadline_(publish_deadline),
         entries_(std::move(entries)),
         total_remaining_pulls_(total_expected_pulls) {
     valid_buffer_ids_.reserve(entries_.size());
@@ -1033,6 +1060,49 @@ class PullSendSession final
     }
     if (empty) {
       Finish(absl::OkStatus());
+      return absl::OkStatus();
+    }
+    if (!TryBeginInternalOp()) {
+      return GetStatus();
+    }
+    absl::Cleanup end_op = [this]() { EndInternalOp(); };
+    LOG(INFO) << "PullSendSession::Start (uuid=" << uuid_
+              << ", peer=" << publish_peer_endpoint_
+              << "): " << bundles_by_controller_.size()
+              << " bundle controller(s): "
+              << FormatBundlesByController(bundles_by_controller_);
+    const auto max_publish_deadline =
+        std::chrono::steady_clock::now() +
+        absl::ToChronoMilliseconds(kMaxPullSendPublishDuration);
+    const auto effective_publish_deadline =
+        std::min({deadline_, publish_deadline_, max_publish_deadline});
+    for (const auto& [target_controller, bundle_ids] : bundles_by_controller_) {
+      if (IsDraining()) {
+        return GetStatus();
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= effective_publish_deadline) {
+        absl::Status err = absl::DeadlineExceededError(
+            "PullSendSession deadline exceeded before PublishBundles");
+        Finish(err);
+        return err;
+      }
+      const absl::Duration timeout =
+          absl::FromChrono(effective_publish_deadline - now);
+      ::tpu_sync::proto::PublishBundlesRequest pub_req;
+      pub_req.set_uuid(uuid_);
+      for (uint64_t bundle_id : bundle_ids) {
+        pub_req.add_bundle_ids(bundle_id);
+      }
+      pub_req.set_peer_endpoint(publish_peer_endpoint_);
+      absl::Status publish_status =
+          control_pipe_->client()
+              ->Call(target_controller, pub_req, timeout)
+              .status();
+      if (!publish_status.ok()) {
+        Finish(publish_status);
+        return publish_status;
+      }
     }
     return absl::OkStatus();
   }
@@ -1123,6 +1193,10 @@ class PullSendSession final
   }
 
  private:
+  ControlPipe* const control_pipe_;
+  const BundlesByController bundles_by_controller_;
+  const std::string publish_peer_endpoint_;
+  const std::chrono::steady_clock::time_point publish_deadline_;
   absl::flat_hash_set<uint64_t> valid_buffer_ids_;
   absl::Mutex entries_mu_;
   absl::flat_hash_map<WeightChunkBatchKey, ServeEntry> entries_
@@ -1577,6 +1651,36 @@ WeightSendSession::CreatePullSendSession(
       ParsedSendSpecs parsed,
       ParseSendSpecs("PullSendSession", specs, host_buffer_provider));
 
+  BundlesByController bundles_by_controller;
+  if (!options.controller_address.empty() ||
+      !options.bundle_controllers.empty()) {
+    if (options.control_pipe == nullptr ||
+        options.control_pipe->client() == nullptr) {
+      return absl::InvalidArgumentError(
+          "PullSendSession requires a non-null control_pipe with a client "
+          "when bundle controllers are configured");
+    }
+    if (options.publish_peer_endpoint.empty()) {
+      return absl::InvalidArgumentError(
+          "PullSendSession requires a non-empty publish_peer_endpoint when "
+          "bundle controllers are configured");
+    }
+    for (const WeightTransferSpec& spec : specs) {
+      auto it = options.bundle_controllers.find(spec.bundle_id);
+      const absl::string_view resolved =
+          it != options.bundle_controllers.end()
+              ? absl::string_view(it->second)
+              : absl::string_view(options.controller_address);
+      if (resolved.empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "PullSendSession has no controller_address or bundle_controllers "
+            "entry for bundle_id=",
+            spec.bundle_id));
+      }
+      bundles_by_controller[std::string(resolved)].push_back(spec.bundle_id);
+    }
+  }
+
   absl::flat_hash_map<WeightChunkBatchKey, PullSendSession::ServeEntry> entries;
   absl::flat_hash_map<WeightChunkBatchKey, absl::flat_hash_set<std::string>>
       peers_by_key;
@@ -1611,8 +1715,14 @@ WeightSendSession::CreatePullSendSession(
     total_expected += serve_entry.expected_pulls;
   }
 
-  return std::make_shared<PullSendSession>(parsed.uuid, std::move(entries),
-                                           total_expected, std::move(options));
+  ControlPipe* const control_pipe = options.control_pipe;
+  std::string publish_peer_endpoint = std::move(options.publish_peer_endpoint);
+  const std::chrono::steady_clock::time_point publish_deadline =
+      options.publish_deadline;
+  return std::make_shared<PullSendSession>(
+      parsed.uuid, std::move(entries), total_expected, control_pipe,
+      std::move(bundles_by_controller), std::move(publish_peer_endpoint),
+      publish_deadline, std::move(options));
 }
 
 }  // namespace tpu_raiden::weight_sync

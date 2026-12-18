@@ -20,15 +20,18 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
@@ -52,6 +55,20 @@ struct WeightSendSessionOptions {
   // Optional worker concurrency cap for V2 HostTransferPlan push-send sessions
   // (0 uses the default).
   int max_concurrency = 0;
+  // Optional pull-send publishing configuration: non-owning |control_pipe|
+  // (must outlive the session) whose client publishes |publish_peer_endpoint|
+  // via PublishBundlesRequest in PullSendSession::Start(). When
+  // |controller_address| or |bundle_controllers| is non-empty, every bundle in
+  // |specs| must resolve to a non-empty controller endpoint, and both
+  // |control_pipe| and |publish_peer_endpoint| must be set.
+  ControlPipe* control_pipe = nullptr;
+  std::string controller_address;
+  absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
+  std::string publish_peer_endpoint;
+  // Optional upper bound on the PublishBundles phase in PullSendSession::Start
+  // (further capped by |deadline| and a finite internal maximum).
+  std::chrono::steady_clock::time_point publish_deadline =
+      std::chrono::steady_clock::time_point::max();
 };
 
 // Base class for whole-model weight send sessions implementing TransferSession

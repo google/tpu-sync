@@ -272,6 +272,12 @@ WeightTransferSessionManager::CreateSession(
                     .host_buffer_owner = std::move(options.host_buffer_owner),
                     .data_ready_future_provider =
                         std::move(options.data_ready_future_provider),
+                    .control_pipe = control_pipe_,
+                    .controller_address = std::move(options.controller_address),
+                    .bundle_controllers = std::move(options.bundle_controllers),
+                    .publish_peer_endpoint =
+                        std::move(options.publish_peer_endpoint),
+                    .publish_deadline = options.publish_deadline,
                 });
           case WeightTransferSessionType::kPushReceive:
             return WeightReceiveSession::CreatePushReceiveSession(

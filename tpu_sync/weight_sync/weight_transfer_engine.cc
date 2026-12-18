@@ -16,10 +16,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,10 +32,14 @@
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
@@ -71,6 +77,137 @@ constexpr size_t kMaxEndpointLength = 1024;
 // Hard upper bound on a single WaitWeightTransfer wait duration even when no
 // finite request timeout or ControlPipe deadline is present.
 constexpr absl::Duration kMaxWaitDuration = absl::Minutes(10);
+// Hard upper bound on the PublishBundles seeding phase in StartTransfer().
+constexpr absl::Duration kMaxPublishDuration = absl::Minutes(2);
+
+std::string FormatEndpoint(absl::string_view host, int port) {
+  if (absl::StrContains(host, ':') && host.front() != '[') {
+    return absl::StrCat("[", host, "]:", port);
+  }
+  return absl::StrCat(host, ":", port);
+}
+
+absl::Status ValidateDataHost(absl::string_view data_host) {
+  if (data_host.empty()) {
+    return absl::InvalidArgumentError(
+        "WeightTransferEngine data_host must not be empty");
+  }
+  if (data_host.size() > kMaxEndpointLength) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("WeightTransferEngine data_host exceeds ",
+                     kMaxEndpointLength, " bytes"));
+  }
+  for (unsigned char c : data_host) {
+    if (std::isspace(c)) {
+      return absl::InvalidArgumentError(
+          "WeightTransferEngine data_host must not contain whitespace");
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ValidateHostPortEndpoint(absl::string_view endpoint,
+                                      absl::string_view field_name) {
+  if (endpoint.empty() || endpoint.size() > kMaxEndpointLength) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        field_name, " must be non-empty and at most ", kMaxEndpointLength,
+        " bytes"));
+  }
+  for (unsigned char c : endpoint) {
+    if (c <= 0x20 || c >= 0x7f || c == '/') {
+      return absl::InvalidArgumentError(absl::StrCat(
+          field_name,
+          " must be a host:port endpoint without URI schemes, whitespace, or "
+          "control characters"));
+    }
+  }
+  absl::string_view port_str;
+  if (endpoint.front() == '[') {
+    const size_t close_bracket = endpoint.find("]:");
+    if (close_bracket == absl::string_view::npos || close_bracket == 1) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(field_name, " must be a valid [ipv6]:port endpoint"));
+    }
+    const absl::string_view host = endpoint.substr(1, close_bracket - 1);
+    if (absl::StrContains(host, '[') || absl::StrContains(host, ']')) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          field_name, " contains unbalanced brackets in IPv6 host"));
+    }
+    port_str = endpoint.substr(close_bracket + 2);
+  } else {
+    const size_t colon = endpoint.find(':');
+    if (colon == absl::string_view::npos || colon == 0 ||
+        endpoint.find(':', colon + 1) != absl::string_view::npos) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(field_name, " must be a valid host:port endpoint"));
+    }
+    port_str = endpoint.substr(colon + 1);
+  }
+  if (port_str.empty() ||
+      !std::all_of(port_str.begin(), port_str.end(),
+                   [](unsigned char c) { return std::isdigit(c) != 0; })) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        field_name, " must have a numeric port in [1, ", kMaxPort, "]"));
+  }
+  int port = 0;
+  if (!absl::SimpleAtoi(port_str, &port) || port <= 0 || port > kMaxPort) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(field_name, " port must be in [1, ", kMaxPort, "]"));
+  }
+  return absl::OkStatus();
+}
+
+std::chrono::steady_clock::time_point ComputePublishDeadline(
+    std::chrono::steady_clock::time_point session_deadline,
+    absl::Time rpc_deadline) {
+  const auto now = std::chrono::steady_clock::now();
+  auto effective = now + absl::ToChronoMilliseconds(kMaxPublishDuration);
+  if (session_deadline < effective) {
+    effective = session_deadline;
+  }
+  if (rpc_deadline != absl::InfiniteFuture()) {
+    const absl::Duration rpc_remaining = rpc_deadline - absl::Now();
+    if (rpc_remaining <= absl::ZeroDuration()) {
+      return now;
+    }
+    if (rpc_remaining < kMaxPublishDuration) {
+      const auto rpc_tp = now + absl::ToChronoNanoseconds(rpc_remaining);
+      if (rpc_tp < effective) {
+        effective = rpc_tp;
+      }
+    }
+  }
+  return effective;
+}
+
+using BundlesByController = std::map<std::string, std::vector<uint64_t>>;
+
+template <typename MapT>
+absl::StatusOr<BundlesByController> GroupBundlesByController(
+    absl::Span<const WeightTransferSpec> specs, const MapT& bundle_controllers,
+    absl::string_view default_controller, absl::string_view mode_name) {
+  BundlesByController grouped;
+  for (const WeightTransferSpec& spec : specs) {
+    auto it = bundle_controllers.find(spec.bundle_id);
+    const absl::string_view resolved = it != bundle_controllers.end()
+                                           ? absl::string_view(it->second)
+                                           : default_controller;
+    if (resolved.empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          mode_name, " has no controller_address or bundle_controllers ",
+          "entry for bundle_id=", spec.bundle_id));
+    }
+    grouped[std::string(resolved)].push_back(spec.bundle_id);
+  }
+  return grouped;
+}
+
+std::string FormatBundlesByController(const BundlesByController& grouped) {
+  return absl::StrJoin(grouped, ", ", [](std::string* out, const auto& entry) {
+    absl::StrAppend(out, entry.first, "=[", absl::StrJoin(entry.second, ", "),
+                    "]");
+  });
+}
 
 ControlPipeConfig ResolveControlPipeConfig(
     const std::optional<ControlPipeConfig>& override_config) {
@@ -159,29 +296,26 @@ absl::Status ValidateStartRequest(
           ".bundle_controllers count exceeds ", kMaxBundleIdsPerRequest));
     }
     for (const auto& [bundle_id, endpoint] : bundle_controllers) {
-      if (endpoint.empty() || endpoint.size() > kMaxEndpointLength) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            "StartWeightTransferRequest ", field_prefix, ".bundle_controllers[",
-            bundle_id, "] must be non-empty and at most ", kMaxEndpointLength,
-            " bytes"));
-      }
+      ABSL_RETURN_IF_ERROR(ValidateHostPortEndpoint(
+          endpoint, absl::StrCat("StartWeightTransferRequest ", field_prefix,
+                                 ".bundle_controllers[", bundle_id, "]")));
     }
     return absl::OkStatus();
   };
   if (req.has_pull_send()) {
-    if (req.pull_send().controller_address().size() > kMaxEndpointLength) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "StartWeightTransferRequest pull_send.controller_address exceeds ",
-          kMaxEndpointLength, " bytes"));
+    if (!req.pull_send().controller_address().empty()) {
+      ABSL_RETURN_IF_ERROR(ValidateHostPortEndpoint(
+          req.pull_send().controller_address(),
+          "StartWeightTransferRequest pull_send.controller_address"));
     }
     ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
         req.pull_send().bundle_controllers(), "pull_send"));
   }
   if (req.has_pull_receive()) {
-    if (req.pull_receive().controller_address().size() > kMaxEndpointLength) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "StartWeightTransferRequest pull_receive.controller_address exceeds ",
-          kMaxEndpointLength, " bytes"));
+    if (!req.pull_receive().controller_address().empty()) {
+      ABSL_RETURN_IF_ERROR(ValidateHostPortEndpoint(
+          req.pull_receive().controller_address(),
+          "StartWeightTransferRequest pull_receive.controller_address"));
     }
     ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
         req.pull_receive().bundle_controllers(), "pull_receive"));
@@ -421,6 +555,7 @@ WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
           absl::StrCat("WeightTransferEngine data_port must be in [0, ",
                        kMaxPort, "], got ", options.data_port));
     }
+    ABSL_RETURN_IF_ERROR(ValidateDataHost(options.data_host));
   }
   if (options.control_port < 0 || options.control_port > kMaxPort) {
     return absl::InvalidArgumentError(
@@ -487,10 +622,10 @@ void WeightTransferEngine::RegisterControlHandlers() {
 
   if (!options_.control_mode) {
     dispatcher.RegisterHandler<::tpu_sync::proto::StartWeightTransferRequest>(
-        [this](const ControlContext& /*ctx*/,
+        [this](const ControlContext& ctx,
                const ::tpu_sync::proto::StartWeightTransferRequest& req)
             -> absl::StatusOr<::tpu_sync::proto::StartWeightTransferResponse> {
-          ABSL_RETURN_IF_ERROR(StartTransfer(req));
+          ABSL_RETURN_IF_ERROR(StartTransfer(req, ctx.deadline));
           return ::tpu_sync::proto::StartWeightTransferResponse{};
         },
         HandlerOptions<::tpu_sync::proto::StartWeightTransferRequest>()
@@ -622,7 +757,8 @@ absl::Status WeightTransferEngine::RegisterHostTransferPlan(
 }
 
 absl::Status WeightTransferEngine::StartTransfer(
-    const ::tpu_sync::proto::StartWeightTransferRequest& request) {
+    const ::tpu_sync::proto::StartWeightTransferRequest& request,
+    absl::Time rpc_deadline) {
   ABSL_RETURN_IF_ERROR(ValidateStartRequest(request));
   ABSL_ASSIGN_OR_RETURN(const WeightTransferSessionType session_type,
                         ToSessionType(request));
@@ -680,7 +816,7 @@ absl::Status WeightTransferEngine::StartTransfer(
                            absl::MakeConstSpan(request.bundle_ids())));
   }
 
-  absl::MutexLock lock(mu_);
+  absl::ReleasableMutexLock lock(mu_);
   if (state_ == State::kStopped) {
     return absl::FailedPreconditionError(
         "WeightTransferEngine has been shut down");
@@ -703,8 +839,15 @@ absl::Status WeightTransferEngine::StartTransfer(
     }
   }
 
+  const std::string publish_peer_endpoint =
+      transport_server_ != nullptr
+          ? FormatEndpoint(options_.data_host, transport_server_->local_port())
+          : "";
+  const std::chrono::steady_clock::time_point deadline =
+      ComputeDeadline(request.timeout_ms());
+
   WeightTransferSessionOptions session_options;
-  session_options.deadline = ComputeDeadline(request.timeout_ms());
+  session_options.deadline = deadline;
   if (is_receive) {
     session_options.on_layer_received =
         [store = host_staging_](uint64_t layer_idx) {
@@ -716,6 +859,7 @@ absl::Status WeightTransferEngine::StartTransfer(
       session_options.bundle_controllers.insert(
           request.pull_receive().bundle_controllers().begin(),
           request.pull_receive().bundle_controllers().end());
+      session_options.publish_peer_endpoint = publish_peer_endpoint;
     }
   } else {
     session_options.host_buffer_owner = host_staging_;
@@ -723,6 +867,16 @@ absl::Status WeightTransferEngine::StartTransfer(
         [store = host_staging_](size_t layer_idx) {
           return store->GetDataReadyFuture(layer_idx);
         };
+    if (request.has_pull_send()) {
+      session_options.controller_address =
+          request.pull_send().controller_address();
+      session_options.bundle_controllers.insert(
+          request.pull_send().bundle_controllers().begin(),
+          request.pull_send().bundle_controllers().end());
+      session_options.publish_peer_endpoint = publish_peer_endpoint;
+      session_options.publish_deadline =
+          ComputePublishDeadline(deadline, rpc_deadline);
+    }
   }
 
   const uint64_t session_id = next_session_id_++;
@@ -742,10 +896,9 @@ absl::Status WeightTransferEngine::StartTransfer(
             absl::MakeConstSpan(request.bundle_ids()), dst_jobs,
             std::move(session_options)));
   } else {
-    ABSL_ASSIGN_OR_RETURN(
-        session,
-        session_manager_->CreateSession(session_id, session_type, legacy_specs,
-                                        std::move(session_options)));
+    ABSL_ASSIGN_OR_RETURN(session, session_manager_->CreateSession(
+                                       session_id, session_type, legacy_specs,
+                                       std::move(session_options)));
   }
 
   // CreateSession permits a receive for the same uuid while sends are still
@@ -763,10 +916,83 @@ absl::Status WeightTransferEngine::StartTransfer(
     host_staging_->Reset(request.uuid());
   }
 
-  absl::Status start_status = session->Start();
+  // Release |mu_| before session->Start() because PullSendSession::Start()
+  // issues synchronous PublishBundles RPCs over |control_pipe_|.
+  lock.Release();
+
+  auto cleanup_failed_session = [&](const absl::Status& err) {
+    // Finish and drain the session outside |mu_| with a shutdown_scope_ wakeup
+    // so an in-flight PullChunksReactor cannot circularly deadlock Shutdown()
+    // Step 2 (control_pipe->server()->Stop()) waiting for Step 5
+    // (transport_server->Stop()).
+    session->Finish(err);
+    tsl::Future<> done_future = session->GetDoneFuture();
+    if (!done_future.IsReady() && !shutdown_scope_.cancelled()) {
+      struct DrainState {
+        absl::Mutex mu;
+        bool done ABSL_GUARDED_BY(mu) = false;
+
+        void Notify() {
+          absl::MutexLock lock(mu);
+          done = true;
+        }
+
+        bool IsDone() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) { return done; }
+      };
+      auto drain_state = std::make_shared<DrainState>();
+      absl::StatusOr<CancelScope::Registration> drain_cancel =
+          shutdown_scope_.OnCancel([drain_state]() { drain_state->Notify(); });
+      if (drain_cancel.ok()) {
+        done_future.OnReady(
+            [drain_state](const absl::Status&) { drain_state->Notify(); });
+        absl::MutexLock lock(drain_state->mu);
+        drain_state->mu.Await(
+            absl::Condition(drain_state.get(), &DrainState::IsDone));
+      }
+      // |drain_cancel| is destroyed after |drain_state->mu| is released so
+      // ~Registration() cannot deadlock with Shutdown() invoking the callback.
+    }
+    if (shutdown_scope_.cancelled()) {
+      return;
+    }
+    absl::MutexLock cleanup_lock(mu_);
+    if (session_manager_ != nullptr) {
+      session_manager_->DeleteSession(session_id, err).IgnoreError();
+    }
+  };
+
+  absl::Status start_status;
+  {
+    // Cancel |session| immediately if Shutdown() runs while Start() is issuing
+    // PublishBundles RPCs so this RPC handler unwinds before
+    // control_pipe->server()->Stop() waits for in-flight handlers.
+    absl::StatusOr<CancelScope::Registration> cancel_reg =
+        shutdown_scope_.OnCancel([session]() {
+          session->Finish(
+              absl::CancelledError("WeightTransferEngine shut down"));
+        });
+    if (!cancel_reg.ok()) {
+      start_status = absl::CancelledError("WeightTransferEngine shut down");
+    } else {
+      start_status = session->Start();
+    }
+  }
   if (!start_status.ok()) {
-    session_manager_->DeleteSession(session_id, start_status).IgnoreError();
+    cleanup_failed_session(start_status);
     return start_status;
+  }
+
+  if (request.has_pull_receive() && !plan->is_v2()) {
+    if (absl::StatusOr<BundlesByController> grouped = GroupBundlesByController(
+            legacy_specs, request.pull_receive().bundle_controllers(),
+            request.pull_receive().controller_address(), "PullReceive");
+        grouped.ok()) {
+      LOG(INFO) << "WeightTransferEngine::StartTransfer (pull_receive, uuid="
+                << request.uuid() << ", plan_id=" << request.plan_id()
+                << ", peer=" << publish_peer_endpoint
+                << "): " << grouped->size() << " bundle controller(s): "
+                << FormatBundlesByController(*grouped);
+    }
   }
 
   return absl::OkStatus();

@@ -59,6 +59,10 @@ class WeightTransferEngine {
 
   struct Options {
     // Data plane.
+    // Hostname or IP advertised as this worker's data-plane peer endpoint
+    // ("<data_host>:<bound_data_port>") when publishing ready bundles in pull
+    // mode.
+    std::string data_host = "127.0.0.1";
     // Port to bind the data transport server on; 0 selects an ephemeral port.
     int data_port = 0;
     GrpcTransportClientConfig client_config;
@@ -154,7 +158,8 @@ class WeightTransferEngine {
 
   void RegisterControlHandlers();
   absl::Status StartTransfer(
-      const ::tpu_sync::proto::StartWeightTransferRequest& request);
+      const ::tpu_sync::proto::StartWeightTransferRequest& request,
+      absl::Time rpc_deadline = absl::InfiniteFuture());
   absl::Status WaitTransfer(uint64_t uuid, int64_t timeout_ms = 0,
                             absl::Time rpc_deadline = absl::InfiniteFuture());
   absl::Status InstallWeights(

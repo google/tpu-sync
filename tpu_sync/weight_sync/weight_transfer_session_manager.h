@@ -64,13 +64,15 @@ struct WeightTransferSessionOptions {
 
   // Receive-only (kPushReceive, kPullReceive).
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
-  // Required for kPullReceive: default controller address and optional
-  // per-bundle controller overrides queried/published via the manager's
-  // ControlPipe, plus local data-plane endpoint ("host:port") published via
-  // PublishBundlesRequest as each bundle completes.
+  // Pull-mode (kPullSend, kPullReceive): default controller address and
+  // optional per-bundle controller overrides queried/published via the
+  // manager's ControlPipe, plus local data-plane endpoint ("host:port")
+  // published via PublishBundlesRequest.
   std::string controller_address;
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
   std::string publish_peer_endpoint;
+  std::chrono::steady_clock::time_point publish_deadline =
+      std::chrono::steady_clock::time_point::max();
 };
 
 // Manages weight transfer sessions keyed by caller-provided session_id, while
@@ -86,8 +88,8 @@ class WeightTransferSessionManager {
 
   // |client| (required for push-send/pull-receive), optional |delegate|
   // (registers passive kPushReceive and kPullSend sessions by transfer uuid),
-  // and optional |control_pipe| (required for kPullReceive) are non-owning and
-  // must outlive this manager.
+  // and optional |control_pipe| (required for pull-mode discovery/publishing)
+  // are non-owning and must outlive this manager.
   WeightTransferSessionManager(GrpcTransportClient* client,
                                WeightGrpcTransportDelegate* delegate,
                                HostBufferProvider host_buffer_provider,

@@ -1846,5 +1846,194 @@ TEST(WeightSendSessionTest,
   server.Stop();
 }
 
+TEST(WeightSendSessionTest,
+     PullSendStartPublishesBundlesToDistributedControllersAndValidatesOptions) {
+  constexpr uint64_t kUuid = 9400;
+  std::vector<uint8_t> buf0 = {1, 2, 3, 4};
+  std::vector<uint8_t> buf1 = {5, 6, 7, 8};
+  std::vector<uint8_t> buf2 = {9, 10, 11, 12};
+  auto buffer_provider = [&](uint64_t buffer_id, uint32_t shard_id)
+      -> absl::StatusOr<absl::Span<const uint8_t>> {
+    if (shard_id != 0) return absl::NotFoundError("unexpected shard");
+    if (buffer_id == 0) return absl::MakeConstSpan(buf0);
+    if (buffer_id == 1) return absl::MakeConstSpan(buf1);
+    if (buffer_id == 2) return absl::MakeConstSpan(buf2);
+    return absl::NotFoundError("unexpected buffer");
+  };
+
+  auto make_spec = [&](uint64_t bundle_id, int layer_idx) {
+    ::tpu_sync::rpc::StartTransferRequest req;
+    req.set_uuid(kUuid);
+    auto* entry = (*req.mutable_shard_push_schedules())[0].add_entries();
+    entry->set_layer_idx(layer_idx);
+    entry->set_dst_shard_idx(0);
+    entry->set_src_offset_bytes(0);
+    entry->set_dst_offset_bytes(0);
+    entry->set_size_bytes(4);
+    return WeightTransferSpec{.bundle_id = bundle_id,
+                              .request = std::move(req)};
+  };
+  const std::vector<WeightTransferSpec> specs = {
+      make_spec(10, 0),
+      make_spec(11, 1),
+      make_spec(20, 2),
+  };
+
+  struct RecordedPublish {
+    uint64_t uuid = 0;
+    std::vector<uint64_t> bundle_ids;
+    std::string peer_endpoint;
+  };
+  absl::Mutex mu;
+  std::vector<RecordedPublish> ctrl0_publishes;
+  std::vector<RecordedPublish> ctrl1_publishes;
+  bool fail_ctrl1 = false;
+
+  auto start_controller =
+      [&](std::vector<RecordedPublish>* recorded,
+          bool* fail_flag) -> absl::StatusOr<TestPeerController> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ControlPipe> pipe,
+                          CreateGrpcControlPipe());
+    pipe->server()
+        ->dispatcher()
+        .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+            [&mu, recorded, fail_flag](
+                const ControlContext& /*ctx*/,
+                const ::tpu_sync::proto::PublishBundlesRequest& req)
+                -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+              absl::MutexLock lock(mu);
+              if (fail_flag != nullptr && *fail_flag) {
+                return absl::UnavailableError("controller unavailable");
+              }
+              recorded->push_back(RecordedPublish{
+                  .uuid = req.uuid(),
+                  .bundle_ids = std::vector<uint64_t>(req.bundle_ids().begin(),
+                                                      req.bundle_ids().end()),
+                  .peer_endpoint = req.peer_endpoint(),
+              });
+              return ::tpu_sync::proto::PublishBundlesResponse{};
+            });
+    ABSL_ASSIGN_OR_RETURN(int port, pipe->server()->Start(0));
+    return TestPeerController{
+        .pipe = std::move(pipe),
+        .address = absl::StrCat("127.0.0.1:", port),
+    };
+  };
+
+  auto ctrl0 = start_controller(&ctrl0_publishes, /*fail_flag=*/nullptr);
+  auto ctrl1 = start_controller(&ctrl1_publishes, &fail_ctrl1);
+  ASSERT_THAT(ctrl0, IsOk());
+  ASSERT_THAT(ctrl1, IsOk());
+
+  // Validation: null control_pipe, empty publish_peer_endpoint, and missing
+  // bundle mapping are all rejected at session creation.
+  EXPECT_THAT(
+      WeightSendSession::CreatePullSendSession(
+          specs, buffer_provider,
+          WeightSendSessionOptions{
+              .bundle_controllers = {{10, ctrl0->address},
+                                     {11, ctrl0->address},
+                                     {20, ctrl1->address}},
+              .publish_peer_endpoint = "127.0.0.1:9000",
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("control_pipe")));
+  EXPECT_THAT(
+      WeightSendSession::CreatePullSendSession(
+          specs, buffer_provider,
+          WeightSendSessionOptions{
+              .control_pipe = ctrl0->pipe.get(),
+              .bundle_controllers = {{10, ctrl0->address},
+                                     {11, ctrl0->address},
+                                     {20, ctrl1->address}},
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("publish_peer_endpoint")));
+  EXPECT_THAT(
+      WeightSendSession::CreatePullSendSession(
+          specs, buffer_provider,
+          WeightSendSessionOptions{
+              .control_pipe = ctrl0->pipe.get(),
+              .bundle_controllers = {{10, ctrl0->address},
+                                     {11, ctrl0->address}},
+              .publish_peer_endpoint = "127.0.0.1:9000",
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("bundle_id=20")));
+
+  // Creation alone must not publish; Start() sends batched PublishBundles RPCs
+  // to each bundle's assigned controller.
+  auto session = WeightSendSession::CreatePullSendSession(
+      specs, buffer_provider,
+      WeightSendSessionOptions{
+          .control_pipe = ctrl0->pipe.get(),
+          .bundle_controllers = {{10, ctrl0->address},
+                                 {11, ctrl0->address},
+                                 {20, ctrl1->address}},
+          .publish_peer_endpoint = "127.0.0.1:9000",
+      });
+  ASSERT_THAT(session, IsOk());
+  {
+    absl::MutexLock lock(mu);
+    EXPECT_TRUE(ctrl0_publishes.empty());
+    EXPECT_TRUE(ctrl1_publishes.empty());
+  }
+
+  ASSERT_THAT((*session)->Start(), IsOk());
+  {
+    absl::MutexLock lock(mu);
+    ASSERT_EQ(ctrl0_publishes.size(), 1u);
+    EXPECT_EQ(ctrl0_publishes[0].uuid, kUuid);
+    EXPECT_THAT(ctrl0_publishes[0].bundle_ids, ElementsAre(10, 11));
+    EXPECT_EQ(ctrl0_publishes[0].peer_endpoint, "127.0.0.1:9000");
+
+    ASSERT_EQ(ctrl1_publishes.size(), 1u);
+    EXPECT_EQ(ctrl1_publishes[0].uuid, kUuid);
+    EXPECT_THAT(ctrl1_publishes[0].bundle_ids, ElementsAre(20));
+    EXPECT_EQ(ctrl1_publishes[0].peer_endpoint, "127.0.0.1:9000");
+  }
+  (*session)->Finish(absl::OkStatus());
+
+  // Publish failure in Start() surfaces the error and settles the session.
+  {
+    absl::MutexLock lock(mu);
+    fail_ctrl1 = true;
+  }
+  auto failing_session = WeightSendSession::CreatePullSendSession(
+      specs, buffer_provider,
+      WeightSendSessionOptions{
+          .control_pipe = ctrl0->pipe.get(),
+          .bundle_controllers = {{10, ctrl0->address},
+                                 {11, ctrl0->address},
+                                 {20, ctrl1->address}},
+          .publish_peer_endpoint = "127.0.0.1:9000",
+      });
+  ASSERT_THAT(failing_session, IsOk());
+  EXPECT_THAT((*failing_session)->Start(),
+              StatusIs(absl::StatusCode::kUnavailable));
+  EXPECT_THAT((*failing_session)->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kUnavailable));
+
+  // Expired publish_deadline fails Start() with DeadlineExceeded even when
+  // session deadline is infinite.
+  auto expired_publish = WeightSendSession::CreatePullSendSession(
+      specs, buffer_provider,
+      WeightSendSessionOptions{
+          .control_pipe = ctrl0->pipe.get(),
+          .bundle_controllers = {{10, ctrl0->address},
+                                 {11, ctrl0->address},
+                                 {20, ctrl1->address}},
+          .publish_peer_endpoint = "127.0.0.1:9000",
+          .publish_deadline =
+              std::chrono::steady_clock::now() - std::chrono::seconds(1),
+      });
+  ASSERT_THAT(expired_publish, IsOk());
+  EXPECT_THAT((*expired_publish)->Start(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+  EXPECT_THAT((*expired_publish)->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kDeadlineExceeded));
+
+  ctrl1->pipe->server()->Stop();
+  ctrl0->pipe->server()->Stop();
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync

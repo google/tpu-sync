@@ -340,10 +340,16 @@ cc_library(
         "//tpu_sync/common/control_pipe:control_pipe_types",
         "//tpu_sync/weight_sync:host_staging_store",
         "//tpu_sync/weight_sync:weight_transfer_engine",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
         "@nanobind",
+        "@rules_python//python/cc:current_py_cc_headers",
     ],
 )
 

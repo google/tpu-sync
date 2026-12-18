@@ -2461,6 +2461,103 @@ class BroadcastEngineTest(absltest.TestCase):
     self.assertIs(relay_plans[0].peer_control_endpoints, endpoint_map)
     self.assertIs(relay_plans[0].peer_control_endpoints_key, endpoint_key)
 
+  def test_remote_broadcast_forwards_skip_tiling_to_destination_controller(
+      self,
+  ) -> None:
+    """Verifies receivers on a remote controller get skip_tiling with skip_d2h.
+
+    Both flags configure how the host staging buffer is interpreted. The local
+    sender sees the plan's skip_tiling map through start_transfer, so a
+    receiver armed through register_transfer_schedule without it re-tiles
+    according to an empty map while the sender detiled according to a
+    populated one. Nothing detects that: no bounds check fires, the chunk
+    counts still match, the transfer reports success, and the landed weights
+    are silently wrong.
+    """
+    skip_tiling = {7: True, 9: False}
+    src = RaidenId("trainer", "0", "w")
+    seed = RaidenId("sampler", "0", "w")
+    relay = RaidenId("sampler", "1", "w")
+    data_addresses = {
+        src: ["10.0.0.1:8000"],
+        seed: ["10.0.1.0:8000"],
+        relay: ["10.0.1.1:8000"],
+    }
+    final_plan = raiden_controller.TransferPlan(
+        src_units=[src],
+        dst_units=[seed, relay],
+        plan=None,
+        worker_data_addresses=data_addresses,
+        uuid=101,
+        is_weight_sync=True,
+        skip_d2h=True,
+        skip_tiling=skip_tiling,
+    )
+    # The trainer -> seed hop of a stage group arms each receiver from its
+    # own receiver plan; the seed -> relay hop and the slice-list hops arm a
+    # single plan. All of them cross the controller boundary.
+    stage_group = controller_types.StageBroadcastGroup(
+        pool_group=0,
+        layer_group_idx=0,
+        src_units=[src],
+        dst_units=[seed, relay],
+        stage_ordered_vars_by_unit={src: [(7, 10)]},
+        canonical_variable_plans={
+            src: {10: {0: [(0, 0, 0, 512, 0, 0, 512, 512, 1)]}}
+        },
+        canonical_relay_plans={10: {0: [(0, 512, 0)]}},
+        data_addresses=data_addresses,
+    )
+    slice_group = [(
+        (src, 0, 0, 0, 512, 0, 1, 7, 0),
+        [
+            (seed, "10.0.1.0:8000", 0, 0, 0, 0),
+            (relay, "10.0.1.1:8000", 0, 0, 0, 0),
+        ],
+    )]
+
+    def _run_remote_pipeline(group, req_id):
+      recorded = []
+
+      class RecordingControllerFacade:
+        """Records the receivers armed on the destination controller."""
+
+        def __init__(self, address, name_resolver=None):
+          del address, name_resolver
+
+        def register_transfer_schedule(self, *args, **kwargs):
+          recorded.append((args[1], kwargs))
+          return True
+
+      rpc_client = RecordingWorkerRpcClient()
+      self.addCleanup(rpc_client.close)
+      engine = broadcast_engine.BroadcastEngine(
+          rpc_client, remote_controller_client_factory=RecordingControllerFacade
+      )
+      asyncio.run(
+          engine.execute_slice_broadcast_pipeline(
+              groups_list=[group],
+              final_plan=final_plan,
+              n_seed=1,
+              req_id=req_id,
+              dst_mem_type=raiden_controller.RaidenMemoryType.DRAM,
+              registered_shards={src: ["s0"]},
+              dst_controller_address="10.0.0.2:9000",
+              pipeline_target_stages=1,
+          )
+      )
+      return recorded
+
+    for name, group in (("stage", stage_group), ("slice", slice_group)):
+      with self.subTest(group=name):
+        recorded = _run_remote_pipeline(group, f"req_{name}")
+        self.assertCountEqual(
+            [u for dst_units, _ in recorded for u in dst_units], [seed, relay]
+        )
+        for _, kwargs in recorded:
+          self.assertTrue(kwargs.get("skip_d2h"))
+          self.assertEqual(kwargs.get("skip_tiling"), skip_tiling)
+
 
 if __name__ == "__main__":
   absltest.main()

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -365,6 +366,11 @@ class KVCacheStoreBackend {
     std::shared_ptr<WriteRemoteCancel> cancel;
   };
 
+  // Claims an accepted write before releasing its pins and publishing its
+  // verdict. A false return means another path already took the write.
+  // Shutdown() drains callbacks before the caller's state is destroyed.
+  using ClaimRemoteWriteFn = std::function<bool()>;
+
   // Offers `block_hashes` to `dst_raiden_id` and blocks until the ack (not
   // the bytes). `requested_deadline` is how long the destination may hold
   // its landing blocks; `hold_window` is the call's deadline. The tracker's
@@ -373,7 +379,8 @@ class KVCacheStoreBackend {
       const RaidenId& dst_raiden_id, absl::Span<const std::string> block_hashes,
       absl::Span<const int32_t> src_host_block_ids,
       absl::Duration requested_deadline, absl::Duration hold_window,
-      BlockTracker* absl_nonnull save_tracker) {
+      BlockTracker* absl_nonnull save_tracker,
+      ClaimRemoteWriteFn claim_remote_write = nullptr) {
     CHECK(save_tracker != nullptr);
     return absl::FailedPreconditionError(
         "A remote save requires a HostOffloadBackend at tier 0");

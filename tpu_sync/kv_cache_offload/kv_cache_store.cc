@@ -2505,9 +2505,10 @@ absl::Status KVCacheStore::SaveRemote(
 
   BlockTracker* save_tracker =
       (owner == SaveOwner::kApplication) ? &save_tracker_ : &sweep_tracker_;
-  auto ack_res =
-      backend->BeginWriteRemote(dst_raiden_id, block_hashes, src_host_block_ids,
-                                hold - kRemoteWriteMargin, hold, save_tracker);
+  auto ack_res = backend->BeginWriteRemote(
+      dst_raiden_id, block_hashes, src_host_block_ids,
+      hold - kRemoteWriteMargin, hold, save_tracker,
+      [this, op_key] { return TakeRemoteWrite(op_key).has_value(); });
   if (!ack_res.ok()) {
     backend->Release(block_hashes);
     save_tracker->RemovePending(block_hashes);

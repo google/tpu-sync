@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **POSIX storage on-disk directory layout:** `PosixPathMapper::MapKey` now
+  derives `<l1>/<l2>` from `SHA-256(block_hash)` instead of the leading bytes
+  of `<hash_hex>`, so keys sharing a prefix fan out across leaf directories.
+  `<hash_hex>.bin` and `BlockKey.block_hash` are unchanged. Existing `.bin`
+  files become clean cache misses; clear stale directories on persistent mounts
+  after upgrading.
+
 ### Added
 
 - `TPU_RAIDEN_DATA_CONN_REUSE=per_transfer`: a sender closes its idle

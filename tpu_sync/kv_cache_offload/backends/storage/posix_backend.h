@@ -56,7 +56,7 @@ inline constexpr absl::string_view kPosixBackendName = "posix";
 
 inline constexpr size_t kDefaultLookupBatchSize = 32;
 
-// Prefix-directory widths, in hex characters, over the encoded block hash.
+// Prefix-directory widths, in hex characters, over SHA-256(block_hash).
 // 3 + 2 yields 16^5 == 1,048,576 leaf directories per topology namespace.
 inline constexpr size_t kHashDirL1Width = 3;
 inline constexpr size_t kHashDirL2Width = 2;
@@ -214,9 +214,10 @@ std::string FormatTopologyDir(const ParallelismConfig& parallelism);
 
 // PosixPathMapper implements the filesystem path resolution policy.
 // Maps block hash identifiers and the worker's parallelism coordinates to a
-// rank-partitioned hierarchical directory layout over the HEX-ENCODED block
-// hash (see BlockKeyMapper::MapKey):
+// rank-partitioned hierarchical directory layout (see BlockKeyMapper::MapKey):
 //   `<root_dir>/<model_name>[/<topology_dir>]/<l1>/<l2>/<hash_hex>.bin`
+// `<l1>` and `<l2>` are the first 3 and next 2 lowercase hex characters of
+// SHA-256(block_hash); `<hash_hex>` is the hex-encoded raw `block_hash`.
 // `<topology_dir>` joins with '_' one `<axis><size>_r<rank>` segment per
 // declared axis, outermost first in the fixed order pp, pcp, tp (vLLM's rank
 // layout; e.g. `pp2_r1_pcp2_r0_tp4_r3`, `pcp8_r3_tp1_r0`, `tp8_r5`). With no

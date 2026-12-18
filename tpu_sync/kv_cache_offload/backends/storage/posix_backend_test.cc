@@ -43,8 +43,10 @@
 #include <gtest/gtest.h>
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
@@ -218,7 +220,7 @@ TEST_F(StorageDriverTest, PosixPathMapperResolution) {
   EXPECT_EQ(key_default.block_hash, "hash_12345");
   EXPECT_EQ(key_default.resolved_key,
             absl::StrCat(scratch_dir_,
-                         "/llama3/tp4_r2/686/17/686173685f3132333435.bin"));
+                         "/llama3/tp4_r2/16f/75/686173685f3132333435.bin"));
 
   // Explicit rank override via KeyMappingOptions
   TF_ASSERT_OK_AND_ASSIGN(
@@ -227,7 +229,7 @@ TEST_F(StorageDriverTest, PosixPathMapperResolution) {
   EXPECT_EQ(key_rank0.block_hash, "hash_12345");
   EXPECT_EQ(key_rank0.resolved_key,
             absl::StrCat(scratch_dir_,
-                         "/llama3/tp4_r0/686/17/686173685f3132333435.bin"));
+                         "/llama3/tp4_r0/16f/75/686173685f3132333435.bin"));
 
   // Explicit rank and tp_size override via KeyMappingOptions
   TF_ASSERT_OK_AND_ASSIGN(
@@ -236,11 +238,11 @@ TEST_F(StorageDriverTest, PosixPathMapperResolution) {
                     {.parallelism = {.tp_size = 8, .tp_rank = 3}}));
   EXPECT_EQ(key_override.resolved_key,
             absl::StrCat(scratch_dir_,
-                         "/llama3/tp8_r3/686/17/686173685f3132333435.bin"));
+                         "/llama3/tp8_r3/16f/75/686173685f3132333435.bin"));
 }
 
-// The prefix directories are right-padded, so every input length yields the
-// same directory depth and the same component widths.
+// The prefix directories come from SHA-256(block_hash), so every input length
+// yields the same directory depth and the same component widths.
 TEST_F(PosixBackendTest, PosixPathMapperFixedWidthAndEmptyHashHandling) {
   PosixPathMapper mapper(scratch_dir_, "llama3",
                          ParallelismConfig{.tp_size = 1, .tp_rank = 0});
@@ -252,16 +254,16 @@ TEST_F(PosixBackendTest, PosixPathMapperFixedWidthAndEmptyHashHandling) {
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey one_byte,
                        mapper.MapKey("a", {.parallelism = {.tp_rank = 0}}));
-  EXPECT_EQ(one_byte.resolved_key, absl::StrCat(base, "/610/00/61.bin"));
+  EXPECT_EQ(one_byte.resolved_key, absl::StrCat(base, "/ca9/78/61.bin"));
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey three_bytes,
                        mapper.MapKey("abc", {.parallelism = {.tp_rank = 0}}));
-  EXPECT_EQ(three_bytes.resolved_key, absl::StrCat(base, "/616/26/616263.bin"));
+  EXPECT_EQ(three_bytes.resolved_key, absl::StrCat(base, "/ba7/81/616263.bin"));
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey four_bytes,
                        mapper.MapKey("abcd", {.parallelism = {.tp_rank = 0}}));
   EXPECT_EQ(four_bytes.resolved_key,
-            absl::StrCat(base, "/616/26/61626364.bin"));
+            absl::StrCat(base, "/88d/42/61626364.bin"));
 }
 
 // Real block hashes are raw digests, not printable text.
@@ -272,7 +274,7 @@ TEST_F(PosixBackendTest, PosixPathMapperHexEncodesArbitraryBytes) {
   const std::string binary_hash("\xff\xff\xff\xff\xff\xff\xff\xff", 8);
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey(binary_hash));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama_70b/tp8_r2/fff/ff/ffffffffffffffff.bin");
+            "/tmp/kv_cache/llama_70b/tp8_r2/12a/3a/ffffffffffffffff.bin");
   // Encoding is a storage concern: block identity stays the raw bytes.
   EXPECT_EQ(key.block_hash, binary_hash);
 }
@@ -285,11 +287,11 @@ TEST_F(PosixBackendTest, PosixPathMapperHashSeparatorBytesDoNotInjectDirs) {
   const std::string injecting_hash("\x2f\x2e\x2e\x2f", 4);  // "/../"
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey(injecting_hash));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama_70b/tp8_r2/2f2/e2/2f2e2e2f.bin");
+            "/tmp/kv_cache/llama_70b/tp8_r2/730/2d/2f2e2e2f.bin");
 
   const std::vector<absl::string_view> components =
       absl::StrSplit(key.resolved_key, '/', absl::SkipEmpty());
-  // tmp, kv_cache, llama_70b, tp8_r2, 2f2, e2, 2f2e2e2f.bin
+  // tmp, kv_cache, llama_70b, tp8_r2, 730, 2d, 2f2e2e2f.bin
   EXPECT_EQ(components.size(), 7);
   EXPECT_THAT(components, Not(Contains("..")));
   EXPECT_THAT(key.resolved_key, Not(HasSubstr("//")));
@@ -305,14 +307,68 @@ TEST_F(PosixBackendTest, PosixPathMapperNulBytesDoNotAlias) {
   TF_ASSERT_OK_AND_ASSIGN(BlockKey longer,
                        mapper.MapKey(std::string("\x01\x00\x02", 3)));
 
-  // Same leaf directory, but the NUL is preserved in distinct filenames.
+  // The NUL byte is preserved in both the SHA-256 bucket and the filename.
   EXPECT_EQ(shorter.resolved_key,
-            "/tmp/kv_cache/llama_70b/tp8_r2/010/00/0100.bin");
+            "/tmp/kv_cache/llama_70b/tp8_r2/47d/c5/0100.bin");
   EXPECT_EQ(longer.resolved_key,
-            "/tmp/kv_cache/llama_70b/tp8_r2/010/00/010002.bin");
+            "/tmp/kv_cache/llama_70b/tp8_r2/163/05/010002.bin");
   EXPECT_NE(shorter.resolved_key, longer.resolved_key);
   EXPECT_EQ(shorter.block_hash.size(), 2);
   EXPECT_EQ(longer.block_hash.size(), 3);
+}
+
+TEST_F(PosixBackendTest, PosixPathMapperSharedPrefixFansOutAcrossBuckets) {
+  PosixPathMapper mapper("/tmp/kv_cache", "llama_70b",
+                         ParallelismConfig{.tp_size = 1, .tp_rank = 0});
+  PosixPathMapper other_mapper("/tmp/kv_cache", "llama_70b",
+                               ParallelismConfig{.tp_size = 1, .tp_rank = 0});
+  constexpr absl::string_view kNamespace = "0123456789abcdef";
+  auto make_key = [&](uint32_t suffix) {
+    std::string raw(kNamespace);
+    raw.push_back(static_cast<char>((suffix >> 24) & 0xff));
+    raw.push_back(static_cast<char>((suffix >> 16) & 0xff));
+    raw.push_back(static_cast<char>((suffix >> 8) & 0xff));
+    raw.push_back(static_cast<char>(suffix & 0xff));
+    return raw;
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(BlockKey key0, mapper.MapKey(make_key(0)));
+  EXPECT_EQ(key0.resolved_key,
+            "/tmp/kv_cache/llama_70b/tp1_r0/345/3b/"
+            "3031323334353637383961626364656600000000.bin");
+  TF_ASSERT_OK_AND_ASSIGN(BlockKey key1, mapper.MapKey(make_key(1)));
+  EXPECT_EQ(key1.resolved_key,
+            "/tmp/kv_cache/llama_70b/tp1_r0/436/a7/"
+            "3031323334353637383961626364656600000001.bin");
+  TF_ASSERT_OK_AND_ASSIGN(BlockKey key0_other, other_mapper.MapKey(make_key(0)));
+  EXPECT_EQ(key0_other.resolved_key, key0.resolved_key);
+
+  absl::flat_hash_set<std::string> l1_dirs;
+  absl::flat_hash_set<std::string> l2_dirs;
+  absl::flat_hash_set<std::string> leaf_dirs;
+  absl::flat_hash_set<uint32_t> l1_mod_16;
+  for (uint32_t i = 0; i < 64; ++i) {
+    const std::string raw = make_key(i);
+    TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey(raw));
+    EXPECT_EQ(key.block_hash, raw);
+    const std::vector<absl::string_view> components =
+        absl::StrSplit(key.resolved_key, '/', absl::SkipEmpty());
+    ASSERT_EQ(components.size(), 7);
+    EXPECT_EQ(components[4].size(), kHashDirL1Width);
+    EXPECT_EQ(components[5].size(), kHashDirL2Width);
+    EXPECT_EQ(components[6], absl::StrCat(absl::BytesToHexString(raw), ".bin"));
+
+    uint32_t l1_value = 0;
+    ASSERT_TRUE(absl::SimpleHexAtoi(components[4], &l1_value));
+    l1_dirs.emplace(components[4]);
+    l2_dirs.emplace(components[5]);
+    leaf_dirs.emplace(absl::StrCat(components[4], "/", components[5]));
+    l1_mod_16.insert(l1_value % 16);
+  }
+  EXPECT_EQ(l1_dirs.size(), 63);
+  EXPECT_EQ(l2_dirs.size(), 58);
+  EXPECT_EQ(leaf_dirs.size(), 64);
+  EXPECT_EQ(l1_mod_16.size(), 16);
 }
 
 // Hex encoding doubles the filename length, so the cap is half of NAME_MAX.
@@ -333,15 +389,15 @@ TEST_F(PosixBackendTest, PosixPathMapperSanitizesModelName) {
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/meta-llama_Llama-3.1-70B/tp8_r2/610/00/61.bin");
+            "/tmp/kv_cache/meta-llama_Llama-3.1-70B/tp8_r2/ca9/78/61.bin");
 
   const std::vector<absl::string_view> components =
       absl::StrSplit(key.resolved_key, '/', absl::SkipEmpty());
-  // tmp, kv_cache, meta-llama_Llama-3.1-70B, tp8_r2, 610, 00, 61.bin
+  // tmp, kv_cache, meta-llama_Llama-3.1-70B, tp8_r2, ca9, 78, 61.bin
   EXPECT_EQ(components.size(), 7);
 }
 
-// "a" hex-encodes to 61, so every key below lands in .../610/00/61.bin.
+// SHA-256("a") starts with ca978; "a" maps to .../ca9/78/61.bin.
 TEST_F(PosixBackendTest, PosixPathMapperPcpAndTpTopologyDir) {
   PosixPathMapper mapper(
       "/tmp/kv_cache", "llama3",
@@ -350,7 +406,7 @@ TEST_F(PosixBackendTest, PosixPathMapperPcpAndTpTopologyDir) {
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama3/pcp8_r3_tp1_r0/610/00/61.bin");
+            "/tmp/kv_cache/llama3/pcp8_r3_tp1_r0/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperTpOnlyTopologyDir) {
@@ -358,7 +414,7 @@ TEST_F(PosixBackendTest, PosixPathMapperTpOnlyTopologyDir) {
                          ParallelismConfig{.tp_size = 8, .tp_rank = 5});
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
-  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/tp8_r5/610/00/61.bin");
+  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/tp8_r5/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperPcpOnlyTopologyDir) {
@@ -366,14 +422,14 @@ TEST_F(PosixBackendTest, PosixPathMapperPcpOnlyTopologyDir) {
                          ParallelismConfig{.pcp_size = 8, .pcp_rank = 3});
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
-  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/pcp8_r3/610/00/61.bin");
+  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/pcp8_r3/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperNoAxesOmitsTopologyDir) {
   PosixPathMapper mapper("/tmp/kv_cache", "llama3", ParallelismConfig{});
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
-  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/610/00/61.bin");
+  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/ca9/78/61.bin");
 }
 
 // A declared size-1 axis still adds a segment, so `tp8_r3`, `pp1_r0_tp8_r3`
@@ -421,7 +477,7 @@ TEST_F(PosixBackendTest, PosixPathMapperPerCallPcpRankOverride) {
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key,
                        mapper.MapKey("a", {.parallelism = {.pcp_rank = 5}}));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama3/pcp8_r5_tp1_r0/610/00/61.bin");
+            "/tmp/kv_cache/llama3/pcp8_r5_tp1_r0/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperRejectsZeroSize) {
@@ -540,7 +596,7 @@ TEST_F(PosixBackendTest, PosixPathMapperPpPcpTpTopologyDir) {
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama3/pp2_r1_pcp2_r0_tp4_r3/610/00/61.bin");
+            "/tmp/kv_cache/llama3/pp2_r1_pcp2_r0_tp4_r3/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperPpOnlyTopologyDir) {
@@ -551,7 +607,7 @@ TEST_F(PosixBackendTest, PosixPathMapperPpOnlyTopologyDir) {
   EXPECT_EQ(mapper.shards_per_block(), 4);
 
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("a"));
-  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/pp4_r2/610/00/61.bin");
+  EXPECT_EQ(key.resolved_key, "/tmp/kv_cache/llama3/pp4_r2/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperUnsetPpAxisIsUndeclared) {
@@ -572,7 +628,7 @@ TEST_F(PosixBackendTest, PosixPathMapperPerCallPpRankOverride) {
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key,
                        mapper.MapKey("a", {.parallelism = {.pp_rank = 3}}));
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama3/pp4_r3_tp2_r0/610/00/61.bin");
+            "/tmp/kv_cache/llama3/pp4_r3_tp2_r0/ca9/78/61.bin");
 }
 
 TEST_F(PosixBackendTest, PosixPathMapperRejectsInvalidPpAxis) {
@@ -636,7 +692,7 @@ TEST_F(PosixBackendTest, BinaryHashWriteReadRoundTrip) {
       mapper.MapKey(binary_hash, {.parallelism = {.tp_rank = 0}}));
   EXPECT_EQ(
       key.resolved_key,
-      absl::StrCat(scratch_dir_, "/model_binary/tp1_r0/002/ff/002fff41.bin"));
+      absl::StrCat(scratch_dir_, "/model_binary/tp1_r0/5bc/cc/002fff41.bin"));
 
   const size_t kSize = 4096;
   std::vector<uint8_t> write_data(kSize, 0xAB);
@@ -1648,7 +1704,7 @@ TEST_F(StorageDriverTest, MultiTpPartitionedIsolation) {
     // "tp_block" hex-encodes to 74705f626c6f636b.
     EXPECT_EQ(key.resolved_key,
               absl::StrCat(scratch_dir_, "/model_tp_test/tp2_r", r,
-                           "/747/05/74705f626c6f636b.bin"));
+                           "/8dc/40/74705f626c6f636b.bin"));
     HostBufferDescriptor desc{.ptr = written[r].data(), .size = kBlockSize};
 
     absl::Notification done;
@@ -2386,7 +2442,7 @@ TEST_F(MetadataCacheTest, PcpOnlyTpUndeclaredHitRequiresEveryPcpShard) {
   EXPECT_EQ(env.mapper->shards_per_block(), 4);
   // "a" hex-encodes to 61.
   EXPECT_EQ(env.PathOf("a", /*tp_rank=*/0, /*pcp_rank=*/3),
-            absl::StrCat(scratch_dir_, "/model_test/pcp4_r3/610/00/61.bin"));
+            absl::StrCat(scratch_dir_, "/model_test/pcp4_r3/ca9/78/61.bin"));
   for (int p : {0, 1, 2}) env.CreateBlock("a", /*tp_rank=*/0, p);
   // pcp rank 3 has not landed yet: miss, but the 3 confirmed shards are cached.
   EXPECT_EQ(env.LookupCount({"a"}), 0);
@@ -2405,7 +2461,7 @@ TEST_F(MetadataCacheTest, NoAxesDeclaredSingleShard) {
       CreateEnv(Enabled(), /*batch_size=*/4, kAxisUndeclared, kAxisUndeclared);
   EXPECT_EQ(env.mapper->shards_per_block(), 1);
   EXPECT_EQ(env.PathOf("a"),
-            absl::StrCat(scratch_dir_, "/model_test/610/00/61.bin"));
+            absl::StrCat(scratch_dir_, "/model_test/ca9/78/61.bin"));
   env.CreateBlock("a");
   EXPECT_EQ(env.LookupCount({"a"}), 1);
   EXPECT_EQ(env.store->metadata_cache_size(), 1);
@@ -2477,7 +2533,7 @@ TEST_F(MetadataCacheTest, PpTimesPcpTimesTpHitRequiresEveryShard) {
   // "a" hex-encodes to 61.
   EXPECT_EQ(env.PathOf("a", /*tp_rank=*/1, /*pcp_rank=*/0, /*pp_rank=*/1),
             absl::StrCat(scratch_dir_,
-                         "/model_test/pp2_r1_pcp2_r0_tp2_r1/610/00/61.bin"));
+                         "/model_test/pp2_r1_pcp2_r0_tp2_r1/ca9/78/61.bin"));
   env.CreateAllShards("a");
   // Shard (pp 1, pcp 1, tp 1) is missing: miss, the other 7 are cached.
   env.RemoveBlock("a", /*tp_rank=*/1, /*pcp_rank=*/1, /*pp_rank=*/1);
@@ -2497,7 +2553,7 @@ TEST_F(MetadataCacheTest, PpOnlyHitRequiresEveryPpShard) {
                       kAxisUndeclared, /*pp_size=*/4);
   EXPECT_EQ(env.mapper->shards_per_block(), 4);
   EXPECT_EQ(env.PathOf("a", /*tp_rank=*/0, /*pcp_rank=*/0, /*pp_rank=*/3),
-            absl::StrCat(scratch_dir_, "/model_test/pp4_r3/610/00/61.bin"));
+            absl::StrCat(scratch_dir_, "/model_test/pp4_r3/ca9/78/61.bin"));
   for (int q : {0, 1, 2})
     env.CreateBlock("a", /*tp_rank=*/0, /*pcp_rank=*/0, q);
   EXPECT_EQ(env.LookupCount({"a"}), 0);

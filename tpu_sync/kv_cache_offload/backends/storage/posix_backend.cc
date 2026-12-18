@@ -57,6 +57,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include <openssl/sha.h>
 #include "tpu_sync/core/controller/raiden_controller.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/kv_cache_offload/backends/backend.h"
@@ -861,13 +862,18 @@ absl::StatusOr<BlockKey> PosixPathMapper::MapKey(
 
   // block_hash is opaque binary; encode before it contributes to a path.
   const std::string hash_hex = absl::BytesToHexString(block_hash);
-  // Right-pad so the prefix directories are fixed-width for every input
-  // length. The filename uses the complete unpadded hash, so short hashes
-  // never collide.
-  const std::string padded = absl::StrCat(
-      hash_hex, std::string(kHashDirL1Width + kHashDirL2Width, '0'));
-  const absl::string_view l1(padded.data(), kHashDirL1Width);
-  const absl::string_view l2(padded.data() + kHashDirL1Width, kHashDirL2Width);
+  // Bucket by SHA-256 so shared-prefix keys fan out deterministically.
+  constexpr size_t kBucketDigestBytes =
+      (kHashDirL1Width + kHashDirL2Width + 1) / 2;
+  static_assert(kBucketDigestBytes <= SHA256_DIGEST_LENGTH);
+  uint8_t digest[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const uint8_t*>(block_hash.data()), block_hash.size(),
+         digest);
+  const std::string bucket_hex = absl::BytesToHexString(absl::string_view(
+      reinterpret_cast<const char*>(digest), kBucketDigestBytes));
+  const absl::string_view l1(bucket_hex.data(), kHashDirL1Width);
+  const absl::string_view l2(bucket_hex.data() + kHashDirL1Width,
+                             kHashDirL2Width);
 
   std::string resolved_path = absl::StrCat(root_dir_, "/", model_name_, "/");
   if (!topology_dir.empty()) absl::StrAppend(&resolved_path, topology_dir, "/");

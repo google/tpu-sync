@@ -119,7 +119,7 @@ TEST(PosixPathMapperTest, MapKeyDefaultOptions) {
   TF_ASSERT_OK_AND_ASSIGN(BlockKey key, mapper.MapKey("abc123hash"));
   EXPECT_EQ(key.block_hash, "abc123hash");
   EXPECT_EQ(key.resolved_key,
-            "/tmp/kv_cache/llama_70b/tp8_r2/616/26/61626331323368617368.bin");
+            "/tmp/kv_cache/llama_70b/tp8_r2/d24/f6/61626331323368617368.bin");
   EXPECT_EQ(key.offset, 0);
   EXPECT_EQ(key.size, 0);
 }
@@ -136,7 +136,7 @@ TEST(PosixPathMapperTest, MapKeyCustomOptions) {
   EXPECT_EQ(key.block_hash, "custom_hash");
   EXPECT_EQ(
       key.resolved_key,
-      "/tmp/kv_cache/llama_70b/tp16_r5/637/57/637573746f6d5f68617368.bin");
+      "/tmp/kv_cache/llama_70b/tp16_r5/3e3/35/637573746f6d5f68617368.bin");
   EXPECT_EQ(key.offset, 0);
   EXPECT_EQ(key.size, 0);
 }

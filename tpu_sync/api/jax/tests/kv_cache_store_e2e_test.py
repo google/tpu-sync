@@ -15,6 +15,7 @@
 """E2E test for JAX KVCacheStore with TPUs."""
 
 import glob
+import hashlib
 import os
 import shutil
 import socket
@@ -177,9 +178,9 @@ def _expected_shard_path(root, model_name, key, axes):
   """
   topology = "_".join(f"{name}{size}_r{rank}" for name, size, rank in axes)
   key_hex = key.hex()
-  padded = key_hex + "0" * 5  # l1/l2 are fixed width; short keys are padded.
+  digest_hex = hashlib.sha256(key).hexdigest()
   parts = [root, model_name] + ([topology] if topology else [])
-  parts += [padded[:3], padded[3:5], f"{key_hex}.bin"]
+  parts += [digest_hex[:3], digest_hex[3:5], f"{key_hex}.bin"]
   return os.path.join(*parts)
 
 

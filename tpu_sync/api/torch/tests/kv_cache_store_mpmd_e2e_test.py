@@ -863,9 +863,9 @@ def _expected_shard_path(root, model_name, key, axes):
   """
   topology = "_".join(f"{name}{size}_r{rank}" for name, size, rank in axes)
   key_hex = key.hex()
-  padded = key_hex + "0" * 5  # l1/l2 are fixed width; short keys are padded.
+  digest_hex = hashlib.sha256(key).hexdigest()
   parts = [root, model_name] + ([topology] if topology else [])
-  parts += [padded[:3], padded[3:5], f"{key_hex}.bin"]
+  parts += [digest_hex[:3], digest_hex[3:5], f"{key_hex}.bin"]
   return os.path.join(*parts)
 
 
@@ -2762,6 +2762,11 @@ def _worker_gdn_hybrid_mock_main(argv):
       for r in range(world_size):
         want.extend(shard_path(k) for k in _gdn_keys(r, _GDN_SRC_PAGES))
       _assert_exact_shard_files(root, want, f"replica {rank}")
+      leaf_dirs = {os.path.dirname(p) for p in want}
+      assert len(leaf_dirs) > 1, (
+          f"replica {rank}: all {len(want)} _GDN_NAMESPACE keys collapsed into"
+          f" {leaf_dirs}"
+      )
       # W5. Each of this replica's 10 files is 15 x 32 KiB = 480 KiB: block
       #     b of buffer 0, then buffer 1, ..., buffer 14
       #     (ResolveBlockSlices(b)).

@@ -40,6 +40,7 @@
 #include "tpu_sync/fault_injection/fault_injector.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
+#include "tpu_sync/kv_cache/transfer_send_session.h"
 
 namespace tpu_raiden {
 namespace {
@@ -378,6 +379,103 @@ TEST(HostMemoryTransferTest, AReadNobodyPullsExpiresAwaitingThePull) {
   EXPECT_EQ(outcome.settled, Settled::kFailed);
   EXPECT_EQ(outcome.details.code, "DEADLINE_EXCEEDED");
   EXPECT_EQ(outcome.details.phase, "await_pull");
+}
+
+TEST(HostMemoryTransferTest, CancelReadReportsUnpulledHostReadOnce) {
+  HostPoolManager producer(HostPoolConfig{.timeout_s = 60.0});
+  constexpr uint64_t uuid = 201;
+  EXPECT_FALSE(producer.CancelRead(uuid));
+  ASSERT_GT(producer.NotifyForRead("r1", uuid, {0}, {}, kHost), 0);
+
+  ASSERT_TRUE(producer.CancelRead(uuid));
+  EXPECT_FALSE(producer.CancelRead(uuid));
+
+  const CompleteReadResult result = producer.CompleteReadWithDetails();
+  EXPECT_TRUE(result.sent.empty());
+  EXPECT_TRUE(result.received.empty());
+  ASSERT_EQ(result.failed.size(), 1);
+  EXPECT_EQ(result.failed.front(), "r1");
+  ASSERT_TRUE(result.details.contains("r1"));
+  const TransferDetails& detail = result.details.at("r1");
+  EXPECT_EQ(detail.code, "CANCELLED");
+  EXPECT_EQ(detail.phase, "await_pull");
+  EXPECT_EQ(detail.reason, TransferSendSession::kReadWithdrawnReason);
+
+  const CompleteReadResult next = producer.CompleteReadWithDetails();
+  EXPECT_TRUE(next.failed.empty());
+  EXPECT_TRUE(next.sent.empty());
+  EXPECT_TRUE(next.received.empty());
+  EXPECT_TRUE(next.details.empty());
+  EXPECT_FALSE(producer.CancelRead(uuid));
+
+  // Local registry reuse after retirement, with no stale peer traffic.
+  ASSERT_GT(producer.NotifyForRead("r2", uuid, {1}, {}, kHost), 0);
+  ASSERT_TRUE(producer.CancelRead(uuid));
+  EXPECT_THAT(producer.CompleteReadWithDetails().failed,
+              ::testing::ElementsAre("r2"));
+}
+
+TEST(HostMemoryTransferTest, CancelReadRejectsLatePullBeforeSweep) {
+  HostPoolManager producer(HostPoolConfig{.timeout_s = 60.0});
+  HostPoolManager consumer(HostPoolConfig{.timeout_s = 5.0});
+  producer.Fill('p');
+  consumer.Fill('c');
+  constexpr uint64_t uuid = 203;
+  ASSERT_GT(producer.NotifyForRead("cancelled_read", uuid, {0}, {}, kHost), 0);
+  ASSERT_TRUE(producer.CancelRead(uuid));
+
+  // A pull arriving before CompleteReadWithDetails retires the cancelled send
+  // must be rejected without touching the consumer's host blocks.
+  consumer.StartRead("late_pull", uuid, producer.control_endpoint(), {0}, {1},
+                     /*parallelism=*/1, {}, {}, kHost);
+  const HostPoolManager::Outcome received = consumer.AwaitOutcome("late_pull");
+  EXPECT_EQ(received.settled, Settled::kFailed);
+  EXPECT_EQ(received.details.code, "FAILED_PRECONDITION");
+  EXPECT_EQ(received.details.phase, "connect");
+  EXPECT_THAT(received.details.reason, Optional(HasSubstr("is draining")));
+  consumer.ExpectBlocks('c');
+
+  const CompleteReadResult result = producer.CompleteReadWithDetails();
+  EXPECT_THAT(result.failed, ::testing::ElementsAre("cancelled_read"));
+  ASSERT_TRUE(result.details.contains("cancelled_read"));
+  EXPECT_EQ(result.details.at("cancelled_read").code, "CANCELLED");
+  EXPECT_EQ(result.details.at("cancelled_read").phase, "await_pull");
+  EXPECT_EQ(result.details.at("cancelled_read").reason,
+            TransferSendSession::kReadWithdrawnReason);
+}
+
+TEST(HostMemoryTransferTest, CancelReadOnExpiredHostReadPreservesDeadline) {
+  HostPoolManager producer(HostPoolConfig{.timeout_s = 60.0});
+  const auto past =
+      std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+  constexpr uint64_t uuid = 204;
+  ASSERT_GT(producer.NotifyForRead("expired", uuid, {0}, past, kHost), 0);
+  EXPECT_FALSE(producer.CancelRead(uuid));
+
+  const CompleteReadResult result = producer.CompleteReadWithDetails();
+  EXPECT_THAT(result.failed, ::testing::ElementsAre("expired"));
+  ASSERT_TRUE(result.details.contains("expired"));
+  EXPECT_EQ(result.details.at("expired").code, "DEADLINE_EXCEEDED");
+  EXPECT_EQ(result.details.at("expired").phase, "await_pull");
+}
+
+TEST(HostMemoryTransferTest,
+     CancelReadIgnoresReceiveDeviceAndActivePlanSessions) {
+  HostPoolManager manager(
+      {.timeout_s = 60.0, .staging_slots = 1, .staging_slot_blocks = 2});
+  ABSL_ASSERT_OK(manager.RegisterRecv(/*uuid=*/205, "recv_req",
+                                      /*expected_block_count=*/1));
+  EXPECT_FALSE(manager.CancelRead(205));
+
+  ASSERT_GT(manager.NotifyForRead("dev_req", /*uuid=*/206, {0}), 0);
+  EXPECT_FALSE(manager.CancelRead(206));
+
+  ::tpu_sync::rpc::StartTransferRequest plan;
+  plan.set_uuid(207);
+  ABSL_ASSERT_OK(manager.RegisterActivePlan(/*uuid=*/207, plan,
+                                            /*is_sender=*/true));
+  EXPECT_FALSE(manager.CancelRead(207));
+  ABSL_ASSERT_OK(manager.UnregisterActivePlan(207));
 }
 
 TEST(HostMemoryTransferTest, TheConsumerFailsWhenTheProducerNeverRegisters) {

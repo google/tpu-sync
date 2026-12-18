@@ -598,6 +598,14 @@ class KVCacheManager:
         )
     )
 
+  def cancel_read(self, uuid: int) -> bool:
+    """Withdraws an unpulled host read on the producer.
+
+    Returns True only if this call withdrew the registration. Keep polling
+    for the terminal report before reusing the source blocks.
+    """
+    return bool(self._impl.cancel_read(uuid))
+
   def start_read(
       self,
       req_id: str,

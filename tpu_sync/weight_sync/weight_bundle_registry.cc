@@ -16,10 +16,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -27,8 +27,12 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "tpu_sync/weight_sync/peer_selection_policy.h"
 
 namespace tpu_raiden::weight_sync {
+
+WeightBundleRegistry::WeightBundleRegistry()
+    : selection_policy_(CreateRandomPeerSelectionPolicy()) {}
 
 absl::Status WeightBundleRegistry::PublishBundles(
     uint64_t uuid, absl::Span<const uint64_t> bundle_ids,
@@ -64,34 +68,33 @@ absl::Status WeightBundleRegistry::PublishBundles(
 absl::StatusOr<std::vector<std::string>>
 WeightBundleRegistry::GetAvailablePeers(uint64_t uuid,
                                         uint64_t bundle_id) const {
-  std::vector<std::string> peers;
-  {
-    absl::MutexLock lock(mu_);
-    if (!uuid_.has_value() || *uuid_ != uuid) {
-      return absl::NotFoundError(absl::StrCat(
-          "No transfer registered in WeightBundleRegistry for uuid=", uuid,
-          ", bundle_id=", bundle_id));
-    }
-    auto bundle_it = bundles_.find(bundle_id);
-    if (bundle_it == bundles_.end() || bundle_it->second.ready_peers.empty()) {
-      return absl::NotFoundError(absl::StrCat(
-          "No ready peers registered in WeightBundleRegistry for uuid=", uuid,
-          ", bundle_id=", bundle_id));
-    }
-    peers = bundle_it->second.ready_peers;
+  absl::ReaderMutexLock lock(mu_);
+  if (!uuid_.has_value() || *uuid_ != uuid) {
+    return absl::NotFoundError(absl::StrCat(
+        "No transfer registered in WeightBundleRegistry for uuid=", uuid,
+        ", bundle_id=", bundle_id));
   }
-  // TODO(justinlu): Support topology-aware sorting and peer selection.
-  if (peers.size() > 1) {
-    absl::BitGen bitgen;
-    std::shuffle(peers.begin(), peers.end(), bitgen);
+  auto bundle_it = bundles_.find(bundle_id);
+  if (bundle_it == bundles_.end() || bundle_it->second.ready_peers.empty()) {
+    return absl::NotFoundError(absl::StrCat(
+        "No ready peers registered in WeightBundleRegistry for uuid=", uuid,
+        ", bundle_id=", bundle_id));
   }
-  return peers;
+  std::vector<std::string> selected = selection_policy_->SelectPeers(
+      uuid, bundle_id, bundle_it->second.ready_peers);
+  if (selected.empty()) {
+    return absl::InternalError(
+        absl::StrCat("PeerSelectionPolicy returned no peers for uuid=", uuid,
+                     ", bundle_id=", bundle_id));
+  }
+  return selected;
 }
 
 void WeightBundleRegistry::Clear() {
   absl::MutexLock lock(mu_);
   uuid_.reset();
   bundles_.clear();
+  selection_policy_->Reset();
 }
 
 absl::optional<uint64_t> WeightBundleRegistry::uuid() const {

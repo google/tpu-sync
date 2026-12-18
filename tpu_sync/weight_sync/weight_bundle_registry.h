@@ -16,9 +16,11 @@
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_WEIGHT_SYNC_WEIGHT_BUNDLE_REGISTRY_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -27,6 +29,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
+#include "tpu_sync/weight_sync/peer_selection_policy.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -34,7 +37,7 @@ namespace tpu_raiden::weight_sync {
 // peers for the single active transfer (`uuid_`).
 class WeightBundleRegistry {
  public:
-  WeightBundleRegistry() = default;
+  WeightBundleRegistry();
   ~WeightBundleRegistry() = default;
 
   WeightBundleRegistry(const WeightBundleRegistry&) = delete;
@@ -47,8 +50,9 @@ class WeightBundleRegistry {
                               absl::Span<const uint64_t> bundle_ids,
                               absl::string_view peer_endpoint);
 
-  // Returns shuffled non-empty ready peer endpoints for (|uuid|, |bundle_id|),
-  // or NotFoundError if |uuid| does not match or |bundle_id| has no peers.
+  // Returns policy-ordered non-empty ready peer endpoints for
+  // (|uuid|, |bundle_id|), or NotFoundError if |uuid| does not match or
+  // |bundle_id| has no peers.
   absl::StatusOr<std::vector<std::string>> GetAvailablePeers(
       uint64_t uuid, uint64_t bundle_id) const;
 
@@ -60,10 +64,10 @@ class WeightBundleRegistry {
 
  private:
   struct BundleEntry {
-    // TODO(justinlu): Support peer sorting and selection in GetAvailablePeers.
     std::vector<std::string> ready_peers;
   };
 
+  const absl_nonnull std::shared_ptr<PeerSelectionPolicy> selection_policy_;
   mutable absl::Mutex mu_;
   absl::optional<uint64_t> uuid_ ABSL_GUARDED_BY(mu_);
   absl::flat_hash_map<uint64_t, BundleEntry> bundles_ ABSL_GUARDED_BY(mu_);

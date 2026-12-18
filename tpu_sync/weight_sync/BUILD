@@ -721,14 +721,37 @@ cc_test(
 )
 
 cc_library(
+    name = "peer_selection_policy",
+    srcs = ["peer_selection_policy.cc"],
+    hdrs = ["peer_selection_policy.h"],
+    features = ["-use_header_modules"],
+    deps = [
+        "@com_google_absl//absl/random",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+cc_test(
+    name = "peer_selection_policy_test",
+    srcs = ["peer_selection_policy_test.cc"],
+    features = ["-use_header_modules"],
+    deps = [
+        ":peer_selection_policy",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "weight_bundle_registry",
     srcs = ["weight_bundle_registry.cc"],
     hdrs = ["weight_bundle_registry.h"],
     features = ["-use_header_modules"],
     deps = [
+        ":peer_selection_policy",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/random",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",

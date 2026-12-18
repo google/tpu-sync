@@ -60,6 +60,25 @@ namespace {
 
 using BundleControllerMap = absl::flat_hash_map<uint64_t, std::string>;
 
+constexpr absl::Duration kInitialPeerRetryBackoff = absl::Milliseconds(10);
+constexpr absl::Duration kMaxPeerRetryBackoff = absl::Milliseconds(200);
+
+bool IsRetryablePeerDiscoveryError(const absl::Status& status) {
+  return status.code() == absl::StatusCode::kNotFound ||
+         status.code() == absl::StatusCode::kUnavailable;
+}
+
+absl::Status MakePeerDiscoveryDeadlineError(const absl::Status& last_error) {
+  if (last_error.ok()) {
+    return absl::DeadlineExceededError(
+        "PullReceiveSession deadline exceeded before GetAvailablePeers");
+  }
+  return absl::DeadlineExceededError(
+      absl::StrCat("PullReceiveSession deadline exceeded waiting for available "
+                   "peers (last error: ",
+                   last_error.ToString(), ")"));
+}
+
 absl::string_view ResolveControllerAddress(
     const BundleControllerMap& bundle_controllers, uint64_t bundle_id) {
   auto it = bundle_controllers.find(bundle_id);
@@ -209,6 +228,63 @@ class PullReceiveSession final : public WeightReceiveSession {
   bool TryBeginOp() override { return false; }
 
  private:
+  // Sleeps up to |delay| (clamped to |deadline_|), waking immediately when
+  // |draining_| becomes true. Returns false if draining or deadline exceeded.
+  bool WaitForRetryBackoff(absl::Duration delay) {
+    absl::Duration sleep_duration = delay;
+    if (deadline_ != std::chrono::steady_clock::time_point::max()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline_) {
+        return false;
+      }
+      const absl::Duration remaining = absl::FromChrono(deadline_ - now);
+      if (remaining < sleep_duration) {
+        sleep_duration = remaining;
+      }
+    }
+    auto is_draining = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      return draining_;
+    };
+    absl::MutexLock lock(mu_);
+    mu_.AwaitWithTimeout(absl::Condition(&is_draining), sleep_duration);
+    if (draining_) {
+      return false;
+    }
+    return deadline_ == std::chrono::steady_clock::time_point::max() ||
+           std::chrono::steady_clock::now() < deadline_;
+  }
+
+  absl::StatusOr<std::vector<std::string>> GetAvailablePeersWithRetry(
+      absl::string_view target_controller, uint64_t bundle_id) {
+    absl::Duration backoff = kInitialPeerRetryBackoff;
+    absl::Status last_error;
+    while (!IsDraining()) {
+      absl::Duration peer_timeout = absl::ZeroDuration();
+      if (deadline_ != std::chrono::steady_clock::time_point::max()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline_) {
+          return MakePeerDiscoveryDeadlineError(last_error);
+        }
+        peer_timeout = absl::FromChrono(deadline_ - now);
+      }
+
+      absl::StatusOr<std::vector<std::string>> peers = GetAvailablePeers(
+          control_pipe_, target_controller, uuid_, bundle_id, peer_timeout);
+      if (peers.ok() || !IsRetryablePeerDiscoveryError(peers.status())) {
+        return peers;
+      }
+      last_error = peers.status();
+      if (!WaitForRetryBackoff(backoff)) {
+        if (IsDraining()) {
+          return absl::CancelledError("PullReceiveSession is draining");
+        }
+        return MakePeerDiscoveryDeadlineError(last_error);
+      }
+      backoff = std::min(backoff * 2, kMaxPeerRetryBackoff);
+    }
+    return absl::CancelledError("PullReceiveSession is draining");
+  }
+
   void WorkerLoop() {
     absl::Cleanup end_op = [this]() { EndInternalOp(); };
     while (!IsDraining()) {
@@ -222,27 +298,15 @@ class PullReceiveSession final : public WeightReceiveSession {
       }
 
       const PullTask& task = tasks_[task_idx];
-      absl::Duration peer_timeout = absl::ZeroDuration();
-      if (deadline_ != std::chrono::steady_clock::time_point::max()) {
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline_) {
-          Finish(absl::DeadlineExceededError(
-              "PullReceiveSession deadline exceeded before GetAvailablePeers"));
-          return;
-        }
-        peer_timeout = absl::FromChrono(deadline_ - now);
-      }
-
       const absl::string_view target_controller =
           ResolveControllerAddress(*bundle_controllers_, task.bundle_id);
       absl::StatusOr<std::vector<std::string>> peers =
-          GetAvailablePeers(control_pipe_, target_controller, uuid_,
-                            task.bundle_id, peer_timeout);
-      if (!peers.ok()) {
-        Finish(peers.status());
+          GetAvailablePeersWithRetry(target_controller, task.bundle_id);
+      if (IsDraining()) {
         return;
       }
-      if (IsDraining()) {
+      if (!peers.ok()) {
+        Finish(peers.status());
         return;
       }
 

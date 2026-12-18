@@ -14,6 +14,7 @@
 
 #include "tpu_sync/weight_sync/weight_receive_session.h"
 
+#include <atomic>
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
@@ -518,15 +519,22 @@ TEST(WeightReceiveSessionTest,
   absl::StatusOr<std::unique_ptr<ControlPipe>> control_pipe =
       CreateGrpcControlPipe();
   ASSERT_THAT(control_pipe, IsOk());
+  std::atomic<int> missing_queries{0};
   (*control_pipe)
       ->server()
       ->dispatcher()
       .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
-          [peer_addr = data_server.address()](
+          [peer_addr = data_server.address(), &missing_queries](
               const ControlContext& /*ctx*/,
               const ::tpu_sync::proto::GetAvailablePeersRequest& req)
               -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            if (req.bundle_id() == 98) {
+              return absl::PermissionDeniedError("forbidden bundle");
+            }
             if (req.uuid() != 3100 || req.bundle_id() != 7) {
+              if (req.bundle_id() == 99) {
+                missing_queries.fetch_add(1);
+              }
               return absl::NotFoundError("bundle not ready");
             }
             ::tpu_sync::proto::GetAvailablePeersResponse resp;
@@ -568,12 +576,29 @@ TEST(WeightReceiveSessionTest,
   EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(dst, ElementsAre(7, 8, 9, 10));
 
-  // Controller error (unknown bundle_id) propagates to session completion.
+  // Non-retryable controller error propagates immediately.
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> forbidden =
+      WeightReceiveSession::CreatePullReceiveSession(
+          &data_client, MakeSingleBundleSpecs(spec, /*bundle_id=*/98),
+          [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+          WeightReceiveSessionOptions{
+              .control_pipe = control_pipe->get(),
+              .bundle_controllers = {{98, controller_addr}},
+              .publish_peer_endpoint = "127.0.0.1:19003",
+          });
+  ASSERT_THAT(forbidden, IsOk());
+  ASSERT_THAT((*forbidden)->Start(), IsOk());
+  EXPECT_THAT((*forbidden)->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kPermissionDenied));
+
+  // Persistent NotFound retries until deadline expires.
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> missing =
       WeightReceiveSession::CreatePullReceiveSession(
           &data_client, MakeSingleBundleSpecs(spec, /*bundle_id=*/99),
           [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
           WeightReceiveSessionOptions{
+              .deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(500),
               .control_pipe = control_pipe->get(),
               .bundle_controllers = {{99, controller_addr}},
               .publish_peer_endpoint = "127.0.0.1:19003",
@@ -581,7 +606,123 @@ TEST(WeightReceiveSessionTest,
   ASSERT_THAT(missing, IsOk());
   ASSERT_THAT((*missing)->Start(), IsOk());
   EXPECT_THAT((*missing)->GetDoneFuture().Await(),
-              StatusIs(absl::StatusCode::kNotFound));
+              StatusIs(absl::StatusCode::kDeadlineExceeded,
+                       HasSubstr("bundle not ready")));
+  EXPECT_GE(missing_queries.load(), 1);
+
+  (*control_pipe)->server()->Stop();
+  data_server.Stop();
+}
+
+TEST(WeightReceiveSessionTest,
+     PullReceiveSessionRetriesGetAvailablePeersUntilPublishedAndStopsOnCancel) {
+  FakeReceiveTransportDelegate delegate;
+  auto src =
+      std::make_shared<std::vector<uint8_t>>(std::vector<uint8_t>{11, 12, 13, 14});
+  delegate.SetPullResponse(
+      3150, /*buffer_id=*/0, /*shard_id=*/0, /*chunk_batch_id=*/0,
+      PullChunksResponse{
+          .chunks = {ScatterChunkSpec{.payload = absl::MakeConstSpan(*src),
+                                      .byte_offset = 0}},
+          .owner = src});
+
+  GrpcTransportServer data_server(&delegate);
+  ASSERT_THAT(data_server.Start(0), IsOkAndHolds(Gt(0)));
+  GrpcTransportClient data_client;
+
+  absl::StatusOr<std::unique_ptr<ControlPipe>> control_pipe =
+      CreateGrpcControlPipe();
+  ASSERT_THAT(control_pipe, IsOk());
+
+  std::atomic<int> query_count{0};
+  absl::Mutex cancel_mu;
+  bool cancel_queried = false;
+  (*control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [peer_addr = data_server.address(), &query_count, &cancel_mu,
+           &cancel_queried](
+              const ControlContext& /*ctx*/,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            if (req.bundle_id() == 88) {
+              {
+                absl::MutexLock lock(cancel_mu);
+                cancel_queried = true;
+              }
+              return absl::NotFoundError("never published");
+            }
+            const int attempt = query_count.fetch_add(1) + 1;
+            if (attempt == 1) {
+              return absl::NotFoundError("seed not published yet");
+            }
+            if (attempt == 2) {
+              return ::tpu_sync::proto::GetAvailablePeersResponse{};
+            }
+            if (attempt == 3) {
+              return absl::UnavailableError("controller temporarily busy");
+            }
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            resp.add_peer_endpoints(peer_addr);
+            return resp;
+          });
+  (*control_pipe)
+      ->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+          [](const ControlContext& /*ctx*/,
+             const ::tpu_sync::proto::PublishBundlesRequest& /*req*/)
+              -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+            return ::tpu_sync::proto::PublishBundlesResponse{};
+          });
+  absl::StatusOr<int> control_port = (*control_pipe)->server()->Start(0);
+  ASSERT_THAT(control_port, IsOkAndHolds(Gt(0)));
+  const std::string controller_addr = absl::StrCat("127.0.0.1:", *control_port);
+
+  ::tpu_sync::rpc::StartTransferRequest spec;
+  spec.set_uuid(3150);
+  auto* entry = (*spec.mutable_shard_push_schedules())[0].add_entries();
+  entry->set_layer_idx(0);
+  entry->set_dst_shard_idx(0);
+
+  // Retries through NotFound, empty response, and Unavailable until a peer is
+  // published.
+  std::vector<uint8_t> dst(4, 0);
+  auto session = WeightReceiveSession::CreatePullReceiveSession(
+      &data_client, MakeSingleBundleSpecs(spec, /*bundle_id=*/7),
+      [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+      WeightReceiveSessionOptions{
+          .deadline =
+              std::chrono::steady_clock::now() + std::chrono::seconds(5),
+          .control_pipe = control_pipe->get(),
+          .bundle_controllers = {{7, controller_addr}},
+          .publish_peer_endpoint = "127.0.0.1:19011",
+      });
+  ASSERT_THAT(session, IsOk());
+  ASSERT_THAT((*session)->Start(), IsOk());
+  EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(dst, ElementsAre(11, 12, 13, 14));
+  EXPECT_GE(query_count.load(), 4);
+
+  // Finish() wakes a worker sleeping in retry backoff immediately.
+  auto cancelled = WeightReceiveSession::CreatePullReceiveSession(
+      &data_client, MakeSingleBundleSpecs(spec, /*bundle_id=*/88),
+      [&](uint64_t, uint32_t) { return absl::MakeSpan(dst); },
+      WeightReceiveSessionOptions{
+          .control_pipe = control_pipe->get(),
+          .bundle_controllers = {{88, controller_addr}},
+          .publish_peer_endpoint = "127.0.0.1:19011",
+      });
+  ASSERT_THAT(cancelled, IsOk());
+  ASSERT_THAT((*cancelled)->Start(), IsOk());
+  {
+    absl::MutexLock lock(cancel_mu);
+    cancel_mu.Await(absl::Condition(&cancel_queried));
+  }
+  (*cancelled)->Finish(absl::CancelledError("shutdown"));
+  EXPECT_THAT((*cancelled)->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
 
   (*control_pipe)->server()->Stop();
   data_server.Stop();

@@ -449,6 +449,66 @@ TEST_F(WeightSynchronizerFfiTest, MultiNumaFourShardsInitAndD2hTest) {
   }
 }
 
+TEST_F(WeightSynchronizerFfiTest, InitAndD2hBatchesMoreThan128LayersCleanly) {
+  constexpr int kNumLayers = 300;
+  constexpr int kSliceElements = 16;
+  constexpr int32_t kSliceByteSize = kSliceElements * sizeof(int32_t);
+  constexpr int32_t kGlobalShard = 0;
+
+  std::vector<int32_t> slice_byte_sizes(kNumLayers, kSliceByteSize);
+  FfiBufferFixture sizes_fixture(XLA_FFI_DataType_S32, slice_byte_sizes.data(),
+                                 {kNumLayers});
+  xla::ffi::AnyBuffer slice_byte_sizes_buf = sizes_fixture.AsAnyBuffer();
+
+  std::vector<std::vector<int32_t>> layer_data(
+      kNumLayers, std::vector<int32_t>(kSliceElements));
+  for (int l = 0; l < kNumLayers; ++l) {
+    for (int i = 0; i < kSliceElements; ++i) {
+      layer_data[l][i] = l * 100 + i;
+    }
+  }
+
+  int32_t global_shard = kGlobalShard;
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &global_shard, {1});
+  xla::ffi::AnyBuffer shard_buf = shard_fixture.AsAnyBuffer();
+
+  std::vector<FfiBufferFixture> anchor_fixtures;
+  std::vector<xla::ffi::AnyBuffer> jax_arrays;
+  anchor_fixtures.reserve(kNumLayers);
+  jax_arrays.reserve(kNumLayers);
+  for (int l = 0; l < kNumLayers; ++l) {
+    anchor_fixtures.emplace_back(XLA_FFI_DataType_S32, layer_data[l].data(),
+                                 std::vector<int64_t>{kSliceElements});
+    jax_arrays.push_back(anchor_fixtures.back().AsAnyBuffer());
+  }
+
+  std::vector<int32_t> out_data(6, 0);
+  FfiBufferFixture out_fixture(XLA_FFI_DataType_S32, out_data.data(), {6});
+  xla::ffi::Result<xla::ffi::AnyBuffer> out = out_fixture.AsAnyBuffer();
+
+  xla::ffi::Error err = TriggerWeightSynchronizerInitAndD2hHelper(
+      shard_buf, slice_byte_sizes_buf, jax_arrays,
+      /*local_port=*/0, /*parallelism=*/1, kNumLayers, /*listener_port=*/0,
+      /*num_shards=*/1, out);
+  ASSERT_TRUE(err.success()) << "InitAndD2h failed: " << err.message();
+
+  WeightSynchronizerBase* ws = StandardWs(kGlobalShard);
+  ASSERT_NE(ws, nullptr);
+  for (int l = 0; l < kNumLayers; ++l) {
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> host_buf,
+                         std::as_const(*ws)
+                             .GetHostBufferWithLocalIndex(l, /*local_slot=*/0)
+                             .Await());
+    ASSERT_GE(host_buf.size(), kSliceElements * sizeof(int32_t));
+    const int32_t* host_data =
+        reinterpret_cast<const int32_t*>(host_buf.data());
+    for (int i = 0; i < kSliceElements; ++i) {
+      EXPECT_EQ(host_data[i], layer_data[l][i])
+          << "Mismatch at layer " << l << ", index " << i;
+    }
+  }
+}
+
 TEST_F(WeightSynchronizerFfiTest,
        TriggerMultiNumaSubmanagersDistinctAndNoCollision) {
   constexpr int kTotalShards = 8;
@@ -2638,6 +2698,74 @@ TEST(WeightSynchronizerFfiManagerReuseTest,
   EXPECT_FALSE(manager.RecordMultiH2dCompletion(/*num_shards=*/2));
   EXPECT_TRUE(manager.RecordMultiH2dCompletion(/*num_shards=*/2));
   manager.Clear(/*delete_instances=*/true);
+}
+
+TEST_F(WeightSynchronizerFfiTest, InitAndD2hRespectsBatchLimitEnvVars) {
+  constexpr int kNumLayers = 10;
+  constexpr int kSliceElements = 16;
+  constexpr int32_t kSliceByteSize = kSliceElements * sizeof(int32_t);
+  constexpr int32_t kGlobalShard = 0;
+
+  auto run_and_verify = [&](const char* layers_env, const char* bytes_env) {
+    WeightSynchronizerFfiManager::Default().Clear(/*delete_instances=*/true);
+    ClearSharedWsMap();
+    ScopedEnvVar layers_guard("RAIDEN_MAX_IN_FLIGHT_D2H_LAYERS", layers_env);
+    ScopedEnvVar bytes_guard("RAIDEN_MAX_IN_FLIGHT_D2H_BYTES", bytes_env);
+
+    std::vector<int32_t> slice_byte_sizes(kNumLayers, kSliceByteSize);
+    FfiBufferFixture sizes_fixture(XLA_FFI_DataType_S32,
+                                   slice_byte_sizes.data(), {kNumLayers});
+    std::vector<std::vector<int32_t>> layer_data(
+        kNumLayers, std::vector<int32_t>(kSliceElements));
+    for (int l = 0; l < kNumLayers; ++l) {
+      for (int i = 0; i < kSliceElements; ++i) {
+        layer_data[l][i] = l * 100 + i;
+      }
+    }
+
+    int32_t global_shard = kGlobalShard;
+    FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &global_shard, {1});
+
+    std::vector<FfiBufferFixture> anchor_fixtures;
+    std::vector<xla::ffi::AnyBuffer> jax_arrays;
+    anchor_fixtures.reserve(kNumLayers);
+    jax_arrays.reserve(kNumLayers);
+    for (int l = 0; l < kNumLayers; ++l) {
+      anchor_fixtures.emplace_back(XLA_FFI_DataType_S32, layer_data[l].data(),
+                                   std::vector<int64_t>{kSliceElements});
+      jax_arrays.push_back(anchor_fixtures.back().AsAnyBuffer());
+    }
+
+    std::vector<int32_t> out_data(6, 0);
+    FfiBufferFixture out_fixture(XLA_FFI_DataType_S32, out_data.data(), {6});
+    xla::ffi::Result<xla::ffi::AnyBuffer> out = out_fixture.AsAnyBuffer();
+
+    xla::ffi::Error err = TriggerWeightSynchronizerInitAndD2hHelper(
+        shard_fixture.AsAnyBuffer(), sizes_fixture.AsAnyBuffer(), jax_arrays,
+        /*local_port=*/0, /*parallelism=*/1, kNumLayers, /*listener_port=*/0,
+        /*num_shards=*/1, out);
+    ASSERT_TRUE(err.success()) << "InitAndD2h failed: " << err.message();
+
+    WeightSynchronizerBase* ws = StandardWs(kGlobalShard);
+    ASSERT_NE(ws, nullptr);
+    for (int l = 0; l < kNumLayers; ++l) {
+      TF_ASSERT_OK_AND_ASSIGN(
+          absl::Span<const uint8_t> host_buf,
+          std::as_const(*ws)
+              .GetHostBufferWithLocalIndex(l, /*local_slot=*/0)
+              .Await());
+      ASSERT_GE(host_buf.size(), kSliceElements * sizeof(int32_t));
+      const int32_t* host_data =
+          reinterpret_cast<const int32_t*>(host_buf.data());
+      for (int i = 0; i < kSliceElements; ++i) {
+        EXPECT_EQ(host_data[i], layer_data[l][i]);
+      }
+    }
+  };
+
+  run_and_verify("2", "128");
+  run_and_verify("0", "0");
+  run_and_verify("not_a_number", "-1");
 }
 
 }  // namespace

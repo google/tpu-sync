@@ -42,6 +42,7 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -980,6 +981,86 @@ absl::Status CopyDeviceToHost(stream_executor::Stream* stream,
   return stream->Memcpy(dst_host_ptr, device_src, size);
 }
 
+// Bounds in-flight async D2H copies so large multi-thousand-layer models do not
+// saturate device-to-host staging or DMA queues before BlockHostUntilDone().
+constexpr size_t kDefaultMaxInFlightD2hLayers = 128;
+constexpr size_t kDefaultMaxInFlightD2hBytes = 512ULL * 1024 * 1024;
+
+size_t ReadNonNegativeSizeEnv(const char* name, size_t default_value) {
+  const char* env = std::getenv(name);
+  if (env == nullptr || env[0] == '\0') return default_value;
+  size_t value = 0;
+  if (!absl::SimpleAtoi(env, &value)) {
+    LOG_FIRST_N(WARNING, 1) << "Ignoring invalid " << name << "=\"" << env
+                            << "\"; using default " << default_value << ".";
+    return default_value;
+  }
+  return value;
+}
+
+// Batches async D2H `stream->Memcpy` calls and periodically flushes via
+// `stream->BlockHostUntilDone()` once either the in-flight layer count or byte
+// threshold is reached (and drains any pending copies on error/destruction).
+// Bounding in-flight transfers prevents multi-thousand-layer / 100+ GiB weight
+// syncs from exhausting DMA queues or host-staging buffers.
+class D2hStreamBatcher {
+ public:
+  explicit D2hStreamBatcher(stream_executor::Stream* stream)
+      : stream_(stream),
+        max_layers_(ReadNonNegativeSizeEnv("RAIDEN_MAX_IN_FLIGHT_D2H_LAYERS",
+                                           kDefaultMaxInFlightD2hLayers)),
+        max_bytes_(ReadNonNegativeSizeEnv("RAIDEN_MAX_IN_FLIGHT_D2H_BYTES",
+                                          kDefaultMaxInFlightD2hBytes)) {}
+
+  ~D2hStreamBatcher() { Abort(); }
+
+  absl::Status Copy(const uint8_t* src_device_ptr, uint8_t* dst_host_ptr,
+                    size_t size) {
+    absl::Status status =
+        CopyDeviceToHost(stream_, src_device_ptr, dst_host_ptr, size);
+    if (!status.ok()) {
+      Abort();
+      return status;
+    }
+    if (stream_ != nullptr && size > 0) {
+      ++enqueued_count_;
+      enqueued_bytes_ += size;
+      if ((max_layers_ > 0 && enqueued_count_ >= max_layers_) ||
+          (max_bytes_ > 0 && enqueued_bytes_ >= max_bytes_)) {
+        return Flush();
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status Finish() {
+    if (enqueued_count_ == 0) return absl::OkStatus();
+    return Flush();
+  }
+
+  void Abort() {
+    if (stream_ != nullptr && enqueued_count_ > 0) {
+      stream_->BlockHostUntilDone().IgnoreError();
+      enqueued_count_ = 0;
+      enqueued_bytes_ = 0;
+    }
+  }
+
+ private:
+  absl::Status Flush() {
+    absl::Status status = stream_->BlockHostUntilDone();
+    enqueued_count_ = 0;
+    enqueued_bytes_ = 0;
+    return status;
+  }
+
+  stream_executor::Stream* stream_;
+  size_t max_layers_;
+  size_t max_bytes_;
+  size_t enqueued_count_ = 0;
+  size_t enqueued_bytes_ = 0;
+};
+
 bool IsDenseBf16StatsEnabled() {
   const char* env = std::getenv("RAIDEN_LOG_DENSE_BF16_STATS");
   return env != nullptr && absl::string_view(env) == "1";
@@ -1214,7 +1295,7 @@ absl::Status DeltaD2h(WeightSynchronizerBase& ws, int32_t shard_idx,
       LOG_FIRST_N(WARNING, 1)
           << "RAIDEN_LOG_DENSE_BF16_STATS=1 skipped on non-host stream.";
     }
-    bool enqueued_stream_copy = false;
+    D2hStreamBatcher d2h_batcher(stream);
     for (size_t i = 0; i < jax_arrays.size(); ++i) {
       const size_t size = ws.block_bytes(i);
       uint8_t* dst_host_ptr = weight_host_bufs[i].data();
@@ -1234,28 +1315,18 @@ absl::Status DeltaD2h(WeightSynchronizerBase& ws, int32_t shard_idx,
         dense_samples.push_back({i, changed, size / sizeof(uint16_t)});
         continue;
       }
-      absl::Status status = CopyDeviceToHost(
-          stream,
+      absl::Status status = d2h_batcher.Copy(
           reinterpret_cast<const uint8_t*>(jax_arrays[i].untyped_data()),
           dst_host_ptr, size);
       if (!status.ok()) {
-        if (enqueued_stream_copy) {
-          stream->BlockHostUntilDone().IgnoreError();
-        }
         return absl::InternalError(absl::StrCat("D2H Memcpy failed for layer ",
                                                 i, ": ", status.message()));
       }
-      if (stream != nullptr && size > 0) {
-        enqueued_stream_copy = true;
-      }
     }
-    if (enqueued_stream_copy) {
-      absl::Status sync_status = stream->BlockHostUntilDone();
-      if (!sync_status.ok()) {
-        return absl::InternalError(
-            absl::StrCat("Stream sync failed at the end of D2H copies: ",
-                         sync_status.message()));
-      }
+    if (absl::Status sync_status = d2h_batcher.Finish(); !sync_status.ok()) {
+      return absl::InternalError(
+          absl::StrCat("Stream sync failed at the end of D2H copies: ",
+                       sync_status.message()));
     }
 
     delta::SegmentStatus worst_status = delta::SegmentStatus::kOk;
@@ -1504,44 +1575,31 @@ xla::ffi::Error InitAndD2h(xla::ffi::AnyBuffer shard_idx_buf,
         }
       }
     }
-    stream_executor::Stream* stream = g_streams[shard_idx].get();
-    bool enqueued_stream_copy = false;
+    D2hStreamBatcher d2h_batcher(g_streams[shard_idx].get());
     for (size_t i = 0; i < jax_arrays.size(); ++i) {
       auto anchor = jax_arrays[i];
       size_t size = ws->block_bytes(i);
       absl::StatusOr<absl::Span<uint8_t>> host_buf =
           CheckedLocalHostBuffer(*ws, i, local_slot, size);
       if (!host_buf.ok()) {
-        if (enqueued_stream_copy) {
-          stream->BlockHostUntilDone().IgnoreError();
-        }
+        d2h_batcher.Abort();
         return StatusToFfiError(host_buf.status());
       }
-      absl::Status status = CopyDeviceToHost(
-          stream, reinterpret_cast<const uint8_t*>(anchor.untyped_data()),
+      absl::Status status = d2h_batcher.Copy(
+          reinterpret_cast<const uint8_t*>(anchor.untyped_data()),
           host_buf->data(), size);
       if (!status.ok()) {
-        if (enqueued_stream_copy) {
-          stream->BlockHostUntilDone().IgnoreError();
-        }
         return xla::ffi::Error(xla::ffi::ErrorCode::kInternal,
                                absl::StrCat("D2H Memcpy failed for layer ", i,
                                             ": ", status.message()));
       }
-      if (stream != nullptr && size > 0) {
-        enqueued_stream_copy = true;
-      }
     }
 
-    // Sync stream once at the end (if using streams)
-    if (enqueued_stream_copy) {
-      absl::Status sync_status = stream->BlockHostUntilDone();
-      if (!sync_status.ok()) {
-        return xla::ffi::Error(
-            xla::ffi::ErrorCode::kInternal,
-            absl::StrCat("Stream sync failed at the end of D2H copies: ",
-                         sync_status.message()));
-      }
+    if (absl::Status sync_status = d2h_batcher.Finish(); !sync_status.ok()) {
+      return xla::ffi::Error(
+          xla::ffi::ErrorCode::kInternal,
+          absl::StrCat("Stream sync failed at the end of D2H copies: ",
+                       sync_status.message()));
     }
   }
   auto& d2h_store = telemetry::RaidenMetricStore::GetGlobalMetricStore();

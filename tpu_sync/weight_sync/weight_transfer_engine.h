@@ -18,12 +18,14 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
@@ -36,6 +38,7 @@
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
+#include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
@@ -57,6 +60,20 @@ class WeightTransferEngine {
     int control_port = 0;
   };
 
+  // Framework-specific H2D callback invoked by InstallWeightsRequest once
+  // |uuid| is verified as staged in |host_staging| and no active receive
+  // session or staging write is running. The engine blocks concurrent
+  // host_staging_->Reset() (new receive sessions or StageWeights calls) and
+  // concurrent InstallWeights calls until this callback returns.
+  using InstallWeightsCallback = std::function<absl::Status(
+      uint64_t uuid, const HostStagingStore& host_staging)>;
+
+  // Framework-specific D2H callback invoked by StageWeights() after resetting
+  // |host_staging| to |uuid|. Callers may call host_staging.MarkReady(layer)
+  // incrementally so concurrent send sessions for |uuid| can pipeline sends.
+  using StageWeightsCallback = absl::AnyInvocable<absl::Status(
+      uint64_t uuid, HostStagingStore& host_staging) &&>;
+
   struct Options {
     // Data plane.
     // Hostname or IP advertised as this worker's data-plane peer endpoint
@@ -71,7 +88,8 @@ class WeightTransferEngine {
 
     // Control plane.
     // When true, disables host staging and the data plane (requires
-    // |host_staging| == nullptr and |data_port| == 0); only plan-holder and
+    // |host_staging| == nullptr, |data_port| == 0, and
+    // |install_weights_callback| == nullptr); only plan-holder and
     // bundle-registry RPCs are served.
     bool control_mode = false;
     // Port to bind the control-plane server on; 0 selects an ephemeral port.
@@ -79,6 +97,11 @@ class WeightTransferEngine {
     // Optional ControlPipeConfig override; when unset, defaults to gRPC without
     // legacy framing.
     std::optional<ControlPipeConfig> control_pipe_config;
+
+    // Optional framework-specific H2D installer invoked by
+    // InstallWeightsRequest. When unset, InstallWeights returns
+    // UnimplementedError. Must be null when |control_mode| is true.
+    InstallWeightsCallback install_weights_callback;
 
     // Transfer planning.
     // Control-plane endpoint ("host:port") of the transfer plan holder queried
@@ -123,6 +146,17 @@ class WeightTransferEngine {
   absl::Status RegisterHostTransferPlan(
       uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan);
 
+  // Resets |host_staging_| for |uuid| and runs |stage_fn| while blocking
+  // concurrent receive sessions, InstallWeights calls, and overlapping
+  // StageWeights calls. Concurrent send sessions for |uuid| remain permitted
+  // and pipeline on HostStagingStore::GetDataReadyFuture(). If |stage_fn|
+  // returns a non-OK status, fails any remaining pending readiness futures with
+  // that status; on OK return, marks any remaining pending buffers ready.
+  // Returns InvalidArgumentError if |uuid| is outside [1, int64_max] or
+  // |stage_fn| is null, or FailedPreconditionError if in control_mode, shut
+  // down, or another transfer session, install, or staging write is active.
+  absl::Status StageWeights(uint64_t uuid, StageWeightsCallback stage_fn);
+
   // Starts the data transport server and the control-plane server, returning
   // their bound ports.
   absl::StatusOr<BoundPorts> Start();
@@ -141,6 +175,48 @@ class WeightTransferEngine {
     kCreated,
     kStarted,
     kStopped,
+  };
+
+  // Encapsulates host staging lifecycle flags, generation tracking, and
+  // receive-completion gating. All methods must be called with |mu_| held.
+  class StagingState {
+   public:
+    bool is_busy() const { return install_in_progress_ || write_in_progress_; }
+
+    absl::Status CheckCanStage() const;
+    void BeginWrite(HostStagingStore& host_staging, uint64_t uuid);
+    void EndWrite(absl::Status status);
+
+    absl::Status CheckCanStartReceive() const;
+    absl::Status CheckCanStartSend(const HostStagingStore& host_staging,
+                                   uint64_t uuid) const;
+    uint64_t BeginReceive(HostStagingStore& host_staging, uint64_t uuid,
+                          tsl::Future<> receive_done);
+    void CleanupFailedReceive(HostStagingStore& host_staging,
+                              uint64_t generation, uint64_t uuid,
+                              bool has_active_session, const absl::Status& err);
+
+    absl::Status CheckCanInstall(const HostStagingStore& host_staging,
+                                 uint64_t uuid) const;
+    void BeginInstall() { install_in_progress_ = true; }
+    void EndInstall() { install_in_progress_ = false; }
+
+    void ClearReceiveDone() { receive_done_.reset(); }
+
+   private:
+    uint64_t ResetLocked(
+        HostStagingStore& host_staging, std::optional<uint64_t> uuid,
+        std::optional<tsl::Future<>> receive_done = std::nullopt);
+
+    uint64_t generation_ = 0;
+    bool install_in_progress_ = false;
+    bool write_in_progress_ = false;
+    absl::Status last_status_;
+    // Completion future of the receive session that populated |host_staging_|,
+    // or nullopt when host staging was populated by StageWeights() or cleared.
+    // Survives session eviction in WeightTransferSessionManager without keeping
+    // the TransferSession object alive.
+    std::optional<tsl::Future<>> receive_done_;
   };
 
   WeightTransferEngine(
@@ -189,6 +265,10 @@ class WeightTransferEngine {
   mutable absl::Mutex mu_;
   State state_ ABSL_GUARDED_BY(mu_) = State::kCreated;
   uint64_t next_session_id_ ABSL_GUARDED_BY(mu_) = 1;
+  StagingState staging_state_ ABSL_GUARDED_BY(mu_);
+  // Test-only hook invoked without |mu_| right before session->Start().
+  std::function<void(::tpu_raiden::TransferSession&)>
+      before_session_start_for_test_ ABSL_GUARDED_BY(mu_);
 
   // Data plane.
   // TODO(justinlu): Unify transport_client_, transport_delegate_, and

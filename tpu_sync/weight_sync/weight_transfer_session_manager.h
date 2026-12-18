@@ -132,7 +132,17 @@ class WeightTransferSessionManager {
   absl::Status DeleteSession(uint64_t session_id, const absl::Status& status);
 
  private:
+  friend class WeightTransferEngine;
+
   static constexpr size_t kMaxCompletedTransferOutcomes = 256;
+
+  // Expires past-deadline sessions (matching CreateSession), moves all settled
+  // sessions out of the manager, and returns them so callers can destroy them
+  // outside their own locks (e.g. when a session destructor joins worker
+  // threads). Archives completed transfer outcomes when all sessions of the
+  // active transfer have settled.
+  std::vector<std::shared_ptr<::tpu_raiden::TransferSession>>
+  ExpireAndEvictSettledSessions() ABSL_LOCKS_EXCLUDED(mu_);
 
   // Finishes sessions whose deadline has passed outside |mu_| so a subsequent
   // GarbageCollectSessions() can evict them.

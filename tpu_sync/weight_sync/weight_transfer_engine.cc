@@ -20,6 +20,7 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -30,6 +31,7 @@
 
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -537,6 +539,11 @@ WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
           "WeightTransferEngine control_mode requires data_port == 0, got ",
           options.data_port));
     }
+    if (options.install_weights_callback != nullptr) {
+      return absl::InvalidArgumentError(
+          "WeightTransferEngine control_mode requires install_weights_callback "
+          "to be null");
+    }
   } else {
     if (host_staging == nullptr) {
       return absl::InvalidArgumentError(
@@ -748,6 +755,192 @@ absl::Status WeightTransferEngine::RegisterHostTransferPlan(
   return plan_cache_.PutHostPlan(plan_id, std::move(host_plan));
 }
 
+uint64_t WeightTransferEngine::StagingState::ResetLocked(
+    HostStagingStore& host_staging, std::optional<uint64_t> uuid,
+    std::optional<tsl::Future<>> receive_done) {
+  ++generation_;
+  last_status_ = absl::OkStatus();
+  receive_done_ = std::move(receive_done);
+  host_staging.Reset(uuid);
+  return generation_;
+}
+
+absl::Status WeightTransferEngine::StagingState::CheckCanStage() const {
+  if (write_in_progress_) {
+    return absl::FailedPreconditionError(
+        "Another StageWeights call is already in progress");
+  }
+  if (install_in_progress_) {
+    return absl::FailedPreconditionError(
+        "Cannot stage weights while InstallWeights is in progress");
+  }
+  return absl::OkStatus();
+}
+
+void WeightTransferEngine::StagingState::BeginWrite(
+    HostStagingStore& host_staging, uint64_t uuid) {
+  write_in_progress_ = true;
+  ResetLocked(host_staging, uuid);
+}
+
+void WeightTransferEngine::StagingState::EndWrite(absl::Status status) {
+  last_status_ = std::move(status);
+  write_in_progress_ = false;
+}
+
+absl::Status WeightTransferEngine::StagingState::CheckCanStartReceive() const {
+  if (install_in_progress_) {
+    return absl::FailedPreconditionError(
+        "Cannot start a weight receive session while InstallWeights is in "
+        "progress");
+  }
+  if (write_in_progress_) {
+    return absl::FailedPreconditionError(
+        "Cannot start a weight receive session while host staging is being "
+        "written");
+  }
+  return absl::OkStatus();
+}
+
+absl::Status WeightTransferEngine::StagingState::CheckCanStartSend(
+    const HostStagingStore& host_staging, uint64_t uuid) const {
+  // Reject sending for a new epoch if staging still holds a different epoch
+  // uuid (Trainers leaving uuid unset or resetting to the matching uuid
+  // remain permitted).
+  const std::optional<uint64_t> staged_uuid = host_staging.uuid();
+  if (staged_uuid.has_value() && *staged_uuid != uuid) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Cannot start a weight send session for uuid=", uuid,
+        " while host staging holds uuid=", *staged_uuid));
+  }
+  if (staged_uuid.has_value() && !last_status_.ok()) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Cannot start a weight send session for uuid=", uuid,
+        ": host staging failed: ", last_status_.message()));
+  }
+  return absl::OkStatus();
+}
+
+uint64_t WeightTransferEngine::StagingState::BeginReceive(
+    HostStagingStore& host_staging, uint64_t uuid,
+    tsl::Future<> receive_done) {
+  return ResetLocked(host_staging, uuid, std::move(receive_done));
+}
+
+void WeightTransferEngine::StagingState::CleanupFailedReceive(
+    HostStagingStore& host_staging, uint64_t generation, uint64_t uuid,
+    bool has_active_session, const absl::Status& err) {
+  // Guard cleanup with |generation_| so we touch only this failed receive's
+  // slot without clobbering a concurrent StageWeights() or newer receive. If
+  // an install or send session is still active, avoid calling Reset() out from
+  // under it; instead record the failure and fail pending futures under |mu_|
+  // (so FailPending() cannot race a later Reset() for a newer transfer).
+  if (generation_ != generation || write_in_progress_ ||
+      host_staging.uuid() != uuid) {
+    return;
+  }
+  if (!install_in_progress_ && !has_active_session) {
+    ResetLocked(host_staging, std::nullopt);
+  } else {
+    last_status_ = err;
+    host_staging.FailPending(err).IgnoreError();
+  }
+}
+
+absl::Status WeightTransferEngine::StagingState::CheckCanInstall(
+    const HostStagingStore& host_staging, uint64_t uuid) const {
+  if (install_in_progress_) {
+    return absl::FailedPreconditionError(
+        "Another InstallWeights call is already in progress");
+  }
+  if (write_in_progress_) {
+    return absl::FailedPreconditionError(
+        "Cannot install weights while host staging is being written");
+  }
+  const std::optional<uint64_t> staged_uuid = host_staging.uuid();
+  if (!staged_uuid.has_value()) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Cannot install weights for uuid=", uuid,
+                     ": no weights are currently staged in host staging"));
+  }
+  if (*staged_uuid != uuid) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Cannot install weights for uuid=", uuid,
+        " while host staging holds uuid=", *staged_uuid));
+  }
+  if (!last_status_.ok()) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Cannot install weights for uuid=", uuid,
+        ": host staging failed: ", last_status_.message()));
+  }
+  if (receive_done_.has_value()) {
+    if (!receive_done_->IsReady()) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Cannot install weights for uuid=", uuid,
+          " while a weight receive session is active"));
+    }
+    const absl::Status recv_status = receive_done_->Await();
+    if (!recv_status.ok()) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Cannot install weights for uuid=", uuid,
+          ": receive session failed: ", recv_status.message()));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status WeightTransferEngine::StageWeights(uint64_t uuid,
+                                                StageWeightsCallback stage_fn) {
+  if (uuid == 0 ||
+      uuid > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StageWeights uuid must be in [1, ",
+        std::numeric_limits<int64_t>::max(), "], got ", uuid));
+  }
+  if (!stage_fn) {
+    return absl::InvalidArgumentError("StageWeights callback must not be null");
+  }
+  // Declare before |lock| so evicted session destructors (which may join worker
+  // threads) run after releasing |mu_|.
+  std::vector<std::shared_ptr<::tpu_raiden::TransferSession>> evicted_sessions;
+  {
+    absl::MutexLock lock(mu_);
+    if (options_.control_mode) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has no host staging in control-only mode");
+    }
+    if (state_ == State::kStopped) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has been shut down");
+    }
+    ABSL_RETURN_IF_ERROR(staging_state_.CheckCanStage());
+    // Expire past-deadline passive sessions (matching CreateSession) and evict
+    // settled sessions before checking HasActiveSession() so a timed-out
+    // session does not wedge StageWeights().
+    evicted_sessions = session_manager_->ExpireAndEvictSettledSessions();
+    if (session_manager_->HasActiveSession()) {
+      return absl::FailedPreconditionError(
+          "Cannot stage weights while a weight transfer session is active");
+    }
+    staging_state_.BeginWrite(*host_staging_, uuid);
+  }
+
+  absl::Status status;
+  absl::Cleanup release_staging = [this, &status]() {
+    absl::MutexLock lock(mu_);
+    staging_state_.EndWrite(status);
+  };
+  evicted_sessions.clear();
+
+  status = std::move(stage_fn)(uuid, *host_staging_);
+  if (!status.ok()) {
+    host_staging_->FailPending(status).IgnoreError();
+  } else {
+    host_staging_->MarkReady().IgnoreError();
+  }
+  return status;
+}
+
 absl::Status WeightTransferEngine::StartTransfer(
     const ::tpu_sync::proto::StartWeightTransferRequest& request,
     absl::Time rpc_deadline) {
@@ -819,16 +1012,11 @@ absl::Status WeightTransferEngine::StartTransfer(
   }
 
   const bool is_receive = IsReceiveSessionType(session_type);
-  if (!is_receive) {
-    // Reject sending for a new epoch if staging still holds a different epoch
-    // uuid (Trainers leaving uuid unset or resetting to the matching uuid
-    // remain permitted).
-    if (const std::optional<uint64_t> staged_uuid = host_staging_->uuid();
-        staged_uuid.has_value() && *staged_uuid != request.uuid()) {
-      return absl::FailedPreconditionError(absl::StrCat(
-          "Cannot start a weight send session for uuid=", request.uuid(),
-          " while host staging holds uuid=", *staged_uuid));
-    }
+  if (is_receive) {
+    ABSL_RETURN_IF_ERROR(staging_state_.CheckCanStartReceive());
+  } else {
+    ABSL_RETURN_IF_ERROR(
+        staging_state_.CheckCanStartSend(*host_staging_, request.uuid()));
   }
 
   const std::string publish_peer_endpoint =
@@ -893,6 +1081,7 @@ absl::Status WeightTransferEngine::StartTransfer(
   // active; reject here (after CreateSession has expired timed-out sessions and
   // before Start() admits data) so host_staging_->Reset() never runs while
   // prior sessions are still accessing staging buffers.
+  uint64_t receive_staging_generation = 0;
   if (is_receive) {
     if (session_manager_->HasActiveSession(/*exclude_session_id=*/session_id)) {
       absl::Status conflict = absl::FailedPreconditionError(
@@ -901,7 +1090,13 @@ absl::Status WeightTransferEngine::StartTransfer(
       session_manager_->DeleteSession(session_id, conflict).IgnoreError();
       return conflict;
     }
-    host_staging_->Reset(request.uuid());
+    receive_staging_generation = staging_state_.BeginReceive(
+        *host_staging_, request.uuid(), session->GetDoneFuture());
+  }
+
+  std::function<void(::tpu_raiden::TransferSession&)> before_session_start;
+  if (before_session_start_for_test_) {
+    before_session_start = before_session_start_for_test_;
   }
 
   // Release |mu_| before session->Start() because PullSendSession::Start()
@@ -944,8 +1139,16 @@ absl::Status WeightTransferEngine::StartTransfer(
       return;
     }
     absl::MutexLock cleanup_lock(mu_);
-    if (session_manager_ != nullptr) {
-      session_manager_->DeleteSession(session_id, err).IgnoreError();
+    if (session_manager_ == nullptr) {
+      return;
+    }
+    // Delete before inspecting staging because GetSession() rejects already
+    // settled sessions.
+    session_manager_->DeleteSession(session_id, err).IgnoreError();
+    if (is_receive) {
+      staging_state_.CleanupFailedReceive(
+          *host_staging_, receive_staging_generation, request.uuid(),
+          session_manager_->HasActiveSession(), err);
     }
   };
 
@@ -962,6 +1165,9 @@ absl::Status WeightTransferEngine::StartTransfer(
     if (!cancel_reg.ok()) {
       start_status = absl::CancelledError("WeightTransferEngine shut down");
     } else {
+      if (before_session_start) {
+        before_session_start(*session);
+      }
       start_status = session->Start();
     }
   }
@@ -1116,30 +1322,33 @@ absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
 absl::Status WeightTransferEngine::InstallWeights(
     const ::tpu_sync::proto::InstallWeightsRequest& request) {
   ABSL_RETURN_IF_ERROR(ValidateInstallWeightsRequest(request));
-  absl::MutexLock lock(mu_);
-  if (state_ == State::kStopped) {
-    return absl::FailedPreconditionError(
-        "WeightTransferEngine has been shut down");
+  {
+    absl::MutexLock lock(mu_);
+    if (state_ == State::kStopped) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has been shut down");
+    }
+    if (state_ != State::kStarted) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has not been started");
+    }
+    ABSL_RETURN_IF_ERROR(
+        staging_state_.CheckCanInstall(*host_staging_, request.uuid()));
+    if (!options_.install_weights_callback) {
+      return absl::UnimplementedError(
+          "WeightTransferEngine::InstallWeights is not implemented yet");
+    }
+    staging_state_.BeginInstall();
   }
-  if (state_ != State::kStarted) {
-    return absl::FailedPreconditionError(
-        "WeightTransferEngine has not been started");
-  }
-  const std::optional<uint64_t> staged_uuid = host_staging_->uuid();
-  if (!staged_uuid.has_value()) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot install weights for uuid=", request.uuid(),
-                     ": no weights are currently staged in host staging"));
-  }
-  if (*staged_uuid != request.uuid()) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot install weights for uuid=", request.uuid(),
-                     " while host staging holds uuid=", *staged_uuid));
-  }
-  // TODO(justinlu): Execute H2D transfer while preventing concurrent
-  // host_staging_->Reset() until completion.
-  return absl::UnimplementedError(
-      "WeightTransferEngine::InstallWeights is not implemented yet");
+
+  absl::Cleanup release_install = [this]() {
+    absl::MutexLock lock(mu_);
+    staging_state_.EndInstall();
+  };
+
+  // TODO(raiden-eng): Propagate and enforce request.timeout_ms() and RPC
+  // deadlines once H2D install copies support cancellation.
+  return options_.install_weights_callback(request.uuid(), *host_staging_);
 }
 
 absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {
@@ -1183,6 +1392,7 @@ void WeightTransferEngine::Shutdown() {
       return;
     }
     state_ = State::kStopped;
+    staging_state_.ClearReceiveDone();
     control_pipe = std::move(control_pipe_);
     session_manager = std::move(session_manager_);
     bundle_registry = std::move(bundle_registry_);
@@ -1220,6 +1430,15 @@ void WeightTransferEngine::Shutdown() {
   transport_server.reset();
   transport_delegate.reset();
   transport_client.reset();
+  // 7. Drain any in-flight StageWeights or InstallWeights callback before
+  //    returning so host staging is quiescent on exit.
+  {
+    absl::MutexLock lock(mu_);
+    auto no_staging_io = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+      return !staging_state_.is_busy();
+    };
+    mu_.Await(absl::Condition(&no_staging_io));
+  }
 }
 
 }  // namespace tpu_raiden::weight_sync

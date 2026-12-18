@@ -379,6 +379,15 @@ bool WeightTransferSessionManager::HasActiveSession(
   return false;
 }
 
+std::vector<std::shared_ptr<::tpu_raiden::TransferSession>>
+WeightTransferSessionManager::ExpireAndEvictSettledSessions() {
+  ExpireTimedOutSessions();
+  std::vector<std::shared_ptr<::tpu_raiden::TransferSession>> evicted;
+  absl::MutexLock lock(mu_);
+  GarbageCollectSessions(evicted);
+  return evicted;
+}
+
 tsl::Future<> WeightTransferSessionManager::GetTransferDoneFuture(
     uint64_t uuid) const {
   std::vector<tsl::Future<>> futures;

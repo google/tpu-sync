@@ -98,9 +98,10 @@ class WeightTransferEngine {
     // legacy framing.
     std::optional<ControlPipeConfig> control_pipe_config;
 
-    // Optional framework-specific H2D installer invoked by
-    // InstallWeightsRequest. When unset, InstallWeights returns
-    // UnimplementedError. Must be null when |control_mode| is true.
+    // Optional initial framework-specific H2D installer invoked by
+    // InstallWeightsRequest. Can be set, replaced, or cleared later via
+    // SetInstallWeightsCallback(). When unset, InstallWeights returns
+    // FailedPreconditionError. Must be null when |control_mode| is true.
     InstallWeightsCallback install_weights_callback;
 
     // Transfer planning.
@@ -127,6 +128,9 @@ class WeightTransferEngine {
   std::shared_ptr<HostStagingStore> host_staging() const {
     return host_staging_;
   }
+
+  // Returns true once Shutdown() has begun tearing down this engine.
+  bool is_stopped() const;
 
   // Registers an immutable compiled transfer |plan| under |plan_id| in the
   // engine's local TransferPlanCache so this engine can use it directly and
@@ -157,14 +161,26 @@ class WeightTransferEngine {
   // down, or another transfer session, install, or staging write is active.
   absl::Status StageWeights(uint64_t uuid, StageWeightsCallback stage_fn);
 
+  // Sets, replaces, or clears (when |callback| is null) the H2D callback
+  // invoked by InstallWeightsRequest. Does not wait for an in-flight
+  // InstallWeights call; any in-flight call completes with the previous
+  // callback and releases it before finishing. The replaced callback (or
+  // rejected |callback| on error) is destroyed outside |mu_|, so callers must
+  // not hold locks acquired by the callback's destructor (such as the Python
+  // GIL).
+  // Returns FailedPreconditionError if in control_mode or shut down.
+  absl::Status SetInstallWeightsCallback(InstallWeightsCallback callback);
+
   // Starts the data transport server and the control-plane server, returning
   // their bound ports.
   absl::StatusOr<BoundPorts> Start();
 
   // Idempotently cancels blocking WaitTransfer calls, stops control-plane
   // ingress, fails pending staging readiness futures, cancels active sessions,
-  // stops data transport ingress, clears the registry, and destroys owned
-  // components in reverse dependency order.
+  // stops data transport ingress, clears the registry, destroys owned
+  // components in reverse dependency order, drains in-flight StageWeights and
+  // InstallWeights callbacks, and destroys any configured install callback
+  // outside |mu_| before returning.
   void Shutdown();
 
  private:
@@ -221,6 +237,7 @@ class WeightTransferEngine {
 
   WeightTransferEngine(
       std::shared_ptr<HostStagingStore> host_staging, Options options,
+      InstallWeightsCallback initial_install_callback,
       absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
       absl_nonnull std::unique_ptr<ControlPipe> control_pipe);
 
@@ -266,6 +283,8 @@ class WeightTransferEngine {
   State state_ ABSL_GUARDED_BY(mu_) = State::kCreated;
   uint64_t next_session_id_ ABSL_GUARDED_BY(mu_) = 1;
   StagingState staging_state_ ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<const InstallWeightsCallback> install_weights_callback_
+      ABSL_GUARDED_BY(mu_);
   // Test-only hook invoked without |mu_| right before session->Start().
   std::function<void(::tpu_raiden::TransferSession&)>
       before_session_start_for_test_ ABSL_GUARDED_BY(mu_);

@@ -116,14 +116,6 @@ struct ShardView {
   size_t size = 0;
 };
 
-struct InstallTargetState {
-  absl::Mutex mu;
-  bool shut_down ABSL_GUARDED_BY(mu) = false;
-  // Install callbacks snapshot this shared_ptr before releasing |mu| and
-  // acquiring the GIL, so neither lock is ever held while acquiring the other.
-  std::shared_ptr<nb::object> callback ABSL_GUARDED_BY(mu);
-};
-
 // Guards a borrowed HostStagingStore* for the duration of a single install
 // callback so even a callback-spawned thread cannot read staging after return.
 struct ScopedStaging {
@@ -149,77 +141,11 @@ class JaxWeightTransferEngine {
         ValueOrThrow(HostStagingStore::CreateAllocated(buffer_shard_byte_sizes,
                                                        num_shards));
 
-    auto install_target = std::make_shared<InstallTargetState>();
-    options.install_weights_callback =
-        [install_target](uint64_t uuid,
-                         const HostStagingStore& staging) -> absl::Status {
-      std::shared_ptr<nb::object> callback;
-      {
-        absl::MutexLock lock(install_target->mu);
-        if (install_target->callback == nullptr) {
-          return absl::FailedPreconditionError(
-              "No destination weights bound on WeightTransferEngine; call "
-              "bind_weights() before InstallWeights");
-        }
-        callback = install_target->callback;
-      }
-      if (!Py_IsInitialized()) {
-        return absl::FailedPreconditionError(
-            "Python interpreter is shutting down");
-      }
-
-      auto scoped = std::make_shared<ScopedStaging>(&staging);
-      // Declared before |gil| so the GIL is released before locking scoped->mu.
-      absl::Cleanup invalidate = [scoped]() {
-        absl::MutexLock lock(scoped->mu);
-        scoped->staging = nullptr;
-      };
-
-      absl::Status status;
-      {
-        nb::gil_scoped_acquire gil;
-        nb::object copy_from_staging = nb::cpp_function(
-            [scoped](size_t buffer_idx, uint32_t shard_idx,
-                     MutableByteArray dst) {
-              uint8_t* dst_ptr = dst.data();
-              const size_t dst_size = dst.size();
-              nb::gil_scoped_release copy_release;
-              absl::MutexLock lock(scoped->mu);
-              if (scoped->staging == nullptr) {
-                throw std::runtime_error(
-                    "Staging reader is only valid during the install callback");
-              }
-              absl::Span<const uint8_t> src = ValueOrThrow(
-                  scoped->staging->GetBuffer(buffer_idx, shard_idx));
-              if (dst_size != src.size()) {
-                throw std::runtime_error(absl::StrCat(
-                    "buffer ", buffer_idx, " shard ", shard_idx,
-                    ": destination byte size ", dst_size,
-                    " does not match host staging slot size ", src.size()));
-              }
-              if (dst_size > 0) {
-                std::memcpy(dst_ptr, src.data(), dst_size);
-              }
-            },
-            nb::arg("buffer_idx"), nb::arg("shard_idx"),
-            nb::arg("dst").noconvert());
-        try {
-          (*callback)(uuid, copy_from_staging);
-        } catch (const std::exception& e) {
-          status = absl::InternalError(e.what());
-        }
-        copy_from_staging.reset();
-        callback.reset();
-      }
-      return status;
-    };
-
     std::unique_ptr<WeightTransferEngine> engine = ValueOrThrow(
         WeightTransferEngine::Create(std::move(host_staging),
                                      std::move(options)));
     return std::unique_ptr<JaxWeightTransferEngine>(
-        new JaxWeightTransferEngine(std::move(install_target),
-                                    std::move(engine)));
+        new JaxWeightTransferEngine(std::move(engine)));
   }
 
   ~JaxWeightTransferEngine() {
@@ -243,13 +169,6 @@ class JaxWeightTransferEngine {
     if (engine_ != nullptr) {
       engine_->Shutdown();
     }
-    std::shared_ptr<nb::object> old_callback;
-    if (install_target_ != nullptr) {
-      absl::MutexLock lock(install_target_->mu);
-      install_target_->shut_down = true;
-      old_callback = std::move(install_target_->callback);
-    }
-    old_callback.reset();
   }
 
   // Copies caller-provided host byte arrays into HostStagingStore via
@@ -274,12 +193,9 @@ class JaxWeightTransferEngine {
     absl::Status status;
     {
       nb::gil_scoped_release release;
-      {
-        absl::MutexLock lock(install_target_->mu);
-        if (install_target_->shut_down) {
-          status = absl::FailedPreconditionError(
-              "WeightTransferEngine has been shut down");
-        }
+      if (engine_->is_stopped()) {
+        status = absl::FailedPreconditionError(
+            "WeightTransferEngine has been shut down");
       }
       // Pre-validate against the immutable, lock-free slot geometry before
       // calling StageWeights() so invalid arguments do not reset or fail a
@@ -335,35 +251,75 @@ class JaxWeightTransferEngine {
   // Registers a Python install callback invoked with (uuid, copy_from_staging)
   // on InstallWeightsRequest. Called with the GIL held.
   void SetInstallCallback(nb::callable callback) {
-    std::shared_ptr<nb::object> next_callback =
+    std::shared_ptr<nb::object> py_callback =
         MakeGilSafeObject(std::move(callback));
-    absl::Status status;
-    std::shared_ptr<nb::object> old_callback;
-    {
-      nb::gil_scoped_release release;
-      {
-        absl::MutexLock lock(install_target_->mu);
-        if (install_target_->shut_down) {
-          status = absl::FailedPreconditionError(
-              "WeightTransferEngine has been shut down");
-        } else {
-          old_callback = std::move(install_target_->callback);
-          install_target_->callback = std::move(next_callback);
-        }
+    WeightTransferEngine::InstallWeightsCallback wrapped =
+        [py_callback = std::move(py_callback)](
+            uint64_t uuid, const HostStagingStore& staging) -> absl::Status {
+      if (!Py_IsInitialized()) {
+        return absl::FailedPreconditionError(
+            "Python interpreter is shutting down");
       }
-      old_callback.reset();
-      next_callback.reset();
+
+      auto scoped = std::make_shared<ScopedStaging>(&staging);
+      // Declared before |gil| so the GIL is released before locking scoped->mu.
+      absl::Cleanup invalidate = [scoped]() {
+        absl::MutexLock lock(scoped->mu);
+        scoped->staging = nullptr;
+      };
+
+      absl::Status status;
+      {
+        nb::gil_scoped_acquire gil;
+        nb::object copy_from_staging = nb::cpp_function(
+            [scoped](size_t buffer_idx, uint32_t shard_idx,
+                     MutableByteArray dst) {
+              uint8_t* dst_ptr = dst.data();
+              const size_t dst_size = dst.size();
+              nb::gil_scoped_release copy_release;
+              absl::MutexLock lock(scoped->mu);
+              if (scoped->staging == nullptr) {
+                throw std::runtime_error(
+                    "Staging reader is only valid during the install callback");
+              }
+              absl::Span<const uint8_t> src = ValueOrThrow(
+                  scoped->staging->GetBuffer(buffer_idx, shard_idx));
+              if (dst_size != src.size()) {
+                throw std::runtime_error(absl::StrCat(
+                    "buffer ", buffer_idx, " shard ", shard_idx,
+                    ": destination byte size ", dst_size,
+                    " does not match host staging slot size ", src.size()));
+              }
+              if (dst_size > 0) {
+                std::memcpy(dst_ptr, src.data(), dst_size);
+              }
+            },
+            nb::arg("buffer_idx"), nb::arg("shard_idx"),
+            nb::arg("dst").noconvert());
+        try {
+          (*py_callback)(uuid, copy_from_staging);
+        } catch (const std::exception& e) {
+          status = absl::InternalError(e.what());
+        }
+        copy_from_staging.reset();
+      }
+      return status;
+    };
+    absl::Status status;
+    {
+      // Release the GIL before acquiring the engine mutex inside
+      // SetInstallWeightsCallback(); replaced or rejected callbacks reacquire
+      // the GIL outside the engine mutex via MakeGilSafeObject.
+      nb::gil_scoped_release release;
+      status = engine_->SetInstallWeightsCallback(std::move(wrapped));
     }
     ThrowIfError(status);
   }
 
  private:
-  JaxWeightTransferEngine(std::shared_ptr<InstallTargetState> install_target,
-                          std::unique_ptr<WeightTransferEngine> engine)
-      : install_target_(std::move(install_target)),
-        engine_(std::move(engine)) {}
+  explicit JaxWeightTransferEngine(std::unique_ptr<WeightTransferEngine> engine)
+      : engine_(std::move(engine)) {}
 
-  std::shared_ptr<InstallTargetState> install_target_;
   std::unique_ptr<WeightTransferEngine> engine_;
 };
 

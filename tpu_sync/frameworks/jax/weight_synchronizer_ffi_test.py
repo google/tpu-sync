@@ -165,6 +165,51 @@ class WeightSynchronizerFfiTest(parameterized.TestCase):
     np.testing.assert_array_equal(np.asarray(dst_w0), np.asarray(src_w0))
     np.testing.assert_array_equal(np.asarray(dst_w1), np.asarray(src_w1))
 
+  def test_multi_d2h_and_h2d(self):
+    os.environ["RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER"] = "0"
+    src_arrays = [
+        jax.device_put(
+            jnp.full((self.num_devices, 16), i + 1, dtype=jnp.bfloat16),
+            self.weight_sharding,
+        )
+        for i in range(4)
+    ]
+    slice_byte_sizes = jax.device_put(
+        jnp.array([16 * 2] * 4, dtype=jnp.int32),
+        jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec(None)),
+    )
+    meta = weight_synchronizer_ffi.init_weight_synchronizer(
+        device_arrays=src_arrays,
+        shard_idx=self.shard_idx,
+        mesh=self.mesh,
+        slice_byte_sizes=slice_byte_sizes,
+        local_port=0,
+        parallelism=1,
+        num_layers=4,
+        listener_port=0,
+        num_shards=self.num_devices,
+    )
+    jax.block_until_ready(meta)
+
+    c0 = weight_synchronizer_ffi.multi_d2h(
+        src_arrays[:2], self.shard_idx, self.mesh, start_layer_idx=0
+    )
+    c1 = weight_synchronizer_ffi.multi_d2h(
+        src_arrays[2:], self.shard_idx, self.mesh, start_layer_idx=2
+    )
+    jax.block_until_ready(c0)
+    jax.block_until_ready(c1)
+
+    for layer_idx, src in enumerate(src_arrays):
+      dst = weight_synchronizer_ffi.h2d(
+          jax.device_put(jnp.zeros_like(src), self.weight_sharding),
+          self.shard_idx,
+          self.mesh,
+          layer_idx=layer_idx,
+      )
+      jax.block_until_ready(dst)
+      np.testing.assert_array_equal(np.asarray(dst), np.asarray(src))
+
   @parameterized.named_parameters(
       ("legacy", "0"),
       ("zerocopy", "1"),
@@ -1340,6 +1385,63 @@ class PurePythonFfiFallbackTest(absltest.TestCase):
     ):
       with self.assertRaisesRegex(ModuleNotFoundError, "nested_dep"):
         ws._load_weight_synchronizer_ffi()
+
+  def test_multi_d2h_validation_and_cache(self):
+    ws = weight_synchronizer_ffi
+    with self.assertRaisesRegex(ValueError, "non-empty"):
+      ws.multi_d2h([])
+    dummy = jax.device_put(
+        jnp.ones((1, 4), dtype=jnp.bfloat16),
+        jax.sharding.NamedSharding(
+            jax.sharding.Mesh(np.array(jax.devices()[:1]), ("x",)),
+            jax.sharding.PartitionSpec("x", None),
+        ),
+    )
+    with self.assertRaisesRegex(ValueError, "start_layer_idx"):
+      ws.multi_d2h([dummy], start_layer_idx=-1)
+    with self.assertRaisesRegex(ValueError, "start_layer_idx"):
+      ws.multi_d2h([dummy], start_layer_idx=True)
+    with self.assertRaisesRegex(ValueError, "start_layer_idx"):
+      ws.multi_d2h([dummy], start_layer_idx=1 << 31)
+    with mock.patch.dict(
+        os.environ, {"RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER": "1"}
+    ):
+      with self.assertRaisesRegex(
+          ValueError, "RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=1"
+      ):
+        ws.multi_d2h([dummy])
+
+    ws._compiled_multi_d2h.cache_clear()
+    self.addCleanup(ws._compiled_multi_d2h.cache_clear)
+    traces = []
+
+    def fake_ffi_call(target_name, out_type, *, has_side_effect=False):
+      def invoke(s_idx, start_idx, *anchors):
+        traces.append({
+            "target_name": target_name,
+            "has_side_effect": has_side_effect,
+            "operand_dtypes": tuple(a.dtype for a in (s_idx, start_idx) + anchors),
+        })
+        return jnp.broadcast_to(start_idx.reshape((1,) * len(out_type.shape)), out_type.shape)
+
+      return invoke
+
+    with mock.patch.object(
+        ws, "_compiled_multi_d2h", wraps=ws._compiled_multi_d2h
+    ) as mock_compiled:
+      with mock.patch.object(jax.ffi, "ffi_call", side_effect=fake_ffi_call):
+        out0 = ws.multi_d2h([dummy], start_layer_idx=0)
+        out1 = ws.multi_d2h([dummy], start_layer_idx=1)
+        jax.block_until_ready(out0)
+        jax.block_until_ready(out1)
+      self.assertEqual(mock_compiled.call_count, 2)
+      self.assertEqual(ws._compiled_multi_d2h.cache_info().hits, 1)
+      self.assertLen(traces, 1)
+      self.assertEqual(traces[0]["target_name"], "ws_multi_d2h")
+      self.assertTrue(traces[0]["has_side_effect"])
+      self.assertEqual(
+          traces[0]["operand_dtypes"], (jnp.int32, jnp.int32, jnp.bfloat16)
+      )
 
 
 if __name__ == "__main__":

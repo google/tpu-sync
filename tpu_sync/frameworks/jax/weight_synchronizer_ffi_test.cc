@@ -508,6 +508,119 @@ TEST_F(WeightSynchronizerFfiTest, InitAndD2hBatchesMoreThan128LayersCleanly) {
     }
   }
 }
+TEST_F(WeightSynchronizerFfiTest, TriggerMultiD2HChunksWithStartLayerIdx) {
+  constexpr int kNumLayers = 6;
+  constexpr int kChunkSize = 3;
+  constexpr int kSliceElements = 16;
+  constexpr int32_t kSliceByteSize = kSliceElements * sizeof(int32_t);
+  constexpr int32_t kGlobalShard = 0;
+
+  std::vector<int32_t> slice_byte_sizes(kNumLayers, kSliceByteSize);
+  FfiBufferFixture sizes_fixture(XLA_FFI_DataType_S32, slice_byte_sizes.data(),
+                                 {kNumLayers});
+  xla::ffi::AnyBuffer slice_byte_sizes_buf = sizes_fixture.AsAnyBuffer();
+
+  std::vector<std::vector<int32_t>> layer_data(
+      kNumLayers, std::vector<int32_t>(kSliceElements));
+  for (int l = 0; l < kNumLayers; ++l) {
+    for (int i = 0; i < kSliceElements; ++i) {
+      layer_data[l][i] = l * 100 + i;
+    }
+  }
+
+  int32_t global_shard = kGlobalShard;
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &global_shard, {1});
+  xla::ffi::AnyBuffer shard_buf = shard_fixture.AsAnyBuffer();
+
+  FfiBufferFixture anchor0_fixture(XLA_FFI_DataType_S32, layer_data[0].data(),
+                                   {kSliceElements});
+  std::vector<int32_t> out_data(6, 0);
+  FfiBufferFixture out_fixture(XLA_FFI_DataType_S32, out_data.data(), {6});
+  xla::ffi::Result<xla::ffi::AnyBuffer> out = out_fixture.AsAnyBuffer();
+
+  ASSERT_TRUE(TriggerWeightSynchronizerInitImpl(
+                  anchor0_fixture.AsAnyBuffer(), shard_buf,
+                  slice_byte_sizes_buf,
+                  /*local_port=*/0, /*parallelism=*/1, kNumLayers,
+                  /*listener_port=*/0, /*num_shards=*/1, out)
+                  .success());
+
+  auto run_chunk = [&](int32_t start_layer, int count) {
+    FfiBufferFixture start_layer_fixture(XLA_FFI_DataType_S32, &start_layer,
+                                           {1});
+    std::vector<FfiBufferFixture> fixtures;
+    fixtures.reserve(count);
+    std::vector<XLA_FFI_ArgType> types(count, XLA_FFI_ArgType_BUFFER);
+    std::vector<void*> arg_ptrs(count);
+    for (int i = 0; i < count; ++i) {
+      fixtures.emplace_back(XLA_FFI_DataType_S32,
+                            layer_data[(start_layer + i) % kNumLayers].data(),
+                            std::vector<int64_t>{kSliceElements});
+      arg_ptrs[i] = &fixtures.back().ffi_buf;
+    }
+    XLA_FFI_Args args;
+    args.struct_size = sizeof(XLA_FFI_Args);
+    args.extension_start = nullptr;
+    args.size = count;
+    args.types = types.data();
+    args.args = arg_ptrs.data();
+    xla::ffi::RemainingArgs remaining(&args, 0);
+    std::vector<int32_t> status_data(1, 0);
+    FfiBufferFixture status_fixture(XLA_FFI_DataType_S32, status_data.data(),
+                                    {1});
+    return TriggerMultiD2HImpl(shard_buf, start_layer_fixture.AsAnyBuffer(),
+                               remaining, status_fixture.AsAnyBuffer());
+  };
+
+  ASSERT_TRUE(run_chunk(/*start_layer=*/0, kChunkSize).success());
+  ASSERT_TRUE(run_chunk(/*start_layer=*/kChunkSize, kChunkSize).success());
+  xla::ffi::Error oob_err = run_chunk(/*start_layer=*/kNumLayers - 1, 2);
+  EXPECT_FALSE(oob_err.success());
+  EXPECT_NE(oob_err.message().find("exceeds num_layers="), std::string::npos)
+      << oob_err.message();
+
+  // Verify pre-validation: a bad buffer at layer 1 must not overwrite layer 0.
+  {
+    int32_t start_layer = 0;
+    FfiBufferFixture start_layer_fixture(XLA_FFI_DataType_S32, &start_layer,
+                                           {1});
+    std::vector<int32_t> modified_layer0(kSliceElements, 9999);
+    std::vector<int32_t> undersized_layer1(1, 7777);
+    FfiBufferFixture f0(XLA_FFI_DataType_S32, modified_layer0.data(),
+                        {kSliceElements});
+    FfiBufferFixture f1(XLA_FFI_DataType_S32, undersized_layer1.data(), {1});
+    std::vector<XLA_FFI_ArgType> types(2, XLA_FFI_ArgType_BUFFER);
+    std::vector<void*> arg_ptrs = {&f0.ffi_buf, &f1.ffi_buf};
+    XLA_FFI_Args args{sizeof(XLA_FFI_Args), nullptr, 2, types.data(),
+                      arg_ptrs.data()};
+    xla::ffi::RemainingArgs remaining(&args, 0);
+    std::vector<int32_t> status_data(1, 0);
+    FfiBufferFixture status_fixture(XLA_FFI_DataType_S32, status_data.data(),
+                                    {1});
+    xla::ffi::Error bad_buf_err =
+        TriggerMultiD2HImpl(shard_buf, start_layer_fixture.AsAnyBuffer(),
+                            remaining, status_fixture.AsAnyBuffer());
+    EXPECT_FALSE(bad_buf_err.success());
+    EXPECT_NE(bad_buf_err.message().find("need at least"), std::string::npos)
+        << bad_buf_err.message();
+  }
+
+  WeightSynchronizerBase* ws = StandardWs(kGlobalShard);
+  ASSERT_NE(ws, nullptr);
+  for (int l = 0; l < kNumLayers; ++l) {
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<const uint8_t> host_buf,
+                         std::as_const(*ws)
+                             .GetHostBufferWithLocalIndex(l, /*local_slot=*/0)
+                             .Await());
+    ASSERT_GE(host_buf.size(), kSliceElements * sizeof(int32_t));
+    const int32_t* host_data =
+        reinterpret_cast<const int32_t*>(host_buf.data());
+    for (int i = 0; i < kSliceElements; ++i) {
+      EXPECT_EQ(host_data[i], layer_data[l][i])
+          << "Mismatch at layer " << l << ", index " << i;
+    }
+  }
+}
 
 TEST_F(WeightSynchronizerFfiTest,
        TriggerMultiNumaSubmanagersDistinctAndNoCollision) {
@@ -1816,6 +1929,47 @@ TEST_F(WeightSynchronizerFfiTest, PlainD2hOfADeltaLayerDropsItsBase) {
   DeltaCallResult result =
       DeltaCall(0, layers, {8}, {.base_generation = 1, .new_generation = 2});
 
+  ASSERT_TRUE(result.error.success()) << result.error.message();
+  EXPECT_EQ(result.row[kDeltaRowStatus], kStatusNoBase);
+  EXPECT_EQ(Staging(0, 0, 128), layers[0]);
+}
+
+TEST_F(WeightSynchronizerFfiTest, MultiD2hOfADeltaLayerDropsItsBase) {
+  std::vector<std::vector<uint8_t>> layers = {PatternBytes(128, 1)};
+  ASSERT_TRUE(DeltaCall(0, layers, {8}, {.new_generation = 1}).error.success());
+
+  std::vector<uint8_t> other = PatternBytes(128, 9);
+  int32_t shard_idx = 0;
+  int32_t start_layer = 0;
+  FfiBufferFixture shard_fixture(XLA_FFI_DataType_S32, &shard_idx, {1});
+  FfiBufferFixture start_fixture(XLA_FFI_DataType_S32, &start_layer, {1});
+  FfiBufferFixture anchor_fixture(XLA_FFI_DataType_U8, other.data(), {128});
+  std::vector<XLA_FFI_ArgType> types = {XLA_FFI_ArgType_BUFFER};
+  std::vector<void*> arg_ptrs = {&anchor_fixture.ffi_buf};
+  XLA_FFI_Args args{sizeof(XLA_FFI_Args), nullptr, 1, types.data(),
+                    arg_ptrs.data()};
+  xla::ffi::RemainingArgs remaining(&args, 0);
+  int32_t status_data = 0;
+  FfiBufferFixture status_fixture(XLA_FFI_DataType_S32, &status_data, {1});
+
+  xla::ffi::Error d2h_error = TriggerMultiD2HImpl(
+      shard_fixture.AsAnyBuffer(), start_fixture.AsAnyBuffer(), remaining,
+      status_fixture.AsAnyBuffer());
+  ASSERT_TRUE(d2h_error.success()) << d2h_error.message();
+  ASSERT_EQ(Staging(0, 0, 128), other);
+
+  // Attempting to cover the appended delta patch layer (index 1) must fail.
+  int32_t patch_start = 1;
+  FfiBufferFixture patch_start_fixture(XLA_FFI_DataType_S32, &patch_start, {1});
+  xla::ffi::Error patch_err = TriggerMultiD2HImpl(
+      shard_fixture.AsAnyBuffer(), patch_start_fixture.AsAnyBuffer(), remaining,
+      status_fixture.AsAnyBuffer());
+  EXPECT_FALSE(patch_err.success());
+  EXPECT_NE(patch_err.message().find("exceeds num_layers=1"), std::string::npos)
+      << patch_err.message();
+
+  DeltaCallResult result =
+      DeltaCall(0, layers, {8}, {.base_generation = 1, .new_generation = 2});
   ASSERT_TRUE(result.error.success()) << result.error.message();
   EXPECT_EQ(result.row[kDeltaRowStatus], kStatusNoBase);
   EXPECT_EQ(Staging(0, 0, 128), layers[0]);

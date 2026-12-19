@@ -1441,3 +1441,90 @@ def d2h(
           out_specs=anchor_spec,
       )
   )(device_array, shard_idx)
+
+
+@functools.lru_cache(maxsize=64)
+def _compiled_multi_d2h(
+    mesh: jax.sharding.Mesh,
+    index_spec: jax.sharding.PartitionSpec,
+    anchor_specs: tuple[jax.sharding.PartitionSpec, ...],
+):
+  """Returns a cached jitted shard_map callable for chunked multi-layer D2H."""
+  axis_names = mesh.axis_names
+  out_shape = tuple([1] * len(axis_names)) + (1,)
+
+  @compute_on.compute_on(
+      compute_type="device_host", out_memory_spaces=jax.memory.Space.Device
+  )
+  def _local_multi_d2h(s_idx, start_idx, *anchors):
+    return jax.ffi.ffi_call(
+        "ws_multi_d2h",
+        jax.ShapeDtypeStruct(out_shape, jnp.int32),
+        has_side_effect=True,
+    )(s_idx, start_idx, *anchors)
+
+  replicated_spec = jax.sharding.PartitionSpec(None)
+  out_spec = jax.sharding.PartitionSpec(*axis_names, None)
+  return jax.jit(
+      jax.shard_map(
+          _local_multi_d2h,
+          mesh=mesh,
+          in_specs=(index_spec, replicated_spec) + anchor_specs,
+          out_specs=out_spec,
+      )
+  )
+
+
+def multi_d2h(
+    device_arrays: jax.Array | Sequence[jax.Array],
+    shard_idx: jax.Array | None = None,
+    mesh: jax.sharding.Mesh | None = None,
+    start_layer_idx: int = 0,
+) -> jax.Array:
+  """Copies a contiguous range of sharded arrays to local host staging buffers.
+
+  Args:
+    device_arrays: Non-empty sequence of sharded source device arrays.
+    shard_idx: Sharding index array representing shard IDs on each local rank.
+    mesh: JAX device mesh across all participating physical devices/hosts.
+    start_layer_idx: Starting layer index in the initialized synchronizer.
+
+  Returns:
+    A sharded status array used solely as an execution barrier; its contents are
+    uninitialized and meaningless.
+  """
+  if isinstance(device_arrays, (list, tuple)):
+    anchors_list = list(device_arrays)
+  else:
+    anchors_list = [device_arrays]
+  if not anchors_list:
+    raise ValueError("device_arrays must be non-empty")
+  start_layer_idx = _require_int(start_layer_idx, "start_layer_idx")
+  if start_layer_idx < 0 or start_layer_idx >= (1 << 31):
+    raise ValueError(
+        f"start_layer_idx must be in [0, 2**31), got {start_layer_idx}"
+    )
+  if mesh is None:
+    mesh = anchors_list[0].sharding.mesh
+  if shard_idx is None:
+    shard_idx = _default_shard_idx(mesh)
+  if _use_direct_device_buffer():
+    raise ValueError(
+        "multi_d2h does not support RAIDEN_FFI_USE_DIRECT_DEVICE_BUFFER=1 yet"
+    )
+
+  axis_names = mesh.axis_names
+  anchor_specs = tuple(a.sharding.spec for a in anchors_list)
+  index_spec = (
+      jax.sharding.PartitionSpec(*axis_names, None)
+      if shard_idx.ndim > len(axis_names)
+      else jax.sharding.PartitionSpec(*axis_names)
+  )
+  start_idx_arr = jax.device_put(
+      np.array([start_layer_idx], dtype=np.int32),
+      jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(None)),
+  )
+
+  return _compiled_multi_d2h(mesh, index_spec, anchor_specs)(
+      shard_idx, start_idx_arr, *anchors_list
+  )

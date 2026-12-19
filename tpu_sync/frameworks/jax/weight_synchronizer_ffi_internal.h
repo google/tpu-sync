@@ -421,6 +421,11 @@ xla::ffi::Error TriggerD2HImpl(xla::ffi::AnyBuffer anchor,
                                xla::ffi::AnyBuffer shard_idx_buf,
                                int32_t layer_idx,
                                xla::ffi::Result<xla::ffi::AnyBuffer> out);
+
+xla::ffi::Error TriggerMultiD2HImpl(xla::ffi::AnyBuffer shard_idx_buf,
+                                    xla::ffi::AnyBuffer start_layer_idx_buf,
+                                    xla::ffi::RemainingArgs jax_arrays,
+                                    xla::ffi::Result<xla::ffi::AnyBuffer> out);
 #endif  // TENSORFLOW_COMPILER_XLA_FFI_FFI_H_
 
 }  // namespace weight_sync

@@ -38,7 +38,7 @@ struct GrpcTransportClientConfig {
   // instead of relying on a large max message size.
   static constexpr int kDefaultMaxMessageSizeBytes = 2'000'000'000;  // 2 GB
 
-  int num_channels_per_peer = 1;
+  int num_channels_per_peer = 32;
   absl::Duration default_timeout = absl::Seconds(120);
   int keepalive_time_ms = 10000;
   int keepalive_timeout_ms = 5000;

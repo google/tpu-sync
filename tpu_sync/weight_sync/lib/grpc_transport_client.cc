@@ -57,6 +57,9 @@ struct GrpcTransportClient::PeerStubPool {
 
 namespace {
 
+constexpr char kGrpcArgDefaultCompressionAlgorithm[] =
+    "grpc.default_compression_algorithm";
+constexpr int kGrpcCompressNone = 0;  // GRPC_COMPRESS_NONE
 constexpr char kGrpcArgEnableHttpProxy[] = "grpc.enable_http_proxy";
 constexpr char kGrpcArgKeepaliveTimeMs[] = "grpc.keepalive_time_ms";
 constexpr char kGrpcArgKeepaliveTimeoutMs[] = "grpc.keepalive_timeout_ms";
@@ -168,6 +171,7 @@ GrpcTransportClient::GetOrCreatePool(absl::string_view peer) {
   for (int channel_idx = 0; channel_idx < config_.num_channels_per_peer;
        ++channel_idx) {
     grpc::ChannelArguments args;
+    args.SetInt(kGrpcArgDefaultCompressionAlgorithm, kGrpcCompressNone);
     args.SetMaxReceiveMessageSize(config_.max_message_size_bytes);
     args.SetMaxSendMessageSize(config_.max_message_size_bytes);
     args.SetInt(kGrpcArgEnableHttpProxy, 0);

@@ -1581,8 +1581,12 @@ TEST(WeightSendSessionTest,
   EXPECT_THAT((*recv1)->GetDoneFuture().Await(), IsOk());
 
   // Both NIC channels of replica 0 were exercised by multi-NIC striping.
-  EXPECT_EQ(client.CachedChannelCount(replica0_nic0.address()), 1u);
-  EXPECT_EQ(client.CachedChannelCount(replica0_nic1.address()), 1u);
+  const size_t expected_channels =
+      static_cast<size_t>(GrpcTransportClientConfig{}.num_channels_per_peer);
+  EXPECT_EQ(client.CachedChannelCount(replica0_nic0.address()),
+            expected_channels);
+  EXPECT_EQ(client.CachedChannelCount(replica0_nic1.address()),
+            expected_channels);
 
   for (const TestSendTransportRouter* router :
        {&replica0_router, &replica1_router}) {

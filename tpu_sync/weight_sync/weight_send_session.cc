@@ -106,7 +106,7 @@ constexpr size_t kMaxChunkItemsPerSession = 1'000'000;
 // Upper bound on OS worker threads spawned by PushSendSession::Start().
 constexpr int kMaxPushSendConcurrency = 64;
 // Default worker concurrency for V2 HostTransferPlan push-send sessions.
-constexpr int kDefaultHostPlanPushConcurrency = 8;
+constexpr int kDefaultHostPlanPushConcurrency = 32;
 
 // Validates and streams an arbitrary N-D V2 CopyDescriptor into ChunkSpecs
 // referencing |src_buf| (zero-copy), enforcing |kMaxChunkItemsPerSession|

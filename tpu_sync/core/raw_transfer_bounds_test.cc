@@ -336,5 +336,12 @@ TEST(ComputeAndValidateChunksTest, ConvertsValidSegmentsToBytes) {
   EXPECT_EQ(empty_chunks[0].size_bytes, 0);
 }
 
+TEST_F(RawTransferBoundsTest, AcquireExternalDmaAccessUnimplementedOnCpu) {
+  TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle handle,
+                       raiden::RaidenBufferHandle::Acquire(pjrt_buffer_.get()));
+  EXPECT_THAT(handle.AcquireExternalDmaAccess(),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 }  // namespace
 }  // namespace tpu_raiden

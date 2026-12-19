@@ -160,6 +160,52 @@ inline int64_t GetMajorSliceByteSize(const xla::Shape& shape,
   return physical_size / major;
 }
 
+// Move-only RAII guard for a PJRT external DMA pin on a `RaidenBufferHandle`,
+// holding its `dma-buf` fd, byte offset, and size (released on destruction).
+class ExternalDmaAccess {
+ public:
+  ExternalDmaAccess() = default;
+  ExternalDmaAccess(const ExternalDmaAccess&) = delete;
+  ExternalDmaAccess& operator=(const ExternalDmaAccess&) = delete;
+  int fd() const { return fd_; }
+  uint64_t offset() const { return offset_; }
+  uint64_t size() const { return size_; }
+#if RAIDEN_JAX >= 1100
+  ExternalDmaAccess(ExternalDmaAccess&& other) noexcept
+      : access_(std::exchange(other.access_, {})),
+        fd_(std::exchange(other.fd_, -1)),
+        offset_(std::exchange(other.offset_, 0)),
+        size_(std::exchange(other.size_, 0)) {}
+  ExternalDmaAccess& operator=(ExternalDmaAccess&& other) noexcept {
+    if (this != &other) {
+      Release();
+      access_ = std::exchange(other.access_, {});
+      fd_ = std::exchange(other.fd_, -1);
+      offset_ = std::exchange(other.offset_, 0);
+      size_ = std::exchange(other.size_, 0);
+    }
+    return *this;
+  }
+  ~ExternalDmaAccess() { Release(); }
+
+ private:
+  friend struct RaidenBufferHandle;
+  explicit ExternalDmaAccess(PJRT_ExternalDmaAccess access) : access_(access) {}
+  void Release();
+
+  PJRT_ExternalDmaAccess access_{};
+#else
+  ExternalDmaAccess(ExternalDmaAccess&&) = default;
+  ExternalDmaAccess& operator=(ExternalDmaAccess&&) = default;
+  ~ExternalDmaAccess() = default;
+
+ private:
+#endif  // RAIDEN_JAX >= 1100
+  int fd_ = -1;
+  uint64_t offset_ = 0;
+  uint64_t size_ = 0;
+};
+
 struct RaidenBufferHandle {
   xla::PjRtBuffer* buffer =
       nullptr;  // ABSL_DEPRECATED("Use shape/device or raw handles instead")
@@ -340,6 +386,12 @@ struct RaidenBufferHandle {
     if (err) return PjrtErrorToStatusLocal(c_hold->c_api, err);
     return args.event;
   }
+
+  // Pins this buffer's device memory for external DMA (waiting until the
+  // allocation is ready). Returns a handle holding the pin and its `dma-buf`
+  // fd, byte offset, and size, or `UnimplementedError` if the plugin lacks
+  // support or on JAX < 0.11.0 builds.
+  absl::StatusOr<ExternalDmaAccess> AcquireExternalDmaAccess() const;
 };
 
 using BufferHoldAndAlias = RaidenBufferHandle;

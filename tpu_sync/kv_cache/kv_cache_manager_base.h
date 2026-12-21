@@ -276,7 +276,9 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   void set_node_id(int64_t node_id) { node_id_ = node_id; }
 
   // Returns the backend plugin registered for the specified backend name, or
-  // nullptr if none.
+  // nullptr if none. Callers must not retain the returned backend past
+  // `KVCacheManagerBase` destruction (registered host/device buffers and BAR2
+  // pins are released during teardown).
   virtual std::shared_ptr<backends::KVBackend> GetKVBackend(
       absl::string_view backend_name) const;
 
@@ -303,6 +305,21 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
       absl::Span<const std::shared_ptr<backends::KVBackend>> backends,
       const std::vector<backends::BlockKey>& block_keys,
       const std::vector<int64_t>& src_host_block_ids,
+      const std::vector<int64_t>& dst_device_block_ids);
+
+  // Offloads local TPU HBM blocks directly to the configured Direct Storage
+  // backend without staging through Host DRAM. Callers must serialize direct
+  // transfers (one batch at a time) and `Await()` the returned future before
+  // destroying `KVCacheManagerBase`.
+  virtual absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+      const std::vector<backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids);
+
+  // Recalls blocks directly from the configured Direct Storage backend into
+  // local TPU HBM without staging through Host DRAM. Same serialization and
+  // `Await()`-before-destruction contract as `DirectWriteToBackend()`.
+  virtual absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+      const std::vector<backends::BlockKey>& block_keys,
       const std::vector<int64_t>& dst_device_block_ids);
 
   // Resolves the L * S disjoint memory slices for a given staging block slot.
@@ -709,6 +726,12 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
     return buffer_holds_;
   }
 
+  // Returns the registered PCIe BAR2 `dma-buf` region for `(layer_idx,
+  // shard_idx)` if startup direct-storage BAR2 registration succeeded, or
+  // `std::nullopt`.
+  std::optional<backends::DeviceBufferDescriptor> external_dma_region(
+      size_t layer_idx, size_t shard_idx) const;
+
   // Returns the per-shard local_rank label values initialized at construction.
   absl::Span<const std::string> shard_local_ranks() const {
     return shard_local_ranks_;
@@ -1012,6 +1035,8 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   mutable absl::Mutex backends_mu_;
   absl::flat_hash_map<std::string, std::shared_ptr<backends::KVBackend>>
       backends_ ABSL_GUARDED_BY(backends_mu_);
+  class DirectStorageManager;
+  std::unique_ptr<DirectStorageManager> direct_storage_manager_;
 
   bool InitializeSingleSecondaryBackend(const BackendConfig& config);
   enum class MappingPhase {

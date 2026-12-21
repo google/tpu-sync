@@ -370,18 +370,6 @@ TEST(WeightTransferEngineTest, CreateValidatesArguments) {
           nullptr, WeightTransferEngine::Options{.data_port = 8080,
                                                  .control_mode = true}),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("data_port")));
-  EXPECT_THAT(
-      WeightTransferEngine::Create(
-          nullptr,
-          WeightTransferEngine::Options{
-              .control_mode = true,
-              .install_weights_callback =
-                  [](uint64_t, const HostStagingStore&) {
-                    return absl::OkStatus();
-                  },
-          }),
-      StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("install_weights_callback")));
   ABSL_EXPECT_OK(WeightTransferEngine::ParseControlBackend("grpc"));
   EXPECT_THAT(WeightTransferEngine::ParseControlBackend("tcp"),
               StatusIs(absl::StatusCode::kInvalidArgument));
@@ -1394,9 +1382,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
 }
 
 TEST(WeightTransferEngineTest,
-     InstallWeightsInvokesCallbackAndBlocksConcurrentResetAndInstall) {
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({4}, 1));
+     InstallWeightsInvokesStoreHookAndBlocksConcurrentResetAndInstall) {
   const ControlPipeConfig config =
       MakeControlConfig(ControlPipeBackendType::kGrpc);
 
@@ -1405,45 +1391,47 @@ TEST(WeightTransferEngineTest,
   std::atomic<int> call_count{0};
   std::atomic<uint64_t> observed_uuid{0};
   std::vector<uint8_t> observed_bytes;
-  absl::Status callback_status = absl::OkStatus();
+  absl::Status install_status = absl::OkStatus();
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<FakeHostStagingStore> store,
+      FakeHostStagingStore::Create(
+          {4}, 1,
+          /*stage_fn=*/
+          [](uint64_t, HostStagingStore& staging) -> absl::Status {
+            CopyIntoBuffer(staging, 0, 0, std::vector<uint8_t>{1, 2, 3, 4});
+            return staging.MarkReady(0);
+          },
+          /*install_fn=*/
+          [&](uint64_t uuid, const HostStagingStore& staging) -> absl::Status {
+            const int call_idx =
+                call_count.fetch_add(1, std::memory_order_acq_rel);
+            observed_uuid.store(uuid, std::memory_order_release);
+            ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> buf,
+                                  staging.GetBuffer(0, 0));
+            observed_bytes.assign(buf.begin(), buf.end());
+            if (call_idx == 0) {
+              install_entered.Notify();
+              allow_install_exit.WaitForNotification();
+            }
+            return install_status;
+          }));
 
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          store,
-          WeightTransferEngine::Options{
-              .control_pipe_config = config,
-              .install_weights_callback =
-                  [&](uint64_t uuid,
-                      const HostStagingStore& staging) -> absl::Status {
-                const int call_idx =
-                    call_count.fetch_add(1, std::memory_order_acq_rel);
-                observed_uuid.store(uuid, std::memory_order_release);
-                ABSL_ASSIGN_OR_RETURN(absl::Span<const uint8_t> buf,
-                                      staging.GetBuffer(0, 0));
-                observed_bytes.assign(buf.begin(), buf.end());
-                if (call_idx == 0) {
-                  install_entered.Notify();
-                  allow_install_exit.WaitForNotification();
-                }
-                return callback_status;
-              },
-          }));
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
   ABSL_ASSERT_OK(engine->RegisterTransferPlan(1, MakeTestPlan(1)));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
 
   std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(config);
   const std::string addr = LocalAddress(ports.control_port);
 
-  // Stage weights for uuid=42 via StageWeights.
-  ABSL_ASSERT_OK(engine->StageWeights(
-      /*uuid=*/42, [](uint64_t, HostStagingStore& staging) -> absl::Status {
-        CopyIntoBuffer(staging, 0, 0, std::vector<uint8_t>{1, 2, 3, 4});
-        return staging.MarkReady(0);
-      }));
+  // Stage weights for uuid=42 via callback-free StageWeights.
+  ABSL_ASSERT_OK(engine->StageWeights(/*uuid=*/42));
 
   // Start InstallWeights(42) on a background thread so we can exercise
-  // exclusion while the callback holds the host staging read guard.
+  // exclusion while InstallWeights holds the host staging read guard.
   absl::StatusOr<::tpu_sync::proto::InstallWeightsResponse> install_resp;
   std::thread install_thread([&]() {
     ::tpu_sync::proto::InstallWeightsRequest req;
@@ -1473,11 +1461,9 @@ TEST(WeightTransferEngineTest,
     EXPECT_EQ(store->uuid(), 42u);
   }
   // Concurrent StageWeights is rejected without resetting host staging.
-  EXPECT_THAT(
-      engine->StageWeights(
-          43, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }),
-      StatusIs(absl::StatusCode::kFailedPrecondition,
-               HasSubstr("InstallWeights is in progress")));
+  EXPECT_THAT(engine->StageWeights(43),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("InstallWeights is in progress")));
   EXPECT_EQ(store->uuid(), 42u);
 
   allow_install_exit.Notify();
@@ -1487,8 +1473,8 @@ TEST(WeightTransferEngineTest,
   EXPECT_EQ(observed_uuid.load(std::memory_order_acquire), 42u);
   EXPECT_THAT(observed_bytes, ElementsAre(1, 2, 3, 4));
 
-  // Callback errors propagate back over RPC.
-  callback_status = absl::InternalError("H2D DMA failed");
+  // InstallWeights errors propagate back over RPC.
+  install_status = absl::InternalError("H2D DMA failed");
   {
     ::tpu_sync::proto::InstallWeightsRequest req;
     req.set_uuid(42);
@@ -1520,316 +1506,6 @@ std::shared_ptr<int> MakeDestructionSentinel(
         }
         destroyed->store(true, std::memory_order_release);
       });
-}
-
-TEST(WeightTransferEngineTest, SetInstallWeightsCallbackLateBindRebindClear) {
-  const ControlPipeConfig config =
-      MakeControlConfig(ControlPipeBackendType::kGrpc);
-  std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(config);
-
-  // Late bind after Create(), before Start().
-  {
-    TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                         HostStagingStore::CreateAllocated({4}, 1));
-    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> engine,
-                         WeightTransferEngine::Create(
-                             store, WeightTransferEngine::Options{
-                                        .control_pipe_config = config}));
-    EXPECT_FALSE(engine->is_stopped());
-
-    std::atomic<uint64_t> seen_uuid{0};
-    ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(
-        [&seen_uuid](uint64_t uuid, const HostStagingStore&) {
-          seen_uuid.store(uuid, std::memory_order_release);
-          return absl::OkStatus();
-        }));
-    TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports,
-                         engine->Start());
-    store->Reset(/*uuid=*/1);
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(1);
-    ABSL_ASSERT_OK(client->Call(LocalAddress(ports.control_port), req));
-    EXPECT_EQ(seen_uuid.load(std::memory_order_acquire), 1u);
-
-    engine->Shutdown();
-    EXPECT_TRUE(engine->is_stopped());
-  }
-
-  // Late bind after Start(), rebind between epochs, and clear with nullptr.
-  std::atomic<const WeightTransferEngine*> engine_ptr{nullptr};
-  std::atomic<bool> cb1_destroyed{false};
-  std::atomic<bool> cb2_destroyed{false};
-  std::atomic<bool> cb1_saw_stopped{true};
-  std::atomic<bool> cb2_saw_stopped{true};
-
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({4}, 1));
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<WeightTransferEngine> engine,
-      WeightTransferEngine::Create(
-          store, WeightTransferEngine::Options{.control_pipe_config = config}));
-  engine_ptr.store(engine.get(), std::memory_order_release);
-  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
-  const std::string addr = LocalAddress(ports.control_port);
-
-  store->Reset(/*uuid=*/1);
-  {
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(1);
-    EXPECT_THAT(client->Call(addr, req),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("H2D installation")));
-  }
-
-  std::atomic<int> invoked_tag{0};
-  ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(
-      [&invoked_tag, sentinel = MakeDestructionSentinel(
-                         &cb1_destroyed, &engine_ptr, &cb1_saw_stopped)](
-          uint64_t uuid, const HostStagingStore&) {
-        invoked_tag.store(100 + static_cast<int>(uuid),
-                          std::memory_order_release);
-        return absl::OkStatus();
-      }));
-  {
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(1);
-    ABSL_ASSERT_OK(client->Call(addr, req));
-    EXPECT_EQ(invoked_tag.load(std::memory_order_acquire), 101);
-  }
-
-  // Rebinding destroys cb1 outside mu_ before returning.
-  ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(
-      [&invoked_tag, sentinel = MakeDestructionSentinel(
-                         &cb2_destroyed, &engine_ptr, &cb2_saw_stopped)](
-          uint64_t uuid, const HostStagingStore&) {
-        invoked_tag.store(200 + static_cast<int>(uuid),
-                          std::memory_order_release);
-        return absl::OkStatus();
-      }));
-  EXPECT_TRUE(cb1_destroyed.load(std::memory_order_acquire));
-  EXPECT_FALSE(cb1_saw_stopped.load(std::memory_order_acquire));
-  EXPECT_FALSE(cb2_destroyed.load(std::memory_order_acquire));
-
-  store->Reset(/*uuid=*/2);
-  {
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(2);
-    ABSL_ASSERT_OK(client->Call(addr, req));
-    EXPECT_EQ(invoked_tag.load(std::memory_order_acquire), 202);
-  }
-
-  // Clearing destroys cb2 outside mu_ and makes subsequent installs fail.
-  ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(nullptr));
-  EXPECT_TRUE(cb2_destroyed.load(std::memory_order_acquire));
-  EXPECT_FALSE(cb2_saw_stopped.load(std::memory_order_acquire));
-  {
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(2);
-    EXPECT_THAT(client->Call(addr, req),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("H2D installation")));
-  }
-
-  engine->Shutdown();
-}
-
-TEST(WeightTransferEngineTest,
-     SetInstallWeightsCallbackRejectionsAndReleasesOnShutdown) {
-  // control_mode rejects setting a callback and destroys it outside mu_.
-  {
-    std::atomic<const WeightTransferEngine*> ctrl_ptr{nullptr};
-    std::atomic<bool> rejected_destroyed{false};
-    TF_ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<WeightTransferEngine> ctrl_engine,
-        WeightTransferEngine::Create(
-            nullptr, WeightTransferEngine::Options{.control_mode = true}));
-    ctrl_ptr.store(ctrl_engine.get(), std::memory_order_release);
-    EXPECT_THAT(ctrl_engine->SetInstallWeightsCallback(
-                    [sentinel = MakeDestructionSentinel(&rejected_destroyed,
-                                                        &ctrl_ptr)](
-                        uint64_t, const HostStagingStore&) {
-                      return absl::OkStatus();
-                    }),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("control_mode")));
-    EXPECT_TRUE(rejected_destroyed.load(std::memory_order_acquire));
-  }
-
-  // An initial callback passed via Options is not pinned by options_: it is
-  // destroyed when replaced, its replacement is destroyed before Shutdown()
-  // returns, and post-Shutdown updates fail and destroy the rejected callback.
-  {
-    std::atomic<const WeightTransferEngine*> engine_ptr{nullptr};
-    std::atomic<bool> initial_destroyed{false};
-    std::atomic<bool> replacement_destroyed{false};
-    std::atomic<bool> replacement_saw_stopped{false};
-    std::atomic<bool> rejected_destroyed{false};
-    TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                         HostStagingStore::CreateAllocated({4}, 1));
-    TF_ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<WeightTransferEngine> engine,
-        WeightTransferEngine::Create(
-            store, WeightTransferEngine::Options{
-                       .install_weights_callback =
-                           [sentinel = MakeDestructionSentinel(
-                                &initial_destroyed, &engine_ptr)](
-                               uint64_t, const HostStagingStore&) {
-                             return absl::OkStatus();
-                           },
-                   }));
-    engine_ptr.store(engine.get(), std::memory_order_release);
-    EXPECT_FALSE(initial_destroyed.load(std::memory_order_acquire));
-
-    ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(
-        [sentinel = MakeDestructionSentinel(&replacement_destroyed, &engine_ptr,
-                                            &replacement_saw_stopped)](
-            uint64_t, const HostStagingStore&) { return absl::OkStatus(); }));
-    EXPECT_TRUE(initial_destroyed.load(std::memory_order_acquire));
-    EXPECT_FALSE(replacement_destroyed.load(std::memory_order_acquire));
-
-    engine->Shutdown();
-    EXPECT_TRUE(engine->is_stopped());
-    EXPECT_TRUE(replacement_destroyed.load(std::memory_order_acquire));
-    EXPECT_TRUE(replacement_saw_stopped.load(std::memory_order_acquire));
-
-    EXPECT_THAT(engine->SetInstallWeightsCallback(
-                    [sentinel = MakeDestructionSentinel(&rejected_destroyed,
-                                                        &engine_ptr)](
-                        uint64_t, const HostStagingStore&) {
-                      return absl::OkStatus();
-                    }),
-                StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("shut down")));
-    EXPECT_TRUE(rejected_destroyed.load(std::memory_order_acquire));
-  }
-
-  // An unreplaced initial callback passed via Options is also destroyed before
-  // Shutdown() returns (while the engine object is still alive).
-  {
-    std::atomic<bool> initial_destroyed{false};
-    TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                         HostStagingStore::CreateAllocated({4}, 1));
-    TF_ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<WeightTransferEngine> engine,
-        WeightTransferEngine::Create(
-            store,
-            WeightTransferEngine::Options{
-                .install_weights_callback =
-                    [sentinel = MakeDestructionSentinel(&initial_destroyed)](
-                        uint64_t, const HostStagingStore&) {
-                      return absl::OkStatus();
-                    },
-            }));
-    engine->Shutdown();
-    EXPECT_TRUE(initial_destroyed.load(std::memory_order_acquire));
-  }
-}
-
-TEST(WeightTransferEngineTest,
-     SetInstallWeightsCallbackConcurrentReplacementDuringInstallAndShutdown) {
-  std::atomic<const WeightTransferEngine*> engine_ptr{nullptr};
-  std::atomic<bool> cb1_destroyed{false};
-  std::atomic<bool> cb2_destroyed{false};
-  std::atomic<bool> cb2_saw_stopped{false};
-  absl::Notification cb1_entered;
-  absl::Notification allow_cb1_exit;
-  absl::Notification cb2_entered;
-  absl::Notification allow_cb2_exit;
-  std::atomic<int> cb2_calls{0};
-
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({4}, 1));
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<WeightTransferEngine> engine,
-      WeightTransferEngine::Create(
-          store, WeightTransferEngine::Options{
-                     .install_weights_callback =
-                         [&cb1_entered, &allow_cb1_exit,
-                          sentinel = MakeDestructionSentinel(&cb1_destroyed,
-                                                             &engine_ptr)](
-                             uint64_t, const HostStagingStore&) {
-                           cb1_entered.Notify();
-                           allow_cb1_exit.WaitForNotification();
-                           return absl::OkStatus();
-                         },
-                 }));
-  engine_ptr.store(engine.get(), std::memory_order_release);
-  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
-  EXPECT_GT(ports.control_port, 0);
-
-  // Start InstallWeights(1) with cb1 and replace it with cb2 mid-flight.
-  store->Reset(/*uuid=*/1);
-  absl::Status install1_status;
-  std::thread install1_thread([&]() {
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(1);
-    install1_status =
-        WeightTransferEngineTestPeer::InstallWeights(*engine, req);
-  });
-  cb1_entered.WaitForNotification();
-
-  ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(
-      [&cb2_entered, &allow_cb2_exit, &cb2_calls,
-       sentinel = MakeDestructionSentinel(&cb2_destroyed, &engine_ptr,
-                                          &cb2_saw_stopped)](
-          uint64_t, const HostStagingStore&) {
-        cb2_calls.fetch_add(1, std::memory_order_acq_rel);
-        cb2_entered.Notify();
-        allow_cb2_exit.WaitForNotification();
-        return absl::OkStatus();
-      }));
-  EXPECT_FALSE(cb1_destroyed.load(std::memory_order_acquire));
-  EXPECT_FALSE(cb2_destroyed.load(std::memory_order_acquire));
-
-  allow_cb1_exit.Notify();
-  install1_thread.join();
-  ABSL_ASSERT_OK(install1_status);
-  EXPECT_TRUE(cb1_destroyed.load(std::memory_order_acquire));
-  EXPECT_FALSE(cb2_destroyed.load(std::memory_order_acquire));
-
-  // Start InstallWeights(2) with cb2, clear the stored callback so the
-  // in-flight call holds the last reference, and verify Shutdown() waits until
-  // cb2's snapshot is destroyed before returning.
-  store->Reset(/*uuid=*/2);
-  absl::Status install2_status;
-  std::thread install2_thread([&]() {
-    ::tpu_sync::proto::InstallWeightsRequest req;
-    req.set_uuid(2);
-    install2_status =
-        WeightTransferEngineTestPeer::InstallWeights(*engine, req);
-  });
-  cb2_entered.WaitForNotification();
-  EXPECT_EQ(cb2_calls.load(std::memory_order_acquire), 1);
-
-  ABSL_ASSERT_OK(engine->SetInstallWeightsCallback(nullptr));
-  EXPECT_FALSE(cb2_destroyed.load(std::memory_order_acquire));
-
-  absl::Notification shutdown_done;
-  std::atomic<bool> cb2_destroyed_when_shutdown_returned{false};
-  std::thread shutdown_thread([&]() {
-    engine->Shutdown();
-    cb2_destroyed_when_shutdown_returned.store(
-        cb2_destroyed.load(std::memory_order_acquire),
-        std::memory_order_release);
-    shutdown_done.Notify();
-  });
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (!engine->is_stopped() && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  ASSERT_TRUE(engine->is_stopped());
-  EXPECT_FALSE(
-      shutdown_done.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
-
-  allow_cb2_exit.Notify();
-  shutdown_thread.join();
-  EXPECT_TRUE(
-      cb2_destroyed_when_shutdown_returned.load(std::memory_order_acquire));
-  EXPECT_TRUE(cb2_saw_stopped.load(std::memory_order_acquire));
-
-  install2_thread.join();
-  ABSL_ASSERT_OK(install2_status);
 }
 
 TEST(WeightTransferEngineTest,
@@ -1972,23 +1648,21 @@ TEST(WeightTransferEngineTest,
 }
 
 TEST(WeightTransferEngineTest, InstallWeightsRejectsActiveReceiveSession) {
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({8, 8}, 1));
   const ControlPipeConfig config =
       MakeControlConfig(ControlPipeBackendType::kGrpc);
   std::atomic<int> install_calls{0};
   TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<FakeHostStagingStore> store,
+      FakeHostStagingStore::Create({8, 8}, 1, /*stage_fn=*/nullptr,
+                                   [&](uint64_t, const HostStagingStore&) {
+                                     install_calls.fetch_add(
+                                         1, std::memory_order_relaxed);
+                                     return absl::OkStatus();
+                                   }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          store, WeightTransferEngine::Options{
-                     .control_pipe_config = config,
-                     .install_weights_callback =
-                         [&](uint64_t, const HostStagingStore&) {
-                           install_calls.fetch_add(1,
-                                                   std::memory_order_relaxed);
-                           return absl::OkStatus();
-                         },
-                 }));
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
   ABSL_ASSERT_OK(
       engine->RegisterTransferPlan(1, MakeTwoLayerPushReceivePlan(1)));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
@@ -2017,23 +1691,29 @@ TEST(WeightTransferEngineTest, InstallWeightsRejectsActiveReceiveSession) {
 }
 
 TEST(WeightTransferEngineTest, FailedReceiveStartResetsStagingUnlessReplaced) {
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({8, 8}, 2));
   const ControlPipeConfig config =
       MakeControlConfig(ControlPipeBackendType::kGrpc);
   std::atomic<int> install_calls{0};
   TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<FakeHostStagingStore> store,
+      FakeHostStagingStore::Create(
+          {8, 8}, 2,
+          /*stage_fn=*/
+          [](uint64_t, HostStagingStore& staging) -> absl::Status {
+            ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> buf,
+                                  staging.GetMutableBuffer(0, 0));
+            buf[0] = 0xAB;
+            return staging.MarkReady();
+          },
+          /*install_fn=*/
+          [&](uint64_t, const HostStagingStore&) {
+            install_calls.fetch_add(1, std::memory_order_relaxed);
+            return absl::OkStatus();
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          store, WeightTransferEngine::Options{
-                     .control_pipe_config = config,
-                     .install_weights_callback =
-                         [&](uint64_t, const HostStagingStore&) {
-                           install_calls.fetch_add(1,
-                                                   std::memory_order_relaxed);
-                           return absl::OkStatus();
-                         },
-                 }));
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
   ABSL_ASSERT_OK(
       engine->RegisterTransferPlan(1, MakeTwoLayerPushReceivePlan(1)));
   ABSL_ASSERT_OK(engine->RegisterTransferPlan(
@@ -2076,13 +1756,7 @@ TEST(WeightTransferEngineTest, FailedReceiveStartResetsStagingUnlessReplaced) {
   WeightTransferEngineTestPeer::SetBeforeSessionStart(
       *engine, [&](::tpu_raiden::TransferSession& session) {
         session.Finish(absl::InternalError("pre-start failure"));
-        stage_status = engine->StageWeights(
-            71, [](uint64_t, HostStagingStore& staging) -> absl::Status {
-              ABSL_ASSIGN_OR_RETURN(absl::Span<uint8_t> buf,
-                                    staging.GetMutableBuffer(0, 0));
-              buf[0] = 0xAB;
-              return staging.MarkReady();
-            });
+        stage_status = engine->StageWeights(71);
         ::tpu_sync::proto::InstallWeightsRequest install_req;
         install_req.set_uuid(71);
         install_before_cleanup_status =
@@ -2167,23 +1841,24 @@ TEST(WeightTransferEngineTest, FailedReceiveStartResetsStagingUnlessReplaced) {
 
 TEST(WeightTransferEngineTest,
      InstallWeightsRejectsEvictedFailedReceiveAndStageExpiresTimeout) {
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({8, 8}, 2));
   const ControlPipeConfig config =
       MakeControlConfig(ControlPipeBackendType::kGrpc);
   std::atomic<int> install_calls{0};
   TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<FakeHostStagingStore> store,
+      FakeHostStagingStore::Create(
+          {8, 8}, 2,
+          /*stage_fn=*/
+          [](uint64_t, HostStagingStore&) { return absl::OkStatus(); },
+          /*install_fn=*/
+          [&](uint64_t, const HostStagingStore&) {
+            install_calls.fetch_add(1, std::memory_order_relaxed);
+            return absl::OkStatus();
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          store, WeightTransferEngine::Options{
-                     .control_pipe_config = config,
-                     .install_weights_callback =
-                         [&](uint64_t, const HostStagingStore&) {
-                           install_calls.fetch_add(1,
-                                                   std::memory_order_relaxed);
-                           return absl::OkStatus();
-                         },
-                 }));
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
   ABSL_ASSERT_OK(
       engine->RegisterTransferPlan(1, MakeTwoLayerPushReceivePlan(1)));
   ABSL_ASSERT_OK(engine->RegisterTransferPlan(
@@ -2229,8 +1904,7 @@ TEST(WeightTransferEngineTest,
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          HasSubstr("receive session failed")));
   }
-  ABSL_ASSERT_OK(engine->StageWeights(
-      80, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }));
+  ABSL_ASSERT_OK(engine->StageWeights(80));
   {
     ::tpu_sync::proto::InstallWeightsRequest install_req;
     install_req.set_uuid(80);
@@ -2249,8 +1923,7 @@ TEST(WeightTransferEngineTest,
     ABSL_ASSERT_OK(client->Call(addr, recv_req));
   }
   wait_past_one_ms();
-  ABSL_ASSERT_OK(engine->StageWeights(
-      82, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }));
+  ABSL_ASSERT_OK(engine->StageWeights(82));
   EXPECT_EQ(store->uuid(), 82u);
   {
     ::tpu_sync::proto::InstallWeightsRequest install_req;
@@ -2286,11 +1959,9 @@ TEST(WeightTransferEngineTest,
                 StatusIs(absl::StatusCode::kFailedPrecondition,
                          HasSubstr("another weight transfer")));
   }
-  EXPECT_THAT(
-      engine->StageWeights(
-          83, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }),
-      StatusIs(absl::StatusCode::kFailedPrecondition,
-               HasSubstr("session is active")));
+  EXPECT_THAT(engine->StageWeights(83),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("session is active")));
   {
     ::tpu_sync::proto::InstallWeightsRequest install_req;
     install_req.set_uuid(83);
@@ -2311,49 +1982,40 @@ TEST(WeightTransferEngineTest,
         std::unique_ptr<WeightTransferEngine> ctrl_engine,
         WeightTransferEngine::Create(
             nullptr, WeightTransferEngine::Options{.control_mode = true}));
-    EXPECT_THAT(
-        ctrl_engine->StageWeights(
-            1, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }),
-        StatusIs(absl::StatusCode::kFailedPrecondition,
-                 HasSubstr("control-only")));
+    EXPECT_THAT(ctrl_engine->StageWeights(1),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("control-only")));
   }
 
-  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> store,
-                       HostStagingStore::CreateAllocated({4, 4}, 2));
   const ControlPipeConfig config =
       MakeControlConfig(ControlPipeBackendType::kGrpc);
   TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<FakeHostStagingStore> store,
+      FakeHostStagingStore::Create(
+          {4, 4}, 2,
+          /*stage_fn=*/
+          [](uint64_t, HostStagingStore& staging) -> absl::Status {
+            ABSL_RETURN_IF_ERROR(staging.MarkReady(0));
+            return absl::InternalError("D2H failed on layer 1");
+          },
+          /*install_fn=*/
+          [](uint64_t, const HostStagingStore&) { return absl::OkStatus(); }));
+  TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> engine,
       WeightTransferEngine::Create(
-          store,
-          WeightTransferEngine::Options{
-              .control_pipe_config = config,
-              .install_weights_callback =
-                  [](uint64_t, const HostStagingStore&) {
-                    return absl::OkStatus();
-                  },
-          }));
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
   ABSL_ASSERT_OK(engine->RegisterTransferPlan(1, MakeTestPlan(1)));
   TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
   const std::string addr = LocalAddress(ports.control_port);
   std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(config);
 
-  // Invalid uuid and null callback are rejected.
-  EXPECT_THAT(
-      engine->StageWeights(
-          0, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }),
-      StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(engine->StageWeights(1, nullptr),
+  // Invalid uuid is rejected.
+  EXPECT_THAT(engine->StageWeights(0),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   // Failed StageWeights fails pending futures and blocks subsequent
   // InstallWeights / send sessions for that uuid.
-  EXPECT_THAT(engine->StageWeights(
-                  10,
-                  [](uint64_t, HostStagingStore& staging) -> absl::Status {
-                    ABSL_RETURN_IF_ERROR(staging.MarkReady(0));
-                    return absl::InternalError("D2H failed on layer 1");
-                  }),
+  EXPECT_THAT(engine->StageWeights(10),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("D2H failed")));
   EXPECT_THAT(store->GetDataReadyFuture(1).Await(),
               StatusIs(absl::StatusCode::kInternal, HasSubstr("D2H failed")));
@@ -2378,24 +2040,20 @@ TEST(WeightTransferEngineTest,
   // and push_receive are rejected, while Shutdown() drains cleanly.
   absl::Notification stage_entered;
   absl::Notification allow_stage_exit;
-  absl::Status stage_status;
-  std::thread stage_thread([&]() {
-    stage_status = engine->StageWeights(
-        11, [&](uint64_t, HostStagingStore& staging) -> absl::Status {
-          stage_entered.Notify();
-          allow_stage_exit.WaitForNotification();
-          CopyIntoBuffer(staging, 0, 0, std::vector<uint8_t>{5, 6, 7, 8});
-          return staging.MarkReady(0);
-        });
+  store->SetStageFn([&](uint64_t, HostStagingStore& staging) -> absl::Status {
+    stage_entered.Notify();
+    allow_stage_exit.WaitForNotification();
+    CopyIntoBuffer(staging, 0, 0, std::vector<uint8_t>{5, 6, 7, 8});
+    return staging.MarkReady(0);
   });
+  absl::Status stage_status;
+  std::thread stage_thread([&]() { stage_status = engine->StageWeights(11); });
 
   stage_entered.WaitForNotification();
   EXPECT_EQ(store->uuid(), 11u);
-  EXPECT_THAT(
-      engine->StageWeights(
-          12, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }),
-      StatusIs(absl::StatusCode::kFailedPrecondition,
-               HasSubstr("already in progress")));
+  EXPECT_THAT(engine->StageWeights(12),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("already in progress")));
   {
     ::tpu_sync::proto::InstallWeightsRequest req;
     req.set_uuid(11);
@@ -2413,7 +2071,7 @@ TEST(WeightTransferEngineTest,
                          HasSubstr("host staging is being written")));
   }
 
-  // Shutdown() must wait for the in-flight StageWeights callback to unwind.
+  // Shutdown() must wait for the in-flight StageWeights call to unwind.
   absl::Notification shutdown_done;
   std::thread shutdown_thread([&]() {
     engine->Shutdown();
@@ -2427,8 +2085,7 @@ TEST(WeightTransferEngineTest,
   ABSL_EXPECT_OK(stage_status);
   EXPECT_TRUE(shutdown_done.HasBeenNotified());
   EXPECT_THAT(
-      engine->StageWeights(
-          13, [](uint64_t, HostStagingStore&) { return absl::OkStatus(); }),
+      engine->StageWeights(13),
       StatusIs(absl::StatusCode::kFailedPrecondition, HasSubstr("shut down")));
 }
 

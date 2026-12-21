@@ -554,11 +554,6 @@ WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
           "WeightTransferEngine control_mode requires data_port == 0, got ",
           options.data_port));
     }
-    if (options.install_weights_callback != nullptr) {
-      return absl::InvalidArgumentError(
-          "WeightTransferEngine control_mode requires install_weights_callback "
-          "to be null");
-    }
   } else {
     if (host_staging == nullptr) {
       return absl::InvalidArgumentError(
@@ -586,28 +581,18 @@ WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging,
       absl_nonnull std::unique_ptr<ControlPipe> control_pipe,
       MakeControlPipe(ResolveControlPipeConfig(options.control_pipe_config),
                       options.credential_factory));
-  InstallWeightsCallback initial_install_callback =
-      std::move(options.install_weights_callback);
-  options.install_weights_callback = nullptr;
   return std::unique_ptr<WeightTransferEngine>(new WeightTransferEngine(
-      std::move(host_staging), std::move(options),
-      std::move(initial_install_callback), std::move(bundle_registry),
+      std::move(host_staging), std::move(options), std::move(bundle_registry),
       std::move(control_pipe)));
 }
 
 WeightTransferEngine::WeightTransferEngine(
     std::shared_ptr<HostStagingStore> host_staging, Options options,
-    InstallWeightsCallback initial_install_callback,
     absl_nonnull std::unique_ptr<WeightBundleRegistry> bundle_registry,
     absl_nonnull std::unique_ptr<ControlPipe> control_pipe)
     : options_(std::move(options)),
       host_staging_(std::move(host_staging)),
       plan_cache_(control_pipe.get(), options_.transfer_plan_holder),
-      install_weights_callback_(
-          initial_install_callback != nullptr
-              ? std::make_shared<const InstallWeightsCallback>(
-                    std::move(initial_install_callback))
-              : nullptr),
       control_pipe_(std::move(control_pipe)),
       bundle_registry_(std::move(bundle_registry)) {
   if (!options_.control_mode) {
@@ -920,23 +905,13 @@ absl::Status WeightTransferEngine::StagingState::CheckCanInstall(
 }
 
 absl::Status WeightTransferEngine::StageWeights(uint64_t uuid) {
-  return StageWeights(
-      uuid, [](uint64_t stage_uuid, HostStagingStore& staging) -> absl::Status {
-        return staging.StageWeights(stage_uuid);
-      });
-}
-
-absl::Status WeightTransferEngine::StageWeights(uint64_t uuid,
-                                                StageWeightsCallback stage_fn) {
   if (uuid == 0 ||
       uuid > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StageWeights uuid must be in [1, ",
-        std::numeric_limits<int64_t>::max(), "], got ", uuid));
+    return absl::InvalidArgumentError(
+        absl::StrCat("StageWeights uuid must be in [1, ",
+                     std::numeric_limits<int64_t>::max(), "], got ", uuid));
   }
-  if (!stage_fn) {
-    return absl::InvalidArgumentError("StageWeights callback must not be null");
-  }
+
   // Declare before |lock| so evicted session destructors (which may join worker
   // threads) run after releasing |mu_|.
   std::vector<std::shared_ptr<::tpu_raiden::TransferSession>> evicted_sessions;
@@ -969,38 +944,13 @@ absl::Status WeightTransferEngine::StageWeights(uint64_t uuid,
   };
   evicted_sessions.clear();
 
-  status = std::move(stage_fn)(uuid, *host_staging_);
+  status = host_staging_->StageWeights(uuid);
   if (!status.ok()) {
     host_staging_->FailPending(status).IgnoreError();
   } else {
     host_staging_->MarkReady().IgnoreError();
   }
   return status;
-}
-
-absl::Status WeightTransferEngine::SetInstallWeightsCallback(
-    InstallWeightsCallback callback) {
-  std::shared_ptr<const InstallWeightsCallback> next;
-  if (callback != nullptr) {
-    next = std::make_shared<const InstallWeightsCallback>(std::move(callback));
-  }
-  std::shared_ptr<const InstallWeightsCallback> old;
-  {
-    absl::MutexLock lock(mu_);
-    if (options_.control_mode) {
-      return absl::FailedPreconditionError(
-          "WeightTransferEngine control_mode does not support "
-          "install_weights_callback");
-    }
-    if (state_ == State::kStopped) {
-      return absl::FailedPreconditionError(
-          "WeightTransferEngine has been shut down");
-    }
-    old = std::move(install_weights_callback_);
-    install_weights_callback_ = std::move(next);
-  }
-  // |old| (or |next| on error) is destroyed outside |mu_|.
-  return absl::OkStatus();
 }
 
 absl::Status WeightTransferEngine::StartTransfer(
@@ -1396,7 +1346,6 @@ absl::Status WeightTransferEngine::InstallWeights(uint64_t uuid) {
         absl::StrCat("InstallWeights uuid must be in [1, ",
                      std::numeric_limits<int64_t>::max(), "], got ", uuid));
   }
-  std::shared_ptr<const InstallWeightsCallback> callback;
   {
     absl::MutexLock lock(mu_);
     if (options_.control_mode) {
@@ -1412,7 +1361,6 @@ absl::Status WeightTransferEngine::InstallWeights(uint64_t uuid) {
           "WeightTransferEngine has not been started");
     }
     ABSL_RETURN_IF_ERROR(staging_state_.CheckCanInstall(*host_staging_, uuid));
-    callback = install_weights_callback_;
     staging_state_.BeginInstall();
   }
 
@@ -1420,13 +1368,7 @@ absl::Status WeightTransferEngine::InstallWeights(uint64_t uuid) {
     absl::MutexLock lock(mu_);
     staging_state_.EndInstall();
   };
-  // Declared after |release_install| so snapshot is destroyed outside |mu_|
-  // before EndInstall() wakes a waiting Shutdown(), including on exception.
-  absl::Cleanup release_callback = [&callback]() { callback.reset(); };
 
-  if (callback != nullptr) {
-    return (*callback)(uuid, *host_staging_);
-  }
   return host_staging_->InstallWeights(uuid);
 }
 
@@ -1459,7 +1401,6 @@ absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {
 }
 
 void WeightTransferEngine::Shutdown() {
-  std::shared_ptr<const InstallWeightsCallback> install_callback;
   std::unique_ptr<ControlPipe> control_pipe;
   std::unique_ptr<WeightTransferSessionManager> session_manager;
   std::unique_ptr<WeightBundleRegistry> bundle_registry;
@@ -1473,7 +1414,6 @@ void WeightTransferEngine::Shutdown() {
     }
     state_ = State::kStopped;
     staging_state_.ClearReceiveDone();
-    install_callback = std::move(install_weights_callback_);
     control_pipe = std::move(control_pipe_);
     session_manager = std::move(session_manager_);
     bundle_registry = std::move(bundle_registry_);
@@ -1520,9 +1460,8 @@ void WeightTransferEngine::Shutdown() {
     };
     mu_.Await(absl::Condition(&no_staging_io));
   }
-  // 8. Destroy the install callback and release bound device buffer references
-  //    on |host_staging_| outside |mu_| after draining in-flight I/O.
-  install_callback.reset();
+  // 8. Release bound device buffer references on |host_staging_| outside |mu_|
+  //    after draining in-flight I/O.
   if (host_staging_ != nullptr) {
     host_staging_->ReleaseDeviceBindings();
   }

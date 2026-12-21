@@ -18,34 +18,27 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/types/span.h"
 #include <nanobind/nanobind.h>
-#include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>  // IWYU pragma: keep
 #include <nanobind/stl/pair.h>  // IWYU pragma: keep
 #include <nanobind/stl/string.h>  // IWYU pragma: keep
-#include <nanobind/stl/tuple.h>  // IWYU pragma: keep
 #include <nanobind/stl/unique_ptr.h>  // IWYU pragma: keep
-#include <nanobind/stl/vector.h>  // IWYU pragma: keep
-#include "tpu_sync/common/control_pipe/control_pipe_types.h"
-#include "tpu_sync/weight_sync/host_staging_store.h"
+#include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/frameworks/jax/jax_compat.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
+#include "tpu_sync/weight_sync/pjrt_host_staging_store.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 
 namespace nb = ::nanobind;
@@ -53,13 +46,10 @@ namespace nb = ::nanobind;
 namespace tpu_raiden::jax {
 namespace {
 
-using ::tpu_raiden::weight_sync::HostStagingStore;
+using ::tpu_raiden::weight_sync::DeviceTransferOptions;
+using ::tpu_raiden::weight_sync::DeviceWeightBuffers;
+using ::tpu_raiden::weight_sync::PjRtHostStagingStore;
 using ::tpu_raiden::weight_sync::WeightTransferEngine;
-
-using ConstByteArray =
-    nb::ndarray<const uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
-using MutableByteArray =
-    nb::ndarray<uint8_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 
 void ThrowIfError(const absl::Status& status) {
   if (!status.ok()) {
@@ -75,80 +65,90 @@ T ValueOrThrow(absl::StatusOr<T> result) {
 
 // Keeps a Python object alive and reacquires the GIL before destroying it from
 // C++ threads or after nb::gil_scoped_release.
-std::shared_ptr<nb::object> MakeGilSafeObject(nb::object obj) {
-  return std::shared_ptr<nb::object>(
-      new nb::object(std::move(obj)), [](nb::object* held) {
+std::shared_ptr<const void> MakeGilSafeOwner(nb::object owner) {
+  if (owner.is_none()) {
+    return nullptr;
+  }
+  return std::shared_ptr<const void>(
+      new nb::object(std::move(owner)), [](const void* held) {
         if (Py_IsInitialized()) {
           nb::gil_scoped_acquire gil;
-          delete held;
+          delete static_cast<const nb::object*>(held);
         }
       });
 }
 
-absl::StatusOr<WeightTransferEngine::Options> BuildEngineOptions(
-    int data_port, int control_port,
-    const std::optional<std::string>& control_backend,
-    std::string transfer_plan_holder) {
-  WeightTransferEngine::Options options;
-  options.data_port = data_port;
-  options.control_port = control_port;
-  options.transfer_plan_holder = std::move(transfer_plan_holder);
-  if (control_backend.has_value()) {
-    std::optional<ControlPipeBackendType> backend =
-        ParseControlPipeBackendType(*control_backend);
-    if (!backend.has_value() || *backend != ControlPipeBackendType::kGrpc) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Unsupported control_backend '", *control_backend,
-                       "'; only 'grpc' is supported"));
+// Unpacks a nested sequence of per-tensor, per-local-slot single-device JAX
+// shard arrays (|shard.data|) into DeviceWeightBuffers. Called with GIL held.
+DeviceWeightBuffers UnpackShardBuffers(nb::sequence shard_arrays,
+                                       nb::object owner) {
+  DeviceWeightBuffers buffers;
+  buffers.owner = MakeGilSafeOwner(std::move(owner));
+  for (nb::handle tensor_obj : shard_arrays) {
+    nb::sequence tensor_shards = nb::cast<nb::sequence>(tensor_obj);
+    std::vector<raiden::RaidenBufferHandle> handles;
+    for (nb::handle shard_obj : tensor_shards) {
+      handles.push_back(raiden::AcquireShardBuffer(
+          shard_obj.ptr(), /*unsafe_skip_buffer_lock=*/false));
     }
-    ControlPipeConfig pipe_config;
-    pipe_config.backend_type = *backend;
-    pipe_config.allow_legacy_framing = false;
-    options.control_pipe_config = std::move(pipe_config);
+    buffers.shards.push_back(std::move(handles));
   }
-  return options;
+  return buffers;
 }
 
-struct ShardView {
-  size_t buffer_idx = 0;
-  uint32_t shard_idx = 0;
-  const uint8_t* data = nullptr;
-  size_t size = 0;
-};
+std::optional<std::string> ExtractOptionalBytes(
+    const std::optional<nb::bytes>& maybe_bytes) {
+  if (!maybe_bytes.has_value()) {
+    return std::nullopt;
+  }
+  return std::string(maybe_bytes->c_str(), maybe_bytes->size());
+}
 
-// Guards a borrowed HostStagingStore* for the duration of a single install
-// callback so even a callback-spawned thread cannot read staging after return.
-struct ScopedStaging {
-  explicit ScopedStaging(const HostStagingStore* store) : staging(store) {}
+absl::StatusOr<DeviceTransferOptions> ParseHostPlanOptions(
+    const std::optional<std::string>& serialized_host_plan,
+    size_t num_buffers) {
+  if (!serialized_host_plan.has_value()) {
+    return DeviceTransferOptions{};
+  }
+  ::tpu_sync::proto::HostTransferPlan host_plan;
+  if (!host_plan.ParseFromString(*serialized_host_plan)) {
+    return absl::InvalidArgumentError(
+        "Failed to parse serialized HostTransferPlan bytes");
+  }
+  return DeviceTransferOptions::FromHostTransferPlan(host_plan, num_buffers);
+}
 
-  absl::Mutex mu;
-  const HostStagingStore* staging ABSL_GUARDED_BY(mu);
-};
-
-class JaxWeightTransferEngine {
+// Thin nanobind handle pairing WeightTransferEngine with its
+// PjRtHostStagingStore. All staging, validation, D2H/H2D, and lifecycle logic
+// lives inside C++ WeightTransferEngine / PjRtHostStagingStore.
+class BoundWeightTransferEngine {
  public:
-  static std::unique_ptr<JaxWeightTransferEngine> Create(
-      const std::vector<size_t>& buffer_shard_byte_sizes, size_t num_shards,
-      int data_port, int control_port,
+  static std::unique_ptr<BoundWeightTransferEngine> Create(
+      nb::sequence shard_arrays, int data_port, int control_port,
       std::optional<std::string> control_backend,
       std::string transfer_plan_holder) {
-    WeightTransferEngine::Options options = ValueOrThrow(BuildEngineOptions(
-        data_port, control_port, control_backend,
-        std::move(transfer_plan_holder)));
+    DeviceWeightBuffers template_buffers =
+        UnpackShardBuffers(shard_arrays, nb::none());
+    WeightTransferEngine::Options options;
+    options.data_port = data_port;
+    options.control_port = control_port;
+    options.transfer_plan_holder = std::move(transfer_plan_holder);
+    if (control_backend.has_value()) {
+      options.control_pipe_config = ValueOrThrow(
+          WeightTransferEngine::ParseControlBackend(*control_backend));
+    }
 
     nb::gil_scoped_release release;
-    std::shared_ptr<HostStagingStore> host_staging =
-        ValueOrThrow(HostStagingStore::CreateAllocated(buffer_shard_byte_sizes,
-                                                       num_shards));
-
-    std::unique_ptr<WeightTransferEngine> engine = ValueOrThrow(
-        WeightTransferEngine::Create(std::move(host_staging),
-                                     std::move(options)));
-    return std::unique_ptr<JaxWeightTransferEngine>(
-        new JaxWeightTransferEngine(std::move(engine)));
+    std::shared_ptr<PjRtHostStagingStore> staging =
+        ValueOrThrow(PjRtHostStagingStore::Create(template_buffers));
+    template_buffers = {};
+    std::unique_ptr<WeightTransferEngine> engine =
+        ValueOrThrow(WeightTransferEngine::Create(staging, std::move(options)));
+    return std::unique_ptr<BoundWeightTransferEngine>(
+        new BoundWeightTransferEngine(std::move(staging), std::move(engine)));
   }
 
-  ~JaxWeightTransferEngine() {
+  ~BoundWeightTransferEngine() {
     if (Py_IsInitialized() && PyGILState_Check()) {
       nb::gil_scoped_release release;
       Shutdown();
@@ -157,8 +157,9 @@ class JaxWeightTransferEngine {
     }
   }
 
-  JaxWeightTransferEngine(const JaxWeightTransferEngine&) = delete;
-  JaxWeightTransferEngine& operator=(const JaxWeightTransferEngine&) = delete;
+  BoundWeightTransferEngine(const BoundWeightTransferEngine&) = delete;
+  BoundWeightTransferEngine& operator=(const BoundWeightTransferEngine&) =
+      delete;
 
   std::pair<int, int> Start() {
     WeightTransferEngine::BoundPorts ports = ValueOrThrow(engine_->Start());
@@ -169,177 +170,164 @@ class JaxWeightTransferEngine {
     if (engine_ != nullptr) {
       engine_->Shutdown();
     }
+    absl::MutexLock lock(binding_mu_);
+    stopped_ = true;
+    has_persistent_binding_ = false;
   }
 
-  // Copies caller-provided host byte arrays into HostStagingStore via
-  // WeightTransferEngine::StageWeights, marking each tensor ready once its
-  // listed shards are copied. |owner| keeps all source buffers alive until
-  // return. Called with the GIL held.
-  void StageBuffers(
-      uint64_t uuid,
-      const std::vector<std::tuple<size_t, uint32_t, ConstByteArray>>& shards,
-      nb::object owner) {
-    std::vector<ShardView> views;
-    views.reserve(shards.size());
-    for (const auto& [buffer_idx, shard_idx, arr] : shards) {
-      views.push_back(ShardView{
-          .buffer_idx = buffer_idx,
-          .shard_idx = shard_idx,
-          .data = arr.data(),
-          .size = arr.size(),
-      });
-    }
-
+  void StageWeights(uint64_t uuid, nb::sequence shard_arrays, nb::object owner,
+                    std::optional<nb::bytes> host_plan) {
+    DeviceWeightBuffers buffers =
+        UnpackShardBuffers(shard_arrays, std::move(owner));
+    std::optional<std::string> serialized_plan =
+        ExtractOptionalBytes(host_plan);
     absl::Status status;
     {
       nb::gil_scoped_release release;
-      if (engine_->is_stopped()) {
-        status = absl::FailedPreconditionError(
-            "WeightTransferEngine has been shut down");
-      }
-      // Pre-validate against the immutable, lock-free slot geometry before
-      // calling StageWeights() so invalid arguments do not reset or fail a
-      // previously staged epoch.
-      std::vector<absl::Span<uint8_t>> dsts;
-      std::vector<size_t> remaining;
-      if (status.ok()) {
-        std::shared_ptr<HostStagingStore> host_staging =
-            engine_->host_staging();
-        dsts.reserve(views.size());
-        remaining.assign(host_staging->num_buffers(), 0);
-        for (const ShardView& view : views) {
-          absl::StatusOr<absl::Span<uint8_t>> dst =
-              host_staging->GetMutableBuffer(view.buffer_idx, view.shard_idx);
-          if (!dst.ok()) {
-            status = dst.status();
-            break;
-          }
-          if (view.size != dst->size()) {
-            status = absl::InvalidArgumentError(absl::StrCat(
-                "buffer ", view.buffer_idx, " shard ", view.shard_idx,
-                ": staged byte size ", view.size,
-                " does not match host staging slot size ", dst->size()));
-            break;
-          }
-          dsts.push_back(*dst);
-          ++remaining[view.buffer_idx];
-        }
-      }
-      if (status.ok()) {
-        status = engine_->StageWeights(
-            uuid,
-            [&views, &dsts, &remaining](
-                uint64_t /*stage_uuid*/,
-                HostStagingStore& staging) -> absl::Status {
-              for (size_t i = 0; i < views.size(); ++i) {
-                const ShardView& view = views[i];
-                if (view.size > 0) {
-                  std::memcpy(dsts[i].data(), view.data, view.size);
-                }
-                if (--remaining[view.buffer_idx] == 0) {
-                  ABSL_RETURN_IF_ERROR(staging.MarkReady(view.buffer_idx));
-                }
-              }
-              return absl::OkStatus();
-            });
-      }
-    }
-    (void)owner;
-    ThrowIfError(status);
-  }
-
-  // Registers a Python install callback invoked with (uuid, copy_from_staging)
-  // on InstallWeightsRequest. Called with the GIL held.
-  void SetInstallCallback(nb::callable callback) {
-    std::shared_ptr<nb::object> py_callback =
-        MakeGilSafeObject(std::move(callback));
-    WeightTransferEngine::InstallWeightsCallback wrapped =
-        [py_callback = std::move(py_callback)](
-            uint64_t uuid, const HostStagingStore& staging) -> absl::Status {
-      if (!Py_IsInitialized()) {
-        return absl::FailedPreconditionError(
-            "Python interpreter is shutting down");
-      }
-
-      auto scoped = std::make_shared<ScopedStaging>(&staging);
-      // Declared before |gil| so the GIL is released before locking scoped->mu.
-      absl::Cleanup invalidate = [scoped]() {
-        absl::MutexLock lock(scoped->mu);
-        scoped->staging = nullptr;
-      };
-
-      absl::Status status;
       {
-        nb::gil_scoped_acquire gil;
-        nb::object copy_from_staging = nb::cpp_function(
-            [scoped](size_t buffer_idx, uint32_t shard_idx,
-                     MutableByteArray dst) {
-              uint8_t* dst_ptr = dst.data();
-              const size_t dst_size = dst.size();
-              nb::gil_scoped_release copy_release;
-              absl::MutexLock lock(scoped->mu);
-              if (scoped->staging == nullptr) {
-                throw std::runtime_error(
-                    "Staging reader is only valid during the install callback");
-              }
-              absl::Span<const uint8_t> src = ValueOrThrow(
-                  scoped->staging->GetBuffer(buffer_idx, shard_idx));
-              if (dst_size != src.size()) {
-                throw std::runtime_error(absl::StrCat(
-                    "buffer ", buffer_idx, " shard ", shard_idx,
-                    ": destination byte size ", dst_size,
-                    " does not match host staging slot size ", src.size()));
-              }
-              if (dst_size > 0) {
-                std::memcpy(dst_ptr, src.data(), dst_size);
-              }
-            },
-            nb::arg("buffer_idx"), nb::arg("shard_idx"),
-            nb::arg("dst").noconvert());
-        try {
-          (*py_callback)(uuid, copy_from_staging);
-        } catch (const std::exception& e) {
-          status = absl::InternalError(e.what());
+        absl::MutexLock lock(binding_mu_);
+        binding_mu_.Await(absl::Condition(
+            +[](bool* busy) { return !*busy; }, &bind_op_in_progress_));
+        if (stopped_) {
+          status = absl::FailedPreconditionError(
+              "WeightTransferEngine has been shut down");
+        } else if (has_persistent_binding_) {
+          status = absl::FailedPreconditionError(
+              "Cannot call stage_weights while destination weights are bound; "
+              "call unbind_weights() first");
+        } else if (staging_in_progress_) {
+          status = absl::FailedPreconditionError(
+              "Another stage_weights call is already in progress");
+        } else {
+          staging_in_progress_ = true;
         }
-        copy_from_staging.reset();
       }
-      return status;
-    };
-    absl::Status status;
-    {
-      // Release the GIL before acquiring the engine mutex inside
-      // SetInstallWeightsCallback(); replaced or rejected callbacks reacquire
-      // the GIL outside the engine mutex via MakeGilSafeObject.
-      nb::gil_scoped_release release;
-      status = engine_->SetInstallWeightsCallback(std::move(wrapped));
+      if (status.ok()) {
+        absl::Cleanup finish_staging = [this]() {
+          absl::MutexLock lock(binding_mu_);
+          staging_in_progress_ = false;
+        };
+        absl::StatusOr<DeviceTransferOptions> opts =
+            ParseHostPlanOptions(serialized_plan, staging_->num_buffers());
+        if (!opts.ok()) {
+          status = opts.status();
+        } else {
+          status = staging_->BindWeights(std::move(buffers), *opts);
+          if (status.ok()) {
+            absl::Cleanup unbind_weights = [this]() {
+              staging_->UnbindWeights();
+            };
+            status = engine_->StageWeights(uuid);
+          }
+        }
+      }
     }
     ThrowIfError(status);
+  }
+
+  void BindWeights(nb::sequence shard_arrays, nb::object owner,
+                   std::optional<nb::bytes> host_plan) {
+    DeviceWeightBuffers buffers =
+        UnpackShardBuffers(shard_arrays, std::move(owner));
+    std::optional<std::string> serialized_plan =
+        ExtractOptionalBytes(host_plan);
+    absl::Status status;
+    {
+      nb::gil_scoped_release release;
+      {
+        absl::MutexLock lock(binding_mu_);
+        binding_mu_.Await(absl::Condition(
+            +[](bool* busy) { return !*busy; }, &bind_op_in_progress_));
+        if (stopped_) {
+          status = absl::FailedPreconditionError(
+              "WeightTransferEngine has been shut down");
+        } else if (staging_in_progress_) {
+          status = absl::FailedPreconditionError(
+              "Cannot call bind_weights while stage_weights is in progress");
+        } else {
+          bind_op_in_progress_ = true;
+        }
+      }
+      if (status.ok()) {
+        absl::Cleanup finish_bind = [this, &status]() {
+          absl::MutexLock lock(binding_mu_);
+          if (status.ok() && !stopped_) {
+            has_persistent_binding_ = true;
+          }
+          bind_op_in_progress_ = false;
+        };
+        absl::StatusOr<DeviceTransferOptions> opts =
+            ParseHostPlanOptions(serialized_plan, staging_->num_buffers());
+        if (!opts.ok()) {
+          status = opts.status();
+        } else {
+          status = staging_->BindWeights(std::move(buffers), *opts);
+        }
+      }
+    }
+    ThrowIfError(status);
+  }
+
+  void UnbindWeights() {
+    {
+      absl::MutexLock lock(binding_mu_);
+      binding_mu_.Await(absl::Condition(
+          +[](bool* busy) { return !*busy; }, &bind_op_in_progress_));
+      if (staging_in_progress_) {
+        // Persistent bindings are already absent while stage_weights is active;
+        // do not unbind the active staging call's source buffers.
+        return;
+      }
+      has_persistent_binding_ = false;
+      bind_op_in_progress_ = true;
+    }
+    absl::Cleanup finish_unbind = [this]() {
+      absl::MutexLock lock(binding_mu_);
+      bind_op_in_progress_ = false;
+    };
+    staging_->UnbindWeights();
+  }
+
+  void InstallWeights(uint64_t uuid) {
+    ThrowIfError(engine_->InstallWeights(uuid));
   }
 
  private:
-  explicit JaxWeightTransferEngine(std::unique_ptr<WeightTransferEngine> engine)
-      : engine_(std::move(engine)) {}
+  BoundWeightTransferEngine(std::shared_ptr<PjRtHostStagingStore> staging,
+                            std::unique_ptr<WeightTransferEngine> engine)
+      : staging_(std::move(staging)), engine_(std::move(engine)) {}
 
+  std::shared_ptr<PjRtHostStagingStore> staging_;
   std::unique_ptr<WeightTransferEngine> engine_;
+  absl::Mutex binding_mu_;
+  bool stopped_ ABSL_GUARDED_BY(binding_mu_) = false;
+  bool has_persistent_binding_ ABSL_GUARDED_BY(binding_mu_) = false;
+  bool staging_in_progress_ ABSL_GUARDED_BY(binding_mu_) = false;
+  bool bind_op_in_progress_ ABSL_GUARDED_BY(binding_mu_) = false;
 };
 
 }  // namespace
 
 void BindWeightTransferEngine(nb::module_& m) {
-  nb::class_<JaxWeightTransferEngine>(m, "WeightTransferEngine")
-      .def(nb::new_(&JaxWeightTransferEngine::Create),
-           nb::arg("buffer_shard_byte_sizes"), nb::arg("num_shards"),
-           nb::arg("data_port") = 0, nb::arg("control_port") = 0,
-           nb::arg("control_backend") = nb::none(),
+  nb::class_<BoundWeightTransferEngine>(m, "WeightTransferEngine")
+      .def(nb::new_(&BoundWeightTransferEngine::Create),
+           nb::arg("shard_arrays"), nb::arg("data_port") = 0,
+           nb::arg("control_port") = 0, nb::arg("control_backend") = nb::none(),
            nb::arg("transfer_plan_holder") = "")
-      .def("start", &JaxWeightTransferEngine::Start,
+      .def("start", &BoundWeightTransferEngine::Start,
            nb::call_guard<nb::gil_scoped_release>())
-      .def("shutdown", &JaxWeightTransferEngine::Shutdown,
+      .def("shutdown", &BoundWeightTransferEngine::Shutdown,
            nb::call_guard<nb::gil_scoped_release>())
-      .def("stage_buffers", &JaxWeightTransferEngine::StageBuffers,
-           nb::arg("uuid"), nb::arg("shards").noconvert(), nb::arg("owner"))
-      .def("set_install_callback", &JaxWeightTransferEngine::SetInstallCallback,
-           nb::arg("callback"));
+      .def("stage_weights", &BoundWeightTransferEngine::StageWeights,
+           nb::arg("uuid"), nb::arg("shard_arrays"), nb::arg("owner"),
+           nb::arg("host_plan") = nb::none())
+      .def("bind_weights", &BoundWeightTransferEngine::BindWeights,
+           nb::arg("shard_arrays"), nb::arg("owner"),
+           nb::arg("host_plan") = nb::none())
+      .def("unbind_weights", &BoundWeightTransferEngine::UnbindWeights,
+           nb::call_guard<nb::gil_scoped_release>())
+      .def("install_weights", &BoundWeightTransferEngine::InstallWeights,
+           nb::arg("uuid"), nb::call_guard<nb::gil_scoped_release>());
 }
 
 }  // namespace tpu_raiden::jax

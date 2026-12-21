@@ -2030,7 +2030,8 @@ absl::StatusOr<size_t> KVCacheStore::RecoverFromLocalManifest() {
 }
 
 size_t KVCacheStore::Evict(const std::vector<std::string>& block_hashes) {
-  if (block_hashes.empty()) {
+  // A reshard sidecar store has no tier-0 backend and holds no blocks.
+  if (block_hashes.empty() || backends_.empty() || !backends_[0]) {
     return 0;
   }
   // The backend handles thread-safe eviction and unregisters erased blocks

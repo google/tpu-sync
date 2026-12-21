@@ -1260,6 +1260,18 @@ NB_MODULE(_tpu_raiden_torch, m) {
           },
           nb::arg("block_hashes"))
       .def(
+          "evict",
+          [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
+             const std::vector<nb::bytes>& block_hashes) -> size_t {
+            auto hashes = ToStdStringVector(block_hashes);
+            // Release the GIL before calling Evict: Evict acquires backend
+            // locks and synchronously invokes the Python eviction callback,
+            // which acquires the GIL.
+            nb::gil_scoped_release release;
+            return self->Evict(hashes);
+          },
+          nb::arg("block_hashes"))
+      .def(
           "read_remote",
           [](tpu_raiden::kv_cache::KVCacheStoreWrapper& self,
              const std::vector<nb::bytes>& block_hashes,

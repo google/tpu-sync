@@ -1047,6 +1047,46 @@ class KVCacheStoreHostResidentOnlyLookupTest(absltest.TestCase):
       results = list(executor.map(_run_lookups, range(4)))
     self.assertEqual(results, [True] * 4)
 
+  def test_evict_unpinned_host_blocks_and_fires_callback(self):
+    store = self._make_store()
+    evicted_batches = []
+    store.set_eviction_callback(
+        lambda batch: evicted_batches.append(list(batch))
+    )
+
+    h_unpinned = b"evict_unpinned"
+    h_pinned = b"evict_pinned"
+    slices = [
+        kv_cache_store.RaidenBlockId(
+            store.raiden_id, 0, kv_cache_store.BlockStatus.HOST
+        ),
+        kv_cache_store.RaidenBlockId(
+            store.raiden_id, 1, kv_cache_store.BlockStatus.HOST
+        ),
+    ]
+    self.assertTrue(store.insert([h_unpinned, h_pinned], slices, True))
+    store.release([h_unpinned])
+
+    # Only the unpinned host-resident block is evicted; pinned and missing
+    # hashes are left untouched.
+    evicted_count = store.evict([h_unpinned, h_pinned, b"missing_blk"])
+    self.assertEqual(evicted_count, 1)
+    self.assertEqual(evicted_batches, [[h_unpinned]])
+
+    remaining = store.lookup(
+        [h_unpinned, h_pinned],
+        enable_global=False,
+        pin_found=False,
+        host_resident_only=True,
+        mode=kv_cache_store.LookupMatchMode.SUBSET,
+    )
+    self.assertEqual([h for h, _ in remaining], [h_pinned])
+
+    # Releasing the pinned block allows subsequent eviction.
+    store.release([h_pinned])
+    self.assertEqual(store.evict([h_pinned]), 1)
+    self.assertEqual(evicted_batches, [[h_unpinned], [h_pinned]])
+
 
 if __name__ == "__main__":
   absltest.main()

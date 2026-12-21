@@ -300,6 +300,17 @@ class KVCacheStore {
   // check is performed here.
   void Release(const std::vector<std::string>& block_hashes);
 
+  // Evicts unpinned host blocks by their logical block hashes.
+  //
+  // Checks if the blocks exist in the cache, are unpinned, and are in HOST or
+  // HOST_AND_HBM status, then erases them from the cache, releases their host
+  // blocks via RaidenController, unregisters them from GlobalRegistry, and
+  // synchronously invokes any registered eviction callback before returning.
+  //
+  // Input: `block_hashes` - list of block hashes to evict.
+  // Output: Number of successfully evicted host blocks.
+  size_t Evict(const std::vector<std::string>& block_hashes);
+
   // Saves blocks asynchronously; results come back through PollSaveStatus().
   // Without `dst_raiden_id`: local save, device HBM to host DRAM (blocks must
   // be HBM-resident; one already on host is refused). With it: remote save,
@@ -573,17 +584,6 @@ class KVCacheStore {
   // without holding any backend lock. No-op if there is no primary backend,
   // or if the backend has no controller.
   void RecordHostPoolMetrics() const;
-
-  // Evicts host blocks by their logical block hashes.
-  //
-  // Checks if the blocks exist in the cache and are in HOST or HOST_AND_HBM
-  // status and erases them from the cache.
-  // Releases the host blocks via RaidenController and unregisters them from
-  // GlobalRegistry.
-  //
-  // Input: `block_hashes` - list of block hashes to evict.
-  // Output: Number of successfully evicted host blocks.
-  size_t Evict(const std::vector<std::string>& block_hashes);
 
   // Starts (if needed) the peer-facing store server, computes
   // store_server_address_, and publishes it to the global registry.

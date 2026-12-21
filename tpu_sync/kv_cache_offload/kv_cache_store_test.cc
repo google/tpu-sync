@@ -337,6 +337,14 @@ TEST(KVCacheStoreTest, SetEvictionCallbackInvokedOnDirectEvict) {
   EXPECT_THAT(evicted_seen, ::testing::ElementsAre("hash_1", "hash_2"));
 }
 
+TEST(KVCacheStoreTest, EvictOnReshardSidecarWithoutBackendReturnsZero) {
+  absl::StatusOr<std::unique_ptr<KVCacheStore>> sidecar =
+      KVCacheStore::CreateReshardSidecar(/*reshard_port=*/0,
+                                         /*request_registry_ttl_s=*/1.0);
+  ASSERT_TRUE(sidecar.ok()) << sidecar.status();
+  EXPECT_EQ((*sidecar)->Evict({"hash_1"}), 0);
+}
+
 TEST(KVCacheStoreTest, SetEvictionCallbackSkipsPinnedBlocks) {
   KVCacheStore store(2, "", {}, /*num_shards=*/1,
                      /*shard_size_bytes=*/512,

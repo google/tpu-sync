@@ -382,6 +382,21 @@ class KVCacheStore:
     """
     self._impl.release(block_hashes)
 
+  def evict(self, block_hashes: list[bytes]) -> int:
+    """Evicts unpinned host-resident blocks by their block hashes.
+
+    Erases matching unpinned blocks in HOST or HOST_AND_HBM status, releases
+    their host slots, unregisters them from the global registry, and
+    synchronously invokes any registered eviction callback before returning.
+
+    Args:
+      block_hashes: List of block hashes to evict.
+
+    Returns:
+      Number of successfully evicted host blocks.
+    """
+    return int(self._impl.evict(block_hashes))
+
   def save(
       self,
       block_hashes: list[bytes],

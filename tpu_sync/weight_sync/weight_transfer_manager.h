@@ -36,7 +36,6 @@
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/parallel_dispatcher.h"
-#include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 
 namespace tpu_raiden::weight_sync {
@@ -81,15 +80,7 @@ class WeightTransferManager {
   // destroys owned components.
   void Shutdown();
 
-  // Registers an immutable compiled transfer |plan| under |plan_id| in the
-  // manager's TransferPlanCache so remote workers can fetch it via
-  // FetchTransferPlanRequest.
-  // Returns InvalidArgumentError on null/invalid |plan|, AlreadyExistsError if
-  // |plan_id| is already registered, or FailedPreconditionError if shut down.
-  absl::Status RegisterTransferPlan(
-      uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
-
-  // Registers an immutable V2 per-host transfer |host_plan| under |plan_id| in
+  // Registers an immutable per-host transfer |host_plan| under |plan_id| in
   // the manager's TransferPlanCache so remote workers can fetch it via
   // FetchTransferPlanRequest.
   // Returns InvalidArgumentError on invalid |host_plan|, AlreadyExistsError if
@@ -97,7 +88,7 @@ class WeightTransferManager {
   absl::Status RegisterHostTransferPlan(
       uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan);
 
-  // Registers a V2 push transfer plan under |plan_id| from per-host
+  // Registers a logical host transfer plan under |plan_id| from per-host
   // |send_plans| and |recv_plans| (indexed by host_id == h), internally
   // mapping |plan_id| to per-host worker IDs. High-level orchestrators do not
   // need to pass per-host plans directly; a thin planner helper will compile
@@ -109,22 +100,19 @@ class WeightTransferManager {
       std::vector<::tpu_sync::proto::HostTransferPlan> send_plans,
       std::vector<::tpu_sync::proto::HostTransferPlan> recv_plans);
 
-  // Starts transfer |uuid| using |plan_id| from |src| to destination jobs in
-  // |dsts| (using |timeout|, or the client's default timeout when
-  // ZeroDuration).
+  // Starts transfer |uuid| using logical host transfer plan |plan_id|
+  // (registered via RegisterTransferPlan(plan_id, send_plans, recv_plans))
+  // from |src| to destination jobs in |dsts| (using |timeout|, or the client's
+  // default timeout when ZeroDuration).
   //
-  // If |plan_id| was registered as a V2 logical host transfer plan via
-  // RegisterTransferPlan(plan_id, send_plans, recv_plans), dispatches in V2
-  // push mode: arms all destination workers in parallel with push_receive
-  // (using each host's internal receive plan ID), and only once every receiver
-  // succeeds dispatches push_send (with serialized |dsts| and each host's
-  // internal send plan ID) in parallel to all source workers.
+  // Dispatches in push mode: arms all destination workers in parallel with
+  // push_receive (using each host's internal receive plan ID), and only once
+  // every receiver succeeds dispatches push_send (with serialized |dsts| and
+  // each host's internal send plan ID) in parallel to all source workers.
   //
-  // Otherwise dispatches in pull mode: requires |plan_id| to be registered
-  // locally so per-bundle |bundle_controllers| can be assigned across
-  // `src.workers()`, and enqueues StartWeightTransferRequest with pull_send to
-  // all workers in |src| and pull_receive to all workers across |dsts|
-  // concurrently on the dispatcher pool.
+  // Returns NotFoundError if |plan_id| is not registered, or
+  // InvalidArgumentError if |plan_id| was registered only as a single host
+  // plan via RegisterHostTransferPlan().
   tsl::Future<void> StartTransfer(const JobEntity& src,
                                   absl::Span<const JobEntity> dsts,
                                   uint64_t uuid, uint64_t plan_id,
@@ -158,10 +146,6 @@ class WeightTransferManager {
   uint64_t AllocateInternalPlanIdLocked(uint64_t reserved_logical_id)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  absl::StatusOr<absl::flat_hash_map<uint64_t, std::string>>
-  AssignBundleControllers(
-      uint64_t plan_id,
-      absl::Span<const absl::string_view> src_endpoints) const;
   const std::string control_host_;
   const absl_nonnull std::unique_ptr<WeightTransferEngine> engine_;
   ParallelDispatcher dispatcher_;

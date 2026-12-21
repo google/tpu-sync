@@ -19,7 +19,6 @@
 #include <string>
 #include <utility>
 
-#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -31,56 +30,26 @@
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
 
-absl::Status ValidatePlan(
-    uint64_t plan_id, const std::shared_ptr<const CompiledTransferPlan>& plan) {
-  if (plan == nullptr) {
+absl::Status ValidateHostPlan(
+    uint64_t plan_id, const ::tpu_sync::proto::HostTransferPlan& host_plan) {
+  // TODO(raiden-eng): Add full wire-level HostTransferPlan invariant
+  // validation (shared with experimental/weight_sync_v2/reshard) after E2E
+  // bringup.
+  if (!::tpu_sync::proto::PlanRole_IsValid(host_plan.role()) ||
+      host_plan.role() == ::tpu_sync::proto::PLAN_ROLE_UNSPECIFIED) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "TransferPlanCache plan must not be null for plan_id=", plan_id));
+        "TransferPlanCache HostTransferPlan requires a valid non-unspecified "
+        "role for plan_id=",
+        plan_id, ", got role=", static_cast<int>(host_plan.role())));
   }
-  if (plan->plan_id != plan_id) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("TransferPlanCache plan_id mismatch: key=", plan_id,
-                     ", plan.plan_id=", plan->plan_id));
-  }
-  if (plan->host_plan.has_value()) {
-    if (!plan->bundle_specs.empty()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "TransferPlanCache cannot combine host_plan with legacy bundle_specs "
-          "for plan_id=",
-          plan_id));
-    }
-    // TODO(raiden-eng): Add full wire-level HostTransferPlan invariant
-    // validation (shared with experimental/weight_sync_v2/reshard) after E2E
-    // bringup.
-    const ::tpu_sync::proto::HostTransferPlan& host_plan = *plan->host_plan;
-    if (!::tpu_sync::proto::PlanRole_IsValid(host_plan.role()) ||
-        host_plan.role() == ::tpu_sync::proto::PLAN_ROLE_UNSPECIFIED) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "TransferPlanCache HostTransferPlan requires a valid non-unspecified "
-          "role for plan_id=",
-          plan_id, ", got role=", static_cast<int>(host_plan.role())));
-    }
-    if (host_plan.host_id() < 0) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "TransferPlanCache HostTransferPlan requires host_id >= 0 for "
-          "plan_id=",
-          plan_id, ", got host_id=", host_plan.host_id()));
-    }
-    return absl::OkStatus();
-  }
-  absl::flat_hash_set<uint64_t> seen_bundle_ids;
-  seen_bundle_ids.reserve(plan->bundle_specs.size());
-  for (const WeightTransferSpec& spec : plan->bundle_specs) {
-    if (!seen_bundle_ids.insert(spec.bundle_id).second) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("TransferPlanCache duplicate bundle_id=", spec.bundle_id,
-                       " in plan_id=", plan_id));
-    }
+  if (host_plan.host_id() < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "TransferPlanCache HostTransferPlan requires host_id >= 0 for plan_id=",
+        plan_id, ", got host_id=", host_plan.host_id()));
   }
   return absl::OkStatus();
 }
@@ -92,23 +61,19 @@ TransferPlanCache::TransferPlanCache(ControlPipe* control_pipe,
     : control_pipe_(control_pipe),
       transfer_plan_holder_(std::move(transfer_plan_holder)) {}
 
-absl::Status TransferPlanCache::Put(
-    uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan) {
-  ABSL_RETURN_IF_ERROR(ValidatePlan(plan_id, plan));
+absl::Status TransferPlanCache::PutHostPlan(
+    uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
+  ABSL_RETURN_IF_ERROR(ValidateHostPlan(plan_id, host_plan));
+  auto plan = std::make_shared<CompiledTransferPlan>(CompiledTransferPlan{
+      .plan_id = plan_id,
+      .host_plan = std::move(host_plan),
+  });
   absl::MutexLock lock(mu_);
   if (!plans_.try_emplace(plan_id, std::move(plan)).second) {
     return absl::AlreadyExistsError(
         absl::StrCat("TransferPlanCache already contains plan_id=", plan_id));
   }
   return absl::OkStatus();
-}
-
-absl::Status TransferPlanCache::PutHostPlan(
-    uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->host_plan = std::move(host_plan);
-  return Put(plan_id, std::move(plan));
 }
 
 absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>
@@ -145,28 +110,20 @@ TransferPlanCache::GetOrCompute(uint64_t plan_id, absl::Duration timeout) {
       ::tpu_sync::proto::FetchTransferPlanResponse resp,
       control_pipe_->client()->Call(transfer_plan_holder_, req, timeout));
 
-  if (!resp.bundle_specs().empty() && resp.has_host_plan()) {
+  if (resp.plan_id() != plan_id) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("TransferPlanCache plan_id mismatch: key=", plan_id,
+                     ", plan.plan_id=", resp.plan_id()));
+  }
+  if (!resp.has_host_plan()) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "FetchTransferPlanResponse cannot set both bundle_specs and host_plan "
-        "for plan_id=",
-        plan_id));
+        "FetchTransferPlanResponse missing host_plan for plan_id=", plan_id));
   }
-
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = resp.plan_id();
-  if (resp.has_host_plan()) {
-    plan->host_plan = std::move(*resp.mutable_host_plan());
-  } else {
-    plan->bundle_specs.reserve(resp.bundle_specs_size());
-    for (::tpu_sync::proto::WeightTransferSpecProto& spec_proto :
-         *resp.mutable_bundle_specs()) {
-      plan->bundle_specs.push_back(WeightTransferSpec{
-          .bundle_id = spec_proto.bundle_id(),
-          .request = std::move(*spec_proto.mutable_request()),
-      });
-    }
-  }
-  ABSL_RETURN_IF_ERROR(ValidatePlan(plan_id, plan));
+  ABSL_RETURN_IF_ERROR(ValidateHostPlan(plan_id, resp.host_plan()));
+  auto plan = std::make_shared<CompiledTransferPlan>(CompiledTransferPlan{
+      .plan_id = resp.plan_id(),
+      .host_plan = std::move(*resp.mutable_host_plan()),
+  });
   absl::MutexLock lock(mu_);
   auto [it, inserted] = plans_.try_emplace(plan_id, std::move(plan));
   return it->second;

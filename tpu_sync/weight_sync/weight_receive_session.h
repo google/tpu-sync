@@ -21,7 +21,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -36,7 +35,6 @@
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -46,37 +44,22 @@ struct WeightReceiveSessionOptions {
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
   // Required for pull receive: non-owning |control_pipe| (must outlive the
   // session) whose client queries each bundle's control server via
-  // GetAvailablePeersRequest and publishes |publish_peer_endpoint| via
-  // PublishBundlesRequest as each bundle completes. Every bundle in the session
-  // must have a non-empty entry in |bundle_controllers|; different bundles may
-  // share the same control server endpoint.
+  // GetAvailablePeersRequest. Every bundle in the session must have a non-empty
+  // entry in |bundle_controllers|; different bundles may share the same control
+  // server endpoint.
   ControlPipe* control_pipe = nullptr;
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
-  std::string publish_peer_endpoint;
 };
 
 // Base class for whole-model weight receive sessions implementing
-// TransferSession from per-bundle WeightTransferSpec entries (host-buffer
-// transfer only; H2D is handled externally). Incoming pushes and data are
-// admitted only after Start(). Thread-safe.
+// TransferSession (host-buffer transfer only; H2D is handled externally).
+// Incoming pushes and data are admitted only after Start(). Thread-safe.
 class WeightReceiveSession : public ::tpu_raiden::TransferSession {
  public:
   using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
       uint64_t buffer_id, uint32_t shard_id)>;
   using OnLayerReceivedCallback =
       std::function<absl::Status(uint64_t layer_idx)>;
-
-  // Creates an active pull-based receive session from |specs| using non-owning
-  // |client| (must be non-null and outlive the session) and
-  // |host_buffer_provider| to resolve destination host buffers for each
-  // (buffer_id, dst_shard_idx). |specs| must be non-empty, share a single
-  // non-negative uuid, have unique bundle_ids, and map disjoint buffer_id
-  // values across bundles.
-  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-  CreatePullReceiveSession(GrpcTransportClient* client,
-                           const std::vector<WeightTransferSpec>& specs,
-                           HostBufferProvider host_buffer_provider,
-                           WeightReceiveSessionOptions options = {});
 
   // Creates a passive push-based receive session from a V1 StartTransferRequest
   // (used by WeightSynchronizerBase::PrepareVersionedReceive), tracking
@@ -86,17 +69,6 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   // manager.
   static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
   CreatePushReceiveSession(const ::tpu_sync::rpc::StartTransferRequest& request,
-                           WeightReceiveSessionOptions options = {});
-
-  // Creates a passive push-based receive session from |specs|, tracking
-  // expected chunk batches per buffer from |expected_layer_chunk_counts()|.
-  // |specs| must be non-empty, share a single non-negative uuid, have unique
-  // bundle_ids, and map disjoint buffer_id values across bundles. Admits
-  // incoming pushes and data only after Start(); Start() takes only
-  // session-internal leaf locks and neither blocks nor calls back into the
-  // manager.
-  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-  CreatePushReceiveSession(const std::vector<WeightTransferSpec>& specs,
                            WeightReceiveSessionOptions options = {});
 
   // Creates a passive push-based receive session from a V2 |host_plan|
@@ -135,12 +107,10 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
  protected:
   using BufferCountsPerBundle =
       absl::flat_hash_map<uint64_t, absl::flat_hash_map<uint64_t, size_t>>;
-  using OnBundleCompletedCallback = std::function<void(uint64_t bundle_id)>;
 
   WeightReceiveSession(uint64_t uuid, BufferCountsPerBundle expected_per_bundle,
                        std::chrono::steady_clock::time_point deadline,
-                       OnLayerReceivedCallback on_layer_received = nullptr,
-                       OnBundleCompletedCallback on_bundle_completed = nullptr);
+                       OnLayerReceivedCallback on_layer_received = nullptr);
 
   // Marks the session as started; returns FailedPreconditionError if already
   // started, draining, or done. When |complete_immediately| is true, also marks
@@ -160,7 +130,6 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   const uint64_t uuid_;
   const std::chrono::steady_clock::time_point deadline_;
   OnLayerReceivedCallback on_layer_received_;
-  OnBundleCompletedCallback on_bundle_completed_;
 
   mutable absl::Mutex mu_;
   bool started_ ABSL_GUARDED_BY(mu_) = false;

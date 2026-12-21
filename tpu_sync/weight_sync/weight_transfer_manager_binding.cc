@@ -35,9 +35,7 @@
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
-#include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_manager.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace nb = ::nanobind;
 
@@ -89,33 +87,23 @@ absl::StatusOr<WeightTransferManager::Options> BuildOptions(
   return options;
 }
 
-absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>>
-ParseCompiledTransferPlan(absl::string_view serialized_plan) {
+absl::StatusOr<::tpu_sync::proto::HostTransferPlan> ParseSingleHostTransferPlan(
+    uint64_t plan_id, absl::string_view serialized_plan) {
   ::tpu_sync::proto::FetchTransferPlanResponse proto;
   if (!proto.ParseFromString(serialized_plan)) {
     return absl::InvalidArgumentError(
         "Failed to parse serialized FetchTransferPlanResponse bytes");
   }
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = proto.plan_id();
-  if (proto.has_host_plan()) {
-    if (!proto.bundle_specs().empty()) {
-      return absl::InvalidArgumentError(
-          "FetchTransferPlanResponse cannot set both host_plan and "
-          "bundle_specs");
-    }
-    plan->host_plan = std::move(*proto.mutable_host_plan());
-    return plan;
+  if (proto.plan_id() != plan_id) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "FetchTransferPlanResponse plan_id mismatch: key=", plan_id,
+        ", plan.plan_id=", proto.plan_id()));
   }
-  plan->bundle_specs.reserve(proto.bundle_specs_size());
-  for (::tpu_sync::proto::WeightTransferSpecProto& spec_proto :
-       *proto.mutable_bundle_specs()) {
-    plan->bundle_specs.push_back(WeightTransferSpec{
-        .bundle_id = spec_proto.bundle_id(),
-        .request = std::move(*spec_proto.mutable_request()),
-    });
+  if (!proto.has_host_plan()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "FetchTransferPlanResponse missing host_plan for plan_id=", plan_id));
   }
-  return plan;
+  return std::move(*proto.mutable_host_plan());
 }
 
 nb::object RequireNonStringIterable(nb::object obj, absl::string_view field) {
@@ -227,9 +215,10 @@ NB_MODULE(_weight_transfer_manager, m) {
             absl::string_view payload(serialized_plan.c_str(),
                                       serialized_plan.size());
             nb::gil_scoped_release release;
-            std::shared_ptr<const CompiledTransferPlan> plan =
-                ValueOrThrow(ParseCompiledTransferPlan(payload));
-            ThrowIfError(self.RegisterTransferPlan(plan_id, std::move(plan)));
+            ::tpu_sync::proto::HostTransferPlan host_plan =
+                ValueOrThrow(ParseSingleHostTransferPlan(plan_id, payload));
+            ThrowIfError(
+                self.RegisterHostTransferPlan(plan_id, std::move(host_plan)));
           },
           nb::arg("plan_id"), nb::arg("serialized_plan"))
       .def(

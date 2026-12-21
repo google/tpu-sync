@@ -21,7 +21,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -37,7 +36,6 @@
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -57,40 +55,29 @@ struct WeightSendSessionOptions {
   int max_concurrency = 0;
   // Optional pull-send publishing configuration: non-owning |control_pipe|
   // (must outlive the session) whose client publishes |publish_peer_endpoint|
-  // via PublishBundlesRequest in PullSendSession::Start(). When
-  // |bundle_controllers| is non-empty, every bundle in |specs| must have a
-  // non-empty entry in |bundle_controllers|, and both |control_pipe| and
+  // via PublishBundlesRequest in Start(). When |bundle_controllers| is
+  // non-empty, every active bundle in |host_plan| must have a non-empty entry
+  // in |bundle_controllers|, and both |control_pipe| and
   // |publish_peer_endpoint| must be set.
   ControlPipe* control_pipe = nullptr;
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
   std::string publish_peer_endpoint;
-  // Optional upper bound on the PublishBundles phase in PullSendSession::Start
-  // (further capped by |deadline| and a finite internal maximum).
+  // Optional upper bound on the PublishBundles phase in Start() (further capped
+  // by |deadline| and a finite internal maximum).
   std::chrono::steady_clock::time_point publish_deadline =
       std::chrono::steady_clock::time_point::max();
 };
 
 // Base class for whole-model weight send sessions implementing TransferSession
-// from per-bundle WeightTransferSpec entries (host-buffer transfer only; D2H
-// is handled externally). Thread-safe.
+// from a HostTransferPlan (host-buffer transfer only; D2H is handled
+// externally). Thread-safe.
 class WeightSendSession : public ::tpu_raiden::TransferSession {
  public:
   using ConstHostBufferProvider =
       std::function<absl::StatusOr<absl::Span<const uint8_t>>(
           uint64_t buffer_id, uint32_t shard_id)>;
 
-  // Creates an active push-based send session from |specs| using non-owning
-  // |client| (which must outlive the session) and |host_buffer_provider| to
-  // resolve source host buffers for each (buffer_id, src_shard_idx). |specs|
-  // must be non-empty, share a single non-negative uuid, have unique
-  // bundle_ids, and map disjoint buffer_id values across bundles.
-  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-  CreatePushSendSession(GrpcTransportClient* client,
-                        const std::vector<WeightTransferSpec>& specs,
-                        ConstHostBufferProvider host_buffer_provider,
-                        WeightSendSessionOptions options = {});
-
-  // Creates an active push-based send session from a V2 |host_plan|
+  // Creates an active push-based send session from a |host_plan|
   // (PLAN_ROLE_SEND), streaming N-D CopyDescriptors lazily across
   // |dst_jobs| via |client|. CopyOps whose src_host != host_plan->host_id() are
   // dropped. |bundle_ids| optionally restricts execution to a subset of bundles
@@ -103,16 +90,6 @@ class WeightSendSession : public ::tpu_raiden::TransferSession {
       absl::Span<const ::tpu_sync::proto::JobEntityProto> dst_jobs,
       ConstHostBufferProvider host_buffer_provider,
       WeightSendSessionOptions options = {});
-
-  // Creates a passive pull-based send session from |specs| using
-  // |host_buffer_provider| to resolve source host buffers for each
-  // (buffer_id, src_shard_idx). |specs| must be non-empty, share a single
-  // non-negative uuid, have unique bundle_ids, and map disjoint buffer_id
-  // values across bundles.
-  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-  CreatePullSendSession(const std::vector<WeightTransferSpec>& specs,
-                        ConstHostBufferProvider host_buffer_provider,
-                        WeightSendSessionOptions options = {});
 
   ~WeightSendSession() override = default;
 

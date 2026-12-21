@@ -39,7 +39,6 @@
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -65,8 +64,9 @@ struct WeightTransferSessionOptions {
   // Receive-only (kPushReceive, kPullReceive).
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
   // Pull-mode (kPullSend, kPullReceive): per-bundle control server endpoints
-  // queried/published via the manager's ControlPipe, plus local data-plane
-  // endpoint ("host:port") published via PublishBundlesRequest.
+  // queried/published via the manager's ControlPipe, plus (for kPullSend) the
+  // local data-plane endpoint ("host:port") published via
+  // PublishBundlesRequest.
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
   std::string publish_peer_endpoint;
   std::chrono::steady_clock::time_point publish_deadline =
@@ -74,11 +74,11 @@ struct WeightTransferSessionOptions {
 };
 
 // Manages weight transfer sessions keyed by caller-provided session_id, while
-// transfer uuid (from WeightTransferSpec) identifies the overall transfer
-// across hops. Enforces at most one ongoing transfer (active_transfer_uuid_)
-// and at most one active receive session within it (to avoid host staging
-// buffer collisions), while allowing multiple concurrent send sessions for the
-// same transfer (supporting weight relay). Thread-safe.
+// transfer uuid identifies the overall transfer across hops. Enforces at most
+// one ongoing transfer (active_transfer_uuid_) and at most one active receive
+// session within it (to avoid host staging buffer collisions), while allowing
+// multiple concurrent send sessions for the same transfer (supporting weight
+// relay). Thread-safe.
 class WeightTransferSessionManager {
  public:
   using HostBufferProvider = std::function<absl::StatusOr<absl::Span<uint8_t>>(
@@ -100,12 +100,7 @@ class WeightTransferSessionManager {
   WeightTransferSessionManager& operator=(const WeightTransferSessionManager&) =
       delete;
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> CreateSession(
-      uint64_t session_id, WeightTransferSessionType type,
-      const std::vector<WeightTransferSpec>& specs,
-      WeightTransferSessionOptions options = {});
-
-  // Creates and registers a session executing a V2 |host_plan| for transfer
+  // Creates and registers a session executing a |host_plan| for transfer
   // |uuid|. Supports kPushSend and kPushReceive; pull modes return
   // UnimplementedError.
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> CreateSession(

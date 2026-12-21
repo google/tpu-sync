@@ -77,9 +77,9 @@ TEST(TransferPlanCacheTest, PutHostPlanStoresAndGetsWithoutEviction) {
   TF_ASSERT_OK_AND_ASSIGN(auto got_send1, cache.Get(72));
   TF_ASSERT_OK_AND_ASSIGN(auto got_recv0, cache.Get(73));
   EXPECT_EQ(got_send0->plan_id, 71u);
-  EXPECT_EQ(got_send0->host_plan->tensors(0).tensor_index(), 10);
-  EXPECT_EQ(got_send1->host_plan->tensors(0).tensor_index(), 11);
-  EXPECT_EQ(got_recv0->host_plan->tensors(0).tensor_index(), 12);
+  EXPECT_EQ(got_send0->host_plan.tensors(0).tensor_index(), 10);
+  EXPECT_EQ(got_send1->host_plan.tensors(0).tensor_index(), 11);
+  EXPECT_EQ(got_recv0->host_plan.tensors(0).tensor_index(), 12);
 
   // Duplicate plan_id fails with AlreadyExists and preserves original entry.
   EXPECT_THAT(
@@ -192,8 +192,8 @@ TEST(TransferPlanCacheTest, GetOrComputeValidatesConfigAndDoesNotCacheErrors) {
   TF_ASSERT_OK_AND_ASSIGN(auto fetched,
                        cache.GetOrCompute(9, absl::ZeroDuration()));
   EXPECT_EQ(fetched->plan_id, 9u);
-  EXPECT_EQ(fetched->host_plan->role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
-  EXPECT_EQ(fetched->host_plan->tensors(0).tensor_index(), 7);
+  EXPECT_EQ(fetched->host_plan.role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
+  EXPECT_EQ(fetched->host_plan.tensors(0).tensor_index(), 7);
   EXPECT_EQ(attempt, 4);
   EXPECT_THAT(cache.GetOrCompute(9, absl::ZeroDuration()),
               IsOkAndHolds(fetched));
@@ -239,6 +239,10 @@ TEST(TransferPlanCacheTest,
                   MakeV2HostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, -1, 0);
               return resp;
             }
+            if (req.plan_id() == 204) {
+              // Invalid: missing host_plan.
+              return resp;
+            }
             return absl::NotFoundError("unknown plan_id");
           });
   TF_ASSERT_OK_AND_ASSIGN(int port, pipe->server()->Start(0));
@@ -263,7 +267,7 @@ TEST(TransferPlanCacheTest,
   ABSL_ASSERT_OK(results[0]);
   const std::shared_ptr<const CompiledTransferPlan>& plan_100 = *results[0];
   EXPECT_EQ(plan_100->plan_id, 100u);
-  EXPECT_EQ(plan_100->host_plan->tensors(0).tensor_index(), 10);
+  EXPECT_EQ(plan_100->host_plan.tensors(0).tensor_index(), 10);
   for (int i = 1; i < kNumThreads; ++i) {
     EXPECT_THAT(results[i], IsOkAndHolds(plan_100));
   }
@@ -275,8 +279,8 @@ TEST(TransferPlanCacheTest,
   // Distinct plan_id fetches independently.
   TF_ASSERT_OK_AND_ASSIGN(auto plan_101,
                        cache.GetOrCompute(101, absl::ZeroDuration()));
-  EXPECT_EQ(plan_101->host_plan->role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
-  EXPECT_EQ(plan_101->host_plan->tensors(0).tensor_index(), 20);
+  EXPECT_EQ(plan_101->host_plan.role(), ::tpu_sync::proto::PLAN_ROLE_RECV);
+  EXPECT_EQ(plan_101->host_plan.tensors(0).tensor_index(), 20);
 
   // Invalid responses fail and are not cached.
   EXPECT_THAT(cache.GetOrCompute(202, absl::ZeroDuration()),
@@ -287,6 +291,11 @@ TEST(TransferPlanCacheTest,
       cache.GetOrCompute(203, absl::ZeroDuration()),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("host_id >= 0")));
   EXPECT_THAT(cache.Get(203), StatusIs(absl::StatusCode::kNotFound));
+
+  EXPECT_THAT(
+      cache.GetOrCompute(204, absl::ZeroDuration()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("host_plan")));
+  EXPECT_THAT(cache.Get(204), StatusIs(absl::StatusCode::kNotFound));
 
   pipe->server()->Stop();
 }

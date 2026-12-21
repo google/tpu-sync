@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,13 +28,11 @@
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
@@ -47,10 +44,8 @@
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
 #include "tpu_sync/weight_sync/parallel_dispatcher.h"
-#include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -254,72 +249,6 @@ ValidateAndBuildPushDstJobs(uint64_t plan_id, const JobEntity& src,
   return dst_job_protos;
 }
 
-std::vector<uint64_t> ExtractSortedPlanBundleIds(
-    const CompiledTransferPlan& plan) {
-  std::vector<uint64_t> bundle_ids;
-  if (plan.is_v2()) {
-    bundle_ids.reserve(plan.host_plan->bundles_size());
-    for (const ::tpu_sync::proto::TransferBundle& bundle :
-         plan.host_plan->bundles()) {
-      bundle_ids.push_back(bundle.bundle_id());
-    }
-  } else {
-    bundle_ids.reserve(plan.bundle_specs.size());
-    for (const WeightTransferSpec& spec : plan.bundle_specs) {
-      bundle_ids.push_back(spec.bundle_id);
-    }
-  }
-  std::sort(bundle_ids.begin(), bundle_ids.end());
-  bundle_ids.erase(std::unique(bundle_ids.begin(), bundle_ids.end()),
-                   bundle_ids.end());
-  return bundle_ids;
-}
-
-std::string FormatBundleControllerAssignment(
-    const absl::flat_hash_map<uint64_t, std::string>& bundle_controllers,
-    size_t& num_controllers) {
-  std::map<absl::string_view, std::vector<uint64_t>> by_controller;
-  for (const auto& [bundle_id, endpoint] : bundle_controllers) {
-    by_controller[endpoint].push_back(bundle_id);
-  }
-  for (auto& [unused, ids] : by_controller) {
-    std::sort(ids.begin(), ids.end());
-  }
-  num_controllers = by_controller.size();
-  return absl::StrJoin(
-      by_controller, ", ", [](std::string* out, const auto& entry) {
-        absl::StrAppend(out, entry.first, "=[",
-                        absl::StrJoin(entry.second, ", "), "]");
-      });
-}
-
-void EnqueueStartTransferRequests(
-    ParallelDispatcher& dispatcher, ControlPipeClient* absl_nonnull client,
-    absl::Span<const absl::string_view> endpoints, uint64_t uuid,
-    uint64_t plan_id, bool is_pull_send,
-    const absl::flat_hash_map<uint64_t, std::string>& bundle_controllers,
-    absl::Time deadline, std::vector<tsl::Future<void>>& futures) {
-  ::tpu_sync::proto::StartWeightTransferRequest base_req;
-  base_req.set_uuid(uuid);
-  base_req.set_plan_id(plan_id);
-  if (is_pull_send) {
-    auto* pull_send = base_req.mutable_pull_send();
-    for (const auto& [bundle_id, endpoint] : bundle_controllers) {
-      (*pull_send->mutable_bundle_controllers())[bundle_id] = endpoint;
-    }
-  } else {
-    auto* pull_receive = base_req.mutable_pull_receive();
-    for (const auto& [bundle_id, endpoint] : bundle_controllers) {
-      (*pull_receive->mutable_bundle_controllers())[bundle_id] = endpoint;
-    }
-  }
-  EnqueueWorkerRequests(
-      dispatcher, client, endpoints, base_req,
-      absl::StrCat("StartTransfer (",
-                   is_pull_send ? "PULL_SEND" : "PULL_RECEIVE", ")"),
-      uuid, deadline, futures);
-}
-
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<WeightTransferManager>>
@@ -345,35 +274,6 @@ WeightTransferManager::WeightTransferManager(
     : control_host_(std::move(control_host)),
       engine_(std::move(engine)),
       dispatcher_(kMaxFanOutConcurrency) {}
-
-absl::StatusOr<absl::flat_hash_map<uint64_t, std::string>>
-WeightTransferManager::AssignBundleControllers(
-    uint64_t plan_id, absl::Span<const absl::string_view> src_endpoints) const {
-  if (src_endpoints.empty()) {
-    return absl::InvalidArgumentError(
-        "StartTransfer requires at least one source worker control endpoint "
-        "to assign per-bundle controllers");
-  }
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<const CompiledTransferPlan> plan,
-                        engine_->GetRegisteredPlan(plan_id));
-  if (plan == nullptr) {
-    return absl::NotFoundError(
-        absl::StrCat("Transfer plan ", plan_id, " is not registered"));
-  }
-  const std::vector<uint64_t> bundle_ids = ExtractSortedPlanBundleIds(*plan);
-  if (bundle_ids.empty()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Transfer plan ", plan_id,
-                     " has no bundles to assign per-bundle controllers for"));
-  }
-  absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
-  bundle_controllers.reserve(bundle_ids.size());
-  for (size_t i = 0; i < bundle_ids.size(); ++i) {
-    bundle_controllers.emplace(
-        bundle_ids[i], std::string(src_endpoints[i % src_endpoints.size()]));
-  }
-  return bundle_controllers;
-}
 
 WeightTransferManager::~WeightTransferManager() { Shutdown(); }
 
@@ -409,23 +309,6 @@ uint64_t WeightTransferManager::AllocateInternalPlanIdLocked(
     ++next_internal_plan_id_;
   }
   return next_internal_plan_id_++;
-}
-
-absl::Status WeightTransferManager::RegisterTransferPlan(
-    uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan) {
-  absl::MutexLock lock(mu_);
-  if (stopped_) {
-    return absl::FailedPreconditionError(
-        "WeightTransferManager has been shut down");
-  }
-  if (logical_host_plans_.contains(plan_id)) {
-    return absl::AlreadyExistsError(
-        absl::StrCat("WeightTransferManager already contains plan_id=",
-                     plan_id));
-  }
-  ABSL_RETURN_IF_ERROR(engine_->RegisterTransferPlan(plan_id, std::move(plan)));
-  registered_plan_ids_.insert(plan_id);
-  return absl::OkStatus();
 }
 
 absl::Status WeightTransferManager::RegisterHostTransferPlan(
@@ -498,6 +381,7 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
   }
 
   std::optional<LogicalHostTransferPlan> logical_plan;
+  bool is_single_host_plan = false;
   {
     absl::MutexLock lock(mu_);
     if (stopped_) {
@@ -511,6 +395,8 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
     if (auto it = logical_host_plans_.find(plan_id);
         it != logical_host_plans_.end()) {
       logical_plan = it->second;
+    } else {
+      is_single_host_plan = registered_plan_ids_.contains(plan_id);
     }
   }
 
@@ -525,33 +411,14 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
                                   : absl::InfiniteFuture();
 
   if (!logical_plan.has_value()) {
-    const std::vector<absl::string_view> src_endpoints =
-        CollectWorkerEndpoints(absl::MakeConstSpan(&src, 1));
-    const std::vector<absl::string_view> dst_endpoints =
-        CollectWorkerEndpoints(dsts);
-
-    absl::StatusOr<absl::flat_hash_map<uint64_t, std::string>>
-        bundle_controllers = AssignBundleControllers(plan_id, src_endpoints);
-    if (!bundle_controllers.ok()) {
-      return tsl::Future<void>(std::move(bundle_controllers).status());
+    if (is_single_host_plan) {
+      return tsl::Future<void>(absl::InvalidArgumentError(absl::StrCat(
+          "StartTransfer requires a logical host transfer plan registered "
+          "with send_plans and recv_plans for plan_id=",
+          plan_id)));
     }
-    size_t num_controllers = 0;
-    const std::string assignment_summary =
-        FormatBundleControllerAssignment(*bundle_controllers, num_controllers);
-    LOG(INFO) << "WeightTransferManager::StartTransfer (pull, uuid=" << uuid
-              << ", plan_id=" << plan_id << "): assigned "
-              << bundle_controllers->size() << " bundle(s) across "
-              << num_controllers << " controller(s): " << assignment_summary;
-
-    std::vector<tsl::Future<void>> futures;
-    futures.reserve(src_endpoints.size() + dst_endpoints.size());
-    EnqueueStartTransferRequests(dispatcher_, client, src_endpoints, uuid,
-                                 plan_id, /*is_pull_send=*/true,
-                                 *bundle_controllers, deadline, futures);
-    EnqueueStartTransferRequests(dispatcher_, client, dst_endpoints, uuid,
-                                 plan_id, /*is_pull_send=*/false,
-                                 *bundle_controllers, deadline, futures);
-    return tsl::JoinFutures(futures);
+    return tsl::Future<void>(absl::NotFoundError(
+        absl::StrCat("Transfer plan ", plan_id, " is not registered")));
   }
 
   absl::StatusOr<std::vector<::tpu_sync::proto::JobEntityProto>>

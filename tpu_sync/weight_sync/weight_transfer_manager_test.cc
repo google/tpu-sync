@@ -616,6 +616,20 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("data_endpoint")));
 
+  // Single-host plans registered via RegisterHostTransferPlan cannot be
+  // dispatched via StartTransfer; unregistered plan IDs fail with NotFound.
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/10,
+                                  /*plan_id=*/1, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("logical host transfer plan")));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/10,
+                                  /*plan_id=*/999, absl::Seconds(1))
+                  .Await(),
+              StatusIs(absl::StatusCode::kNotFound));
+
   // Shutdown is idempotent and rejects subsequent operations.
   manager->Shutdown();
   manager->Shutdown();
@@ -773,120 +787,6 @@ TEST_P(WeightTransferManagerControlPipeTest,
   sender->Shutdown();
   receiver->Shutdown();
   orchestrator->Shutdown();
-}
-
-TEST_P(WeightTransferManagerControlPipeTest,
-       StartTransferDispatchesPullSendAndPullReceiveInParallel) {
-  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<WeightTransferManager> manager,
-      WeightTransferManager::Create(
-          WeightTransferManager::Options{.control_pipe_config = ctrl_config}));
-  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
-  const std::string expected_ctrl = LocalAddress(port);
-  ASSERT_EQ(manager->controller_address(), expected_ctrl);
-
-  // All 2 source workers must enter Phase 1 concurrently, and all 4 destination
-  // workers across 2 destination jobs must enter Phase 2 concurrently.
-  TimedBarrier src_barrier(2);
-  TimedBarrier dst_barrier(4);
-  auto src_handler =
-      [&](const ::tpu_sync::proto::StartWeightTransferRequest& /*req*/)
-      -> absl::Status {
-    if (!src_barrier.ArriveAndWait(absl::Seconds(5))) {
-      return absl::DeadlineExceededError(
-          "Source workers were not dispatched concurrently");
-    }
-    return absl::OkStatus();
-  };
-  auto dst_handler =
-      [&](const ::tpu_sync::proto::StartWeightTransferRequest& /*req*/)
-      -> absl::Status {
-    if (!dst_barrier.ArriveAndWait(absl::Seconds(5))) {
-      return absl::DeadlineExceededError(
-          "Destination workers were not dispatched concurrently");
-    }
-    return absl::OkStatus();
-  };
-
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w0,
-                       MockWorkerServer::Create(ctrl_config, src_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w1,
-                       MockWorkerServer::Create(ctrl_config, src_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w0,
-                       MockWorkerServer::Create(ctrl_config, dst_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w1,
-                       MockWorkerServer::Create(ctrl_config, dst_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w0,
-                       MockWorkerServer::Create(ctrl_config, dst_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w1,
-                       MockWorkerServer::Create(ctrl_config, dst_handler));
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      JobEntity src_job,
-      JobEntity::Create(
-          "trainer-0",
-          {
-              JobEntity::Worker{.control_endpoint = src_w0->endpoint()},
-              JobEntity::Worker{.control_endpoint = src_w1->endpoint()},
-          }));
-  TF_ASSERT_OK_AND_ASSIGN(
-      JobEntity dst_job_0,
-      JobEntity::Create(
-          "sampler-0",
-          {
-              JobEntity::Worker{.control_endpoint = dst0_w0->endpoint()},
-              JobEntity::Worker{.control_endpoint = dst0_w1->endpoint()},
-          }));
-  TF_ASSERT_OK_AND_ASSIGN(
-      JobEntity dst_job_1,
-      JobEntity::Create(
-          "sampler-1",
-          {
-              JobEntity::Worker{.control_endpoint = dst1_w0->endpoint()},
-              JobEntity::Worker{.control_endpoint = dst1_w1->endpoint()},
-          }));
-
-  ::tpu_sync::proto::HostTransferPlan single_plan =
-      MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0);
-  auto* b0 = single_plan.add_bundles();
-  b0->set_bundle_id(0);
-  b0->add_tensor_indices(0);
-  auto* b1 = single_plan.add_bundles();
-  b1->set_bundle_id(1);
-  b1->add_tensor_indices(0);
-
-  constexpr uint64_t kUuid = 42;
-  constexpr uint64_t kPlanId = 99;
-  ABSL_ASSERT_OK(
-      manager->RegisterHostTransferPlan(kPlanId, std::move(single_plan)));
-  tsl::Future<void> future = manager->StartTransfer(
-      src_job, {dst_job_0, dst_job_1}, kUuid, kPlanId, absl::Seconds(10));
-  ABSL_ASSERT_OK(future.Await());
-
-  for (const MockWorkerServer* src_worker : {src_w0.get(), src_w1.get()}) {
-    const auto reqs = src_worker->requests();
-    ASSERT_EQ(reqs.size(), 1);
-    EXPECT_EQ(reqs[0].uuid(), kUuid);
-    ASSERT_TRUE(reqs[0].has_pull_send());
-    EXPECT_THAT(reqs[0].pull_send().bundle_controllers(),
-                UnorderedElementsAre(::testing::Pair(0, src_w0->endpoint()),
-                                     ::testing::Pair(1, src_w1->endpoint())));
-    EXPECT_GT(reqs[0].timeout_ms(), 0);
-  }
-  for (const MockWorkerServer* dst_worker :
-       {dst0_w0.get(), dst0_w1.get(), dst1_w0.get(), dst1_w1.get()}) {
-    const auto reqs = dst_worker->requests();
-    ASSERT_EQ(reqs.size(), 1);
-    EXPECT_EQ(reqs[0].uuid(), kUuid);
-    ASSERT_TRUE(reqs[0].has_pull_receive());
-    EXPECT_THAT(reqs[0].pull_receive().bundle_controllers(),
-                UnorderedElementsAre(::testing::Pair(0, src_w0->endpoint()),
-                                     ::testing::Pair(1, src_w1->endpoint())));
-    EXPECT_GT(reqs[0].timeout_ms(), 0);
-  }
-
-  manager->Shutdown();
 }
 
 TEST_P(WeightTransferManagerControlPipeTest,
@@ -1188,7 +1088,6 @@ TEST_P(WeightTransferManagerControlPipeTest,
     TF_ASSERT_OK_AND_ASSIGN(::tpu_sync::proto::FetchTransferPlanResponse resp,
                          fetch(kSendHost0PlanId));
     EXPECT_EQ(resp.plan_id(), kSendHost0PlanId);
-    EXPECT_TRUE(resp.bundle_specs().empty());
     ASSERT_TRUE(resp.has_host_plan());
     EXPECT_EQ(resp.host_plan().role(), ::tpu_sync::proto::PLAN_ROLE_SEND);
     EXPECT_EQ(resp.host_plan().host_id(), 0);
@@ -1671,117 +1570,6 @@ TEST_P(WeightTransferManagerControlPipeTest,
                        HasSubstr(src_fail->endpoint())));
   EXPECT_EQ(dst_ok->requests().size(), 1);
 
-  manager->Shutdown();
-}
-
-TEST_P(WeightTransferManagerControlPipeTest,
-       StartTransferAssignsBundleControllersAcrossSrcWorkers) {
-  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
-
-  auto make_bundled_host_plan = [](absl::Span<const uint64_t> bundle_ids) {
-    ::tpu_sync::proto::HostTransferPlan plan =
-        MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0);
-    for (uint64_t bundle_id : bundle_ids) {
-      auto* b = plan.add_bundles();
-      b->set_bundle_id(bundle_id);
-      b->add_tensor_indices(0);
-    }
-    return plan;
-  };
-
-  auto ok_handler = [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
-    return absl::OkStatus();
-  };
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w0,
-                       MockWorkerServer::Create(ctrl_config, ok_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w1,
-                       MockWorkerServer::Create(ctrl_config, ok_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w2,
-                       MockWorkerServer::Create(ctrl_config, ok_handler));
-  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst_w0,
-                       MockWorkerServer::Create(ctrl_config, ok_handler));
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      JobEntity src_job,
-      JobEntity::Create(
-          "trainer-0",
-          {
-              JobEntity::Worker{.control_endpoint = src_w0->endpoint()},
-              JobEntity::Worker{.control_endpoint = src_w1->endpoint()},
-              JobEntity::Worker{.control_endpoint = src_w2->endpoint()},
-          }));
-  TF_ASSERT_OK_AND_ASSIGN(
-      JobEntity dst_job,
-      JobEntity::Create(
-          "sampler-0",
-          {JobEntity::Worker{.control_endpoint = dst_w0->endpoint()}}));
-
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<WeightTransferManager> manager,
-      WeightTransferManager::Create(WeightTransferManager::Options{
-          .control_pipe_config = ctrl_config,
-      }));
-  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
-  EXPECT_THAT(port, Gt(0));
-  // Register out of order to verify deterministic round-robin on sorted IDs.
-  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
-      500, make_bundled_host_plan({40ULL, 10ULL, 30ULL, 20ULL})));
-  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
-      501, make_bundled_host_plan({1ULL, 2ULL, 3ULL})));
-  // Fewer bundles than source workers: uses one source worker per bundle.
-  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
-      502, make_bundled_host_plan({8ULL, 5ULL})));
-
-  ABSL_ASSERT_OK(manager
-                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/70,
-                                     /*plan_id=*/500, absl::Seconds(5))
-                     .Await());
-  ABSL_ASSERT_OK(manager
-                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/71,
-                                     /*plan_id=*/501, absl::Seconds(5))
-                     .Await());
-  ABSL_ASSERT_OK(manager
-                     ->StartTransfer(src_job, {dst_job}, /*uuid=*/72,
-                                     /*plan_id=*/502, absl::Seconds(5))
-                     .Await());
-  // Unregistered plan is rejected because per-bundle controllers are enforced.
-  EXPECT_THAT(manager
-                  ->StartTransfer(src_job, {dst_job}, /*uuid=*/73,
-                                  /*plan_id=*/999, absl::Seconds(5))
-                  .Await(),
-              StatusIs(absl::StatusCode::kNotFound));
-
-  const auto src_reqs = src_w0->requests();
-  const auto dst_reqs = dst_w0->requests();
-  ASSERT_EQ(src_reqs.size(), 3);
-  ASSERT_EQ(dst_reqs.size(), 3);
-
-  EXPECT_THAT(src_reqs[0].pull_send().bundle_controllers(),
-              UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
-                                   ::testing::Pair(20, src_w1->endpoint()),
-                                   ::testing::Pair(30, src_w2->endpoint()),
-                                   ::testing::Pair(40, src_w0->endpoint())));
-  EXPECT_THAT(dst_reqs[0].pull_receive().bundle_controllers(),
-              UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
-                                   ::testing::Pair(20, src_w1->endpoint()),
-                                   ::testing::Pair(30, src_w2->endpoint()),
-                                   ::testing::Pair(40, src_w0->endpoint())));
-
-  EXPECT_THAT(src_reqs[1].pull_send().bundle_controllers(),
-              UnorderedElementsAre(::testing::Pair(1, src_w0->endpoint()),
-                                   ::testing::Pair(2, src_w1->endpoint()),
-                                   ::testing::Pair(3, src_w2->endpoint())));
-  EXPECT_THAT(dst_reqs[1].pull_receive().bundle_controllers(),
-              UnorderedElementsAre(::testing::Pair(1, src_w0->endpoint()),
-                                   ::testing::Pair(2, src_w1->endpoint()),
-                                   ::testing::Pair(3, src_w2->endpoint())));
-
-  EXPECT_THAT(src_reqs[2].pull_send().bundle_controllers(),
-              UnorderedElementsAre(::testing::Pair(5, src_w0->endpoint()),
-                                   ::testing::Pair(8, src_w1->endpoint())));
-  EXPECT_THAT(dst_reqs[2].pull_receive().bundle_controllers(),
-              UnorderedElementsAre(::testing::Pair(5, src_w0->endpoint()),
-                                   ::testing::Pair(8, src_w1->endpoint())));
   manager->Shutdown();
 }
 

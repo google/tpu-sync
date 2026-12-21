@@ -17,7 +17,6 @@ syntax = "proto3";
 package tpu_sync.proto;
 
 import "tpu_sync/proto/transfer_plan.proto";
-import "tpu_sync/rpc/raiden_service.proto";
 
 // Control-plane messages for distributed weight transfers, dispatched over the
 // control pipe by full protobuf message name.
@@ -75,8 +74,7 @@ message JobEntityProto {
 
 // Mode-specific config for push-send execution on a source worker host.
 message PushSendConfig {
-  // Destination jobs to push weights to (for V2 HostTransferPlan fanout; must
-  // be empty for legacy bundle_specs plans).
+  // Destination jobs to push weights to for HostTransferPlan fanout.
   // Transfer semantics:
   //   1. Push weights to all listed destination jobs.
   //   2. This host handles only local source shards and drops CopyOps whose
@@ -176,13 +174,6 @@ message GetAvailablePeersResponse {
   repeated string peer_endpoints = 1;
 }
 
-// Per-bundle weight transfer specification on the wire, mirroring
-// WeightTransferSpec.
-message WeightTransferSpecProto {
-  uint64 bundle_id = 1;
-  tpu_sync.rpc.StartTransferRequest request = 2;
-}
-
 // Participant -> Orchestrator: fetches the compiled transfer plan for
 // |plan_id| on a local TransferPlanCache miss.
 message FetchTransferPlanRequest {
@@ -190,8 +181,10 @@ message FetchTransferPlanRequest {
 }
 
 message FetchTransferPlanResponse {
+  reserved 2;
+  reserved "bundle_specs";
+
   uint64 plan_id = 1;
-  repeated WeightTransferSpecProto bundle_specs = 2;
-  // V2 per-host transfer plan; mutually exclusive with legacy bundle_specs.
+  // Per-host transfer plan.
   HostTransferPlan host_plan = 3;
 }

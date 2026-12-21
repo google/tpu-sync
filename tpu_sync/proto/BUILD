@@ -212,7 +212,6 @@ proto_library(
     srcs = ["weight_transfer_service.proto"],
     deps = [
         ":transfer_plan_proto",
-        "//tpu_sync/rpc:raiden_service_proto",
     ],
 )
 

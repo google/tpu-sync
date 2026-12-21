@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <chrono>  // NOLINT(build/c++11)
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -28,7 +27,6 @@
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
@@ -41,7 +39,6 @@
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
 #include "tpu_sync/weight_sync/weight_receive_session.h"
 #include "tpu_sync/weight_sync/weight_send_session.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -67,46 +64,6 @@ void UnregisterFromDelegateIfMatching(
   if (registered.ok() && *registered == session) {
     delegate->UnregisterSession(*uuid).IgnoreError();
   }
-}
-
-absl::string_view SessionTypeName(WeightTransferSessionType type) {
-  switch (type) {
-    case WeightTransferSessionType::kPushSend:
-      return "PushSendSession";
-    case WeightTransferSessionType::kPullSend:
-      return "PullSendSession";
-    case WeightTransferSessionType::kPushReceive:
-      return "PushReceiveSession";
-    case WeightTransferSessionType::kPullReceive:
-      return "PullReceiveSession";
-  }
-  return "UnknownSession";
-}
-
-// Upper bound on OS worker threads spawned by PullReceiveSession::Start(),
-// matching PushSendSession's concurrency cap.
-constexpr int kMaxPullReceiveConcurrency = 64;
-
-absl::StatusOr<uint64_t> ExtractSpecsUuid(
-    const std::vector<WeightTransferSpec>& specs, absl::string_view kind) {
-  if (specs.empty()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat(kind, " requires at least one WeightTransferSpec"));
-  }
-  const int64_t expected_uuid = specs[0].request.uuid();
-  if (expected_uuid <= 0) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "StartTransferRequest uuid must be positive, got ", expected_uuid));
-  }
-  for (size_t i = 1; i < specs.size(); ++i) {
-    if (specs[i].request.uuid() != expected_uuid) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Mismatched StartTransferRequest uuid across bundles: expected ",
-          expected_uuid, ", got ", specs[i].request.uuid(),
-          " for bundle_id=", specs[i].bundle_id));
-    }
-  }
-  return static_cast<uint64_t>(expected_uuid);
 }
 
 WeightSendSession::ConstHostBufferProvider MakeConstHostBufferProvider(
@@ -230,75 +187,6 @@ WeightTransferSessionManager::CreateAndRegisterSession(
     }
   }
   return session;
-}
-
-absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-WeightTransferSessionManager::CreateSession(
-    uint64_t session_id, WeightTransferSessionType type,
-    const std::vector<WeightTransferSpec>& specs,
-    WeightTransferSessionOptions options) {
-  ABSL_ASSIGN_OR_RETURN(const uint64_t uuid,
-                        ExtractSpecsUuid(specs, SessionTypeName(type)));
-  if (type == WeightTransferSessionType::kPullReceive) {
-    for (const WeightTransferSpec& bundle_spec : specs) {
-      const int parallelism = bundle_spec.request.parallelism();
-      if (parallelism < 0 || parallelism > kMaxPullReceiveConcurrency) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("PullReceiveSession parallelism must be in [0, ",
-                         kMaxPullReceiveConcurrency, "], got ", parallelism));
-      }
-    }
-  }
-
-  return CreateAndRegisterSession(
-      session_id, type, uuid,
-      [&]() -> absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> {
-        switch (type) {
-          case WeightTransferSessionType::kPushSend:
-            return WeightSendSession::CreatePushSendSession(
-                client_, specs,
-                MakeConstHostBufferProvider(host_buffer_provider_),
-                WeightSendSessionOptions{
-                    .deadline = options.deadline,
-                    .host_buffer_owner = std::move(options.host_buffer_owner),
-                    .data_ready_future_provider =
-                        std::move(options.data_ready_future_provider),
-                });
-          case WeightTransferSessionType::kPullSend:
-            return WeightSendSession::CreatePullSendSession(
-                specs, MakeConstHostBufferProvider(host_buffer_provider_),
-                WeightSendSessionOptions{
-                    .deadline = options.deadline,
-                    .host_buffer_owner = std::move(options.host_buffer_owner),
-                    .data_ready_future_provider =
-                        std::move(options.data_ready_future_provider),
-                    .control_pipe = control_pipe_,
-                    .bundle_controllers = std::move(options.bundle_controllers),
-                    .publish_peer_endpoint =
-                        std::move(options.publish_peer_endpoint),
-                    .publish_deadline = options.publish_deadline,
-                });
-          case WeightTransferSessionType::kPushReceive:
-            return WeightReceiveSession::CreatePushReceiveSession(
-                specs, WeightReceiveSessionOptions{
-                           .deadline = options.deadline,
-                           .on_layer_received =
-                               std::move(options.on_layer_received),
-                       });
-          case WeightTransferSessionType::kPullReceive:
-            return WeightReceiveSession::CreatePullReceiveSession(
-                client_, specs, host_buffer_provider_,
-                WeightReceiveSessionOptions{
-                    .deadline = options.deadline,
-                    .on_layer_received = std::move(options.on_layer_received),
-                    .control_pipe = control_pipe_,
-                    .bundle_controllers = std::move(options.bundle_controllers),
-                    .publish_peer_endpoint =
-                        std::move(options.publish_peer_endpoint),
-                });
-        }
-        return nullptr;
-      });
 }
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>

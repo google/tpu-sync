@@ -22,7 +22,6 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,16 +31,13 @@
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
-#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
@@ -57,7 +53,6 @@
 #include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
-#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
@@ -67,7 +62,6 @@
 #include "tpu_sync/weight_sync/weight_grpc_transport_delegate.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -180,32 +174,6 @@ std::chrono::steady_clock::time_point ComputePublishDeadline(
     }
   }
   return effective;
-}
-
-using BundlesByController = std::map<std::string, std::vector<uint64_t>>;
-
-template <typename MapT>
-absl::StatusOr<BundlesByController> GroupBundlesByController(
-    absl::Span<const WeightTransferSpec> specs, const MapT& bundle_controllers,
-    absl::string_view mode_name) {
-  BundlesByController grouped;
-  for (const WeightTransferSpec& spec : specs) {
-    auto it = bundle_controllers.find(spec.bundle_id);
-    if (it == bundle_controllers.end() || it->second.empty()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          mode_name,
-          " has no bundle_controllers entry for bundle_id=", spec.bundle_id));
-    }
-    grouped[it->second].push_back(spec.bundle_id);
-  }
-  return grouped;
-}
-
-std::string FormatBundlesByController(const BundlesByController& grouped) {
-  return absl::StrJoin(grouped, ", ", [](std::string* out, const auto& entry) {
-    absl::StrAppend(out, entry.first, "=[", absl::StrJoin(entry.second, ", "),
-                    "]");
-  });
 }
 
 ControlPipeConfig ResolveControlPipeConfig(
@@ -412,48 +380,6 @@ std::chrono::steady_clock::time_point ComputeDeadline(int64_t timeout_ms) {
   return now + std::chrono::milliseconds(timeout_ms);
 }
 
-absl::StatusOr<std::vector<WeightTransferSpec>> SelectAndBindSpecs(
-    const CompiledTransferPlan& plan, uint64_t uuid,
-    absl::Span<const uint64_t> bundle_ids) {
-  std::vector<WeightTransferSpec> selected;
-  if (bundle_ids.empty()) {
-    selected = plan.bundle_specs;
-  } else {
-    absl::flat_hash_map<uint64_t, const WeightTransferSpec*> by_bundle_id;
-    by_bundle_id.reserve(plan.bundle_specs.size());
-    for (const WeightTransferSpec& spec : plan.bundle_specs) {
-      by_bundle_id.emplace(spec.bundle_id, &spec);
-    }
-    if (bundle_ids.size() > by_bundle_id.size()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "StartWeightTransferRequest bundle_ids count (", bundle_ids.size(),
-          ") exceeds bundles in plan_id=", plan.plan_id, " (",
-          by_bundle_id.size(), ")"));
-    }
-    absl::flat_hash_set<uint64_t> seen;
-    seen.reserve(bundle_ids.size());
-    selected.reserve(bundle_ids.size());
-    for (uint64_t bundle_id : bundle_ids) {
-      if (!seen.insert(bundle_id).second) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("StartWeightTransferRequest contains duplicate "
-                         "bundle_id=",
-                         bundle_id));
-      }
-      auto it = by_bundle_id.find(bundle_id);
-      if (it == by_bundle_id.end()) {
-        return absl::NotFoundError(absl::StrCat(
-            "Bundle ", bundle_id, " not found in plan_id=", plan.plan_id));
-      }
-      selected.push_back(*it->second);
-    }
-  }
-  for (WeightTransferSpec& spec : selected) {
-    spec.request.set_uuid(static_cast<int64_t>(uuid));
-  }
-  return selected;
-}
-
 absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> HandlePublishBundles(
     WeightBundleRegistry* absl_nonnull registry,
     const ::tpu_sync::proto::PublishBundlesRequest& req) {
@@ -485,18 +411,7 @@ HandleFetchTransferPlan(
                         plan_cache->Get(req.plan_id()));
   ::tpu_sync::proto::FetchTransferPlanResponse resp;
   resp.set_plan_id(plan->plan_id);
-  if (plan->is_v2()) {
-    *resp.mutable_host_plan() = *plan->host_plan;
-  } else {
-    resp.mutable_bundle_specs()->Reserve(
-        static_cast<int>(plan->bundle_specs.size()));
-    for (const WeightTransferSpec& spec : plan->bundle_specs) {
-      ::tpu_sync::proto::WeightTransferSpecProto* spec_proto =
-          resp.add_bundle_specs();
-      spec_proto->set_bundle_id(spec.bundle_id);
-      *spec_proto->mutable_request() = spec.request;
-    }
-  }
+  *resp.mutable_host_plan() = plan->host_plan;
   return resp;
 }
 
@@ -746,18 +661,6 @@ void WeightTransferEngine::RegisterControlHandlers() {
           .WithMaxPayloadBytes(max_payload_bytes));
 }
 
-absl::Status WeightTransferEngine::RegisterTransferPlan(
-    uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan) {
-  {
-    absl::MutexLock lock(mu_);
-    if (state_ == State::kStopped) {
-      return absl::FailedPreconditionError(
-          "WeightTransferEngine has been shut down");
-    }
-  }
-  return plan_cache_.Put(plan_id, std::move(plan));
-}
-
 absl::Status WeightTransferEngine::RegisterHostTransferPlan(
     uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
   {
@@ -981,36 +884,21 @@ absl::Status WeightTransferEngine::StartTransfer(
                                    ? absl::Milliseconds(request.timeout_ms())
                                    : absl::ZeroDuration()));
 
-  std::vector<WeightTransferSpec> legacy_specs;
-  if (plan->is_v2()) {
-    const ::tpu_sync::proto::PlanRole expected_role =
-        IsReceiveSessionType(session_type)
-            ? ::tpu_sync::proto::PLAN_ROLE_RECV
-            : ::tpu_sync::proto::PLAN_ROLE_SEND;
-    if (plan->host_plan->role() != expected_role) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "HostTransferPlan role ",
-          ::tpu_sync::proto::PlanRole_Name(plan->host_plan->role()),
-          " does not match StartWeightTransferRequest transfer_config ",
-          TransferConfigLabel(request), " for plan_id=", request.plan_id()));
-    }
-    if (session_type == WeightTransferSessionType::kPullSend ||
-        session_type == WeightTransferSessionType::kPullReceive) {
-      // TODO(raiden-eng): Support V2 HostTransferPlan pull-mode execution.
-      return absl::UnimplementedError(
-          "Pull-mode execution of V2 HostTransferPlan is not implemented yet");
-    }
-  } else {
-    if (request.has_push_send() && !request.push_send().dst_jobs().empty()) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "StartWeightTransferRequest push_send.dst_jobs is not supported for "
-          "legacy bundle_specs plan_id=",
-          request.plan_id()));
-    }
-    ABSL_ASSIGN_OR_RETURN(
-        legacy_specs,
-        SelectAndBindSpecs(*plan, request.uuid(),
-                           absl::MakeConstSpan(request.bundle_ids())));
+  const ::tpu_sync::proto::PlanRole expected_role =
+      IsReceiveSessionType(session_type) ? ::tpu_sync::proto::PLAN_ROLE_RECV
+                                         : ::tpu_sync::proto::PLAN_ROLE_SEND;
+  if (plan->host_plan.role() != expected_role) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "HostTransferPlan role ",
+        ::tpu_sync::proto::PlanRole_Name(plan->host_plan.role()),
+        " does not match StartWeightTransferRequest transfer_config ",
+        TransferConfigLabel(request), " for plan_id=", request.plan_id()));
+  }
+  if (session_type == WeightTransferSessionType::kPullSend ||
+      session_type == WeightTransferSessionType::kPullReceive) {
+    // TODO(raiden-eng): Support V2 HostTransferPlan pull-mode execution.
+    return absl::UnimplementedError(
+        "Pull-mode execution of V2 HostTransferPlan is not implemented yet");
   }
 
   absl::ReleasableMutexLock lock(mu_);
@@ -1049,7 +937,6 @@ absl::Status WeightTransferEngine::StartTransfer(
       session_options.bundle_controllers.insert(
           request.pull_receive().bundle_controllers().begin(),
           request.pull_receive().bundle_controllers().end());
-      session_options.publish_peer_endpoint = publish_peer_endpoint;
     }
   } else {
     session_options.host_buffer_owner = host_staging_;
@@ -1068,26 +955,19 @@ absl::Status WeightTransferEngine::StartTransfer(
   }
 
   const uint64_t session_id = next_session_id_++;
-  std::shared_ptr<::tpu_raiden::TransferSession> session;
-  if (plan->is_v2()) {
-    std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan(
-        plan, &(*plan->host_plan));
-    std::vector<::tpu_sync::proto::JobEntityProto> dst_jobs;
-    if (request.has_push_send()) {
-      dst_jobs.assign(request.push_send().dst_jobs().begin(),
-                      request.push_send().dst_jobs().end());
-    }
-    ABSL_ASSIGN_OR_RETURN(
-        session,
-        session_manager_->CreateSession(
-            session_id, session_type, request.uuid(), std::move(host_plan),
-            absl::MakeConstSpan(request.bundle_ids()), dst_jobs,
-            std::move(session_options)));
-  } else {
-    ABSL_ASSIGN_OR_RETURN(session, session_manager_->CreateSession(
-                                       session_id, session_type, legacy_specs,
-                                       std::move(session_options)));
+  std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan(
+      plan, &plan->host_plan);
+  std::vector<::tpu_sync::proto::JobEntityProto> dst_jobs;
+  if (request.has_push_send()) {
+    dst_jobs.assign(request.push_send().dst_jobs().begin(),
+                    request.push_send().dst_jobs().end());
   }
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<::tpu_raiden::TransferSession> session,
+      session_manager_->CreateSession(session_id, session_type, request.uuid(),
+                                      std::move(host_plan),
+                                      absl::MakeConstSpan(request.bundle_ids()),
+                                      dst_jobs, std::move(session_options)));
 
   // CreateSession permits a receive for the same uuid while sends are still
   // active; reject here (after CreateSession has expired timed-out sessions and
@@ -1186,19 +1066,6 @@ absl::Status WeightTransferEngine::StartTransfer(
   if (!start_status.ok()) {
     cleanup_failed_session(start_status);
     return start_status;
-  }
-
-  if (request.has_pull_receive() && !plan->is_v2()) {
-    if (absl::StatusOr<BundlesByController> grouped = GroupBundlesByController(
-            legacy_specs, request.pull_receive().bundle_controllers(),
-            "PullReceive");
-        grouped.ok()) {
-      LOG(INFO) << "WeightTransferEngine::StartTransfer (pull_receive, uuid="
-                << request.uuid() << ", plan_id=" << request.plan_id()
-                << ", peer=" << publish_peer_endpoint
-                << "): " << grouped->size() << " bundle controller(s): "
-                << FormatBundlesByController(*grouped);
-    }
   }
 
   return absl::OkStatus();

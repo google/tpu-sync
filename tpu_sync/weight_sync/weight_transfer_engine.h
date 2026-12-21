@@ -92,7 +92,8 @@ class WeightTransferEngine {
     // Control-plane endpoint ("host:port") of the transfer plan holder queried
     // via FetchTransferPlanRequest on a TransferPlanCache miss. When unset,
     // StartWeightTransfer RPCs succeed only for plans registered locally via
-    // RegisterTransferPlan() and fail with FailedPreconditionError on a miss.
+    // RegisterHostTransferPlan() and fail with FailedPreconditionError on a
+    // miss.
     std::string transfer_plan_holder;
   };
 
@@ -116,16 +117,7 @@ class WeightTransferEngine {
   // Returns true once Shutdown() has begun tearing down this engine.
   bool is_stopped() const;
 
-  // Registers an immutable compiled transfer |plan| under |plan_id| in the
-  // engine's local TransferPlanCache so this engine can use it directly and
-  // serve it to remote peers via FetchTransferPlanRequest.
-  // Returns InvalidArgumentError on null/invalid |plan|, AlreadyExistsError if
-  // |plan_id| is already registered, or FailedPreconditionError if the engine
-  // has been shut down.
-  absl::Status RegisterTransferPlan(
-      uint64_t plan_id, std::shared_ptr<const CompiledTransferPlan> plan);
-
-  // Registers an immutable V2 per-host transfer |host_plan| under |plan_id| in
+  // Registers an immutable per-host transfer |host_plan| under |plan_id| in
   // the engine's local TransferPlanCache so this engine can use it directly and
   // serve it to remote peers via FetchTransferPlanRequest.
   // Returns InvalidArgumentError if |host_plan| is invalid, AlreadyExistsError
@@ -224,11 +216,6 @@ class WeightTransferEngine {
 
   // Returns the outbound ControlPipeClient, or nullptr if shut down.
   ControlPipeClient* control_client() const;
-  // Returns the locally registered plan for |plan_id|, or NotFoundError.
-  absl::StatusOr<std::shared_ptr<const CompiledTransferPlan>> GetRegisteredPlan(
-      uint64_t plan_id) const {
-    return plan_cache_.Get(plan_id);
-  }
 
   void RegisterControlHandlers();
   absl::Status StartTransfer(

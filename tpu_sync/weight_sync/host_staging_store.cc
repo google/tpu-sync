@@ -236,4 +236,14 @@ absl::Status HostStagingStore::FailPending(const absl::Status& status) {
   return absl::OkStatus();
 }
 
+absl::Status HostStagingStore::StageWeights(uint64_t /*uuid*/) {
+  return absl::FailedPreconditionError(
+      "HostStagingStore does not support device D2H staging");
+}
+
+absl::Status HostStagingStore::InstallWeights(uint64_t /*uuid*/) {
+  return absl::FailedPreconditionError(
+      "HostStagingStore does not support device H2D installation");
+}
+
 }  // namespace tpu_raiden::weight_sync

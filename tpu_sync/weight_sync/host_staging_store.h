@@ -30,11 +30,14 @@
 
 namespace tpu_raiden::weight_sync {
 
-// Pure host-memory staging store with no PJRT, device-transfer, or RPC proto
-// dependencies. Buffer accessors are lock-free on a fixed slot layout;
-// higher-level read/write exclusion and session draining are managed
-// externally. Thread-safe.
-class HostStagingStore final {
+// Host-memory staging store and optional device bridge for
+// WeightTransferEngine, with no PJRT, device-transfer, or RPC proto
+// dependencies in the base class. Buffer accessors are lock-free on a fixed
+// slot layout; higher-level read/write exclusion and session draining are
+// managed by WeightTransferEngine. Device-backed subclasses (such as
+// PjRtHostStagingStore) override the virtual D2H/H2D hooks to own device
+// buffer holds and staging/installation directly. Thread-safe.
+class HostStagingStore {
  public:
   // Backing host memory for one `(buffer_id, shard_id)` slot, where
   // `buffer_id` is a zero-based weight tensor index.
@@ -52,7 +55,7 @@ class HostStagingStore final {
   static absl::StatusOr<std::shared_ptr<HostStagingStore>> CreateFromBuffers(
       std::vector<std::vector<BufferSlot>> buffers);
 
-  ~HostStagingStore();
+  virtual ~HostStagingStore();
 
   HostStagingStore(const HostStagingStore&) = delete;
   HostStagingStore& operator=(const HostStagingStore&) = delete;
@@ -87,8 +90,30 @@ class HostStagingStore final {
   // `GetDataReadyFuture` calls observe the failure until the next `Reset`.
   absl::Status FailPending(const absl::Status& status);
 
- private:
+  // Stages bound source device weights into this store for |uuid| (D2H),
+  // calling MarkReady(buffer_id) incrementally as tensors finish. Invoked by
+  // WeightTransferEngine::StageWeights(uuid) after resetting this store.
+  // Default implementation returns FailedPreconditionError (host-only store).
+  virtual absl::Status StageWeights(uint64_t uuid);
+
+  // Installs staged weights for |uuid| from this store onto bound destination
+  // device buffers (H2D). Invoked by WeightTransferEngine::InstallWeights()
+  // while this store is pinned against concurrent resets and staging writes.
+  // Default implementation returns FailedPreconditionError (host-only store).
+  virtual absl::Status InstallWeights(uint64_t uuid);
+
+  // Releases any bound device buffer references or owners held by this store
+  // and marks the device bridge shut down. Called by
+  // WeightTransferEngine::Shutdown() outside |mu_| after all in-flight
+  // StageWeights and InstallWeights calls have drained.
+  virtual void ReleaseDeviceBindings() {}
+
+ protected:
+  // Precondition: |buffers| is non-empty, rectangular, and every non-empty
+  // BufferSlot has a non-null data pointer.
   explicit HostStagingStore(std::vector<std::vector<BufferSlot>> buffers);
+
+ private:
 
   absl::StatusOr<const BufferSlot*> GetSlot(uint64_t buffer_id,
                                             uint32_t shard_id) const;

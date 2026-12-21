@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>  // NOLINT(build/c++11)
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -90,6 +91,104 @@ using ::testing::ElementsAre;
 using ::testing::Gt;
 using ::testing::HasSubstr;
 using ::testing::UnorderedElementsAre;
+
+// Minimal test subclass of HostStagingStore with programmable D2H/H2D hooks.
+class FakeHostStagingStore final : public HostStagingStore {
+ public:
+  using StageFn = std::function<absl::Status(uint64_t, HostStagingStore&)>;
+  using InstallFn =
+      std::function<absl::Status(uint64_t, const HostStagingStore&)>;
+
+  static absl::StatusOr<std::shared_ptr<FakeHostStagingStore>> Create(
+      absl::Span<const size_t> shard_byte_sizes, size_t num_shards,
+      StageFn stage_fn = nullptr, InstallFn install_fn = nullptr,
+      std::function<void()> on_release = nullptr) {
+    std::vector<std::vector<BufferSlot>> buffers;
+    buffers.reserve(shard_byte_sizes.size());
+    for (size_t byte_size : shard_byte_sizes) {
+      std::vector<BufferSlot> shards;
+      shards.reserve(num_shards);
+      for (size_t s = 0; s < num_shards; ++s) {
+        auto backing = std::make_shared<std::vector<uint8_t>>(byte_size, 0);
+        shards.push_back(BufferSlot{
+            .data = absl::MakeSpan(*backing),
+            .owner = std::move(backing),
+        });
+      }
+      buffers.push_back(std::move(shards));
+    }
+    if (buffers.empty() || num_shards == 0) {
+      return absl::InvalidArgumentError(
+          "At least one buffer and shard required");
+    }
+    return std::shared_ptr<FakeHostStagingStore>(
+        new FakeHostStagingStore(std::move(buffers), std::move(stage_fn),
+                                 std::move(install_fn), std::move(on_release)));
+  }
+
+  void SetStageFn(StageFn stage_fn) {
+    absl::MutexLock lock(hook_mu_);
+    stage_fn_ = std::move(stage_fn);
+  }
+
+  void SetInstallFn(InstallFn install_fn) {
+    absl::MutexLock lock(hook_mu_);
+    install_fn_ = std::move(install_fn);
+  }
+
+  absl::Status StageWeights(uint64_t uuid) override {
+    StageFn fn;
+    {
+      absl::MutexLock lock(hook_mu_);
+      fn = stage_fn_;
+    }
+    if (fn == nullptr) {
+      return absl::FailedPreconditionError("No source weights bound");
+    }
+    return fn(uuid, *this);
+  }
+
+  absl::Status InstallWeights(uint64_t uuid) override {
+    InstallFn fn;
+    {
+      absl::MutexLock lock(hook_mu_);
+      fn = install_fn_;
+    }
+    if (fn == nullptr) {
+      return absl::FailedPreconditionError("No install target bound");
+    }
+    return fn(uuid, *this);
+  }
+
+  void ReleaseDeviceBindings() override {
+    std::function<void()> on_release;
+    StageFn old_stage;
+    InstallFn old_install;
+    {
+      absl::MutexLock lock(hook_mu_);
+      on_release = std::move(on_release_);
+      old_stage = std::move(stage_fn_);
+      old_install = std::move(install_fn_);
+    }
+    if (on_release != nullptr) {
+      on_release();
+    }
+  }
+
+ private:
+  FakeHostStagingStore(std::vector<std::vector<BufferSlot>> buffers,
+                       StageFn stage_fn, InstallFn install_fn,
+                       std::function<void()> on_release)
+      : HostStagingStore(std::move(buffers)),
+        stage_fn_(std::move(stage_fn)),
+        install_fn_(std::move(install_fn)),
+        on_release_(std::move(on_release)) {}
+
+  mutable absl::Mutex hook_mu_;
+  StageFn stage_fn_;
+  InstallFn install_fn_;
+  std::function<void()> on_release_;
+};
 
 ControlPipeConfig MakeControlConfig(ControlPipeBackendType backend) {
   ControlPipeConfig config;
@@ -283,6 +382,11 @@ TEST(WeightTransferEngineTest, CreateValidatesArguments) {
           }),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("install_weights_callback")));
+  ABSL_EXPECT_OK(WeightTransferEngine::ParseControlBackend("grpc"));
+  EXPECT_THAT(WeightTransferEngine::ParseControlBackend("tcp"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(WeightTransferEngine::ParseControlBackend("unknown"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(WeightTransferEngineTest, LifecycleStartAndShutdown) {
@@ -1283,7 +1387,7 @@ TEST_P(WeightTransferEngineControlPipeTest,
     req.set_timeout_ms(5000);
     EXPECT_THAT(client->Call(addr, req),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("install_weights_callback")));
+                         HasSubstr("H2D installation")));
   }
 
   engine->Shutdown();
@@ -1474,7 +1578,7 @@ TEST(WeightTransferEngineTest, SetInstallWeightsCallbackLateBindRebindClear) {
     req.set_uuid(1);
     EXPECT_THAT(client->Call(addr, req),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("install_weights_callback")));
+                         HasSubstr("H2D installation")));
   }
 
   std::atomic<int> invoked_tag{0};
@@ -1523,7 +1627,7 @@ TEST(WeightTransferEngineTest, SetInstallWeightsCallbackLateBindRebindClear) {
     req.set_uuid(2);
     EXPECT_THAT(client->Call(addr, req),
                 StatusIs(absl::StatusCode::kFailedPrecondition,
-                         HasSubstr("install_weights_callback")));
+                         HasSubstr("H2D installation")));
   }
 
   engine->Shutdown();
@@ -1726,6 +1830,145 @@ TEST(WeightTransferEngineTest,
 
   install2_thread.join();
   ABSL_ASSERT_OK(install2_status);
+}
+
+TEST(WeightTransferEngineTest,
+     HostStagingStoreDeviceHooksStageInstallAndRelease) {
+  const ControlPipeConfig config =
+      MakeControlConfig(ControlPipeBackendType::kGrpc);
+  std::unique_ptr<ControlPipeClient> client = CreateControlPipeClient(config);
+
+  std::atomic<uint64_t> staged_uuid{0};
+  std::atomic<uint64_t> installed_uuid{0};
+  std::atomic<bool> release_called{false};
+  std::atomic<bool> saw_stopped_on_release{false};
+  std::atomic<const WeightTransferEngine*> engine_ptr{nullptr};
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<FakeHostStagingStore> store,
+      FakeHostStagingStore::Create(
+          /*shard_byte_sizes=*/{4, 8}, /*num_shards=*/3,
+          /*stage_fn=*/
+          [&staged_uuid](uint64_t uuid, HostStagingStore& staging) {
+            staged_uuid.store(uuid, std::memory_order_release);
+            return staging.MarkReady();
+          },
+          /*install_fn=*/
+          [&installed_uuid](uint64_t uuid, const HostStagingStore& staging) {
+            installed_uuid.store(uuid, std::memory_order_release);
+            EXPECT_EQ(staging.num_buffers(), 2u);
+            EXPECT_EQ(staging.num_shards(), 3u);
+            return absl::OkStatus();
+          },
+          /*on_release=*/
+          [&release_called, &saw_stopped_on_release, &engine_ptr]() {
+            const WeightTransferEngine* engine =
+                engine_ptr.load(std::memory_order_acquire);
+            if (engine != nullptr) {
+              // Acquires mu_; deadlocks if ReleaseDeviceBindings ran under mu_.
+              saw_stopped_on_release.store(engine->is_stopped(),
+                                           std::memory_order_release);
+            }
+            release_called.store(true, std::memory_order_release);
+          }));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> engine,
+      WeightTransferEngine::Create(
+          store, WeightTransferEngine::Options{.control_pipe_config = config}));
+  engine_ptr.store(engine.get(), std::memory_order_release);
+  EXPECT_EQ(engine->host_staging(), store);
+
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+
+  // Callback-free StageWeights(uuid) delegates to store->StageWeights(uuid).
+  ABSL_ASSERT_OK(engine->StageWeights(/*uuid=*/7));
+  EXPECT_EQ(staged_uuid.load(std::memory_order_acquire), 7u);
+  EXPECT_EQ(store->uuid(), 7u);
+
+  // Local C++ InstallWeights(uuid) delegates to store->InstallWeights(uuid).
+  ABSL_ASSERT_OK(engine->InstallWeights(7));
+  EXPECT_EQ(installed_uuid.load(std::memory_order_acquire), 7u);
+  EXPECT_THAT(engine->InstallWeights(0),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // RPC InstallWeightsRequest invokes the same HostStagingStore hook.
+  ABSL_ASSERT_OK(engine->StageWeights(/*uuid=*/8));
+  ::tpu_sync::proto::InstallWeightsRequest req;
+  req.set_uuid(8);
+  ABSL_ASSERT_OK(client->Call(LocalAddress(ports.control_port), req));
+  EXPECT_EQ(installed_uuid.load(std::memory_order_acquire), 8u);
+
+  engine->Shutdown();
+  EXPECT_TRUE(engine->is_stopped());
+  EXPECT_TRUE(release_called.load(std::memory_order_acquire));
+  EXPECT_TRUE(saw_stopped_on_release.load(std::memory_order_acquire));
+}
+
+TEST(WeightTransferEngineTest,
+     ShutdownDrainsInFlightInstallBeforeReleasingDeviceBindings) {
+  std::atomic<const WeightTransferEngine*> engine_ptr{nullptr};
+  std::atomic<bool> binding_destroyed{false};
+  std::atomic<bool> binding_saw_stopped{false};
+  std::atomic<bool> release_called{false};
+  absl::Notification install_entered;
+  absl::Notification allow_install_exit;
+
+  std::shared_ptr<FakeHostStagingStore> store;
+  {
+    auto sentinel = MakeDestructionSentinel(&binding_destroyed, &engine_ptr,
+                                            &binding_saw_stopped);
+    TF_ASSERT_OK_AND_ASSIGN(
+        store, FakeHostStagingStore::Create(
+                   {4}, 1, /*stage_fn=*/nullptr,
+                   [&install_entered, &allow_install_exit, sentinel](
+                       uint64_t, const HostStagingStore&) {
+                     install_entered.Notify();
+                     allow_install_exit.WaitForNotification();
+                     return absl::OkStatus();
+                   },
+                   [&release_called, sentinel]() {
+                     release_called.store(true, std::memory_order_release);
+                   }));
+  }
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightTransferEngine> engine,
+                       WeightTransferEngine::Create(store));
+  engine_ptr.store(engine.get(), std::memory_order_release);
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts ports, engine->Start());
+  EXPECT_GT(ports.control_port, 0);
+
+  store->Reset(/*uuid=*/1);
+  absl::Status install_status;
+  std::thread install_thread(
+      [&]() { install_status = engine->InstallWeights(1); });
+  install_entered.WaitForNotification();
+
+  absl::Notification shutdown_done;
+  std::atomic<bool> destroyed_when_shutdown_returned{false};
+  std::thread shutdown_thread([&]() {
+    engine->Shutdown();
+    destroyed_when_shutdown_returned.store(
+        binding_destroyed.load(std::memory_order_acquire),
+        std::memory_order_release);
+    shutdown_done.Notify();
+  });
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!engine->is_stopped() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(engine->is_stopped());
+  EXPECT_FALSE(
+      shutdown_done.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+  EXPECT_FALSE(release_called.load(std::memory_order_acquire));
+
+  allow_install_exit.Notify();
+  shutdown_thread.join();
+  EXPECT_TRUE(release_called.load(std::memory_order_acquire));
+  EXPECT_TRUE(destroyed_when_shutdown_returned.load(std::memory_order_acquire));
+  EXPECT_TRUE(binding_saw_stopped.load(std::memory_order_acquire));
+
+  install_thread.join();
+  ABSL_ASSERT_OK(install_status);
 }
 
 TEST(WeightTransferEngineTest, InstallWeightsRejectsActiveReceiveSession) {

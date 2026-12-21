@@ -521,6 +521,21 @@ WeightTransferSessionManager::HostBufferProvider MakeHostBufferProvider(
 
 }  // namespace
 
+absl::StatusOr<ControlPipeConfig> WeightTransferEngine::ParseControlBackend(
+    absl::string_view control_backend) {
+  std::optional<ControlPipeBackendType> backend =
+      ParseControlPipeBackendType(control_backend);
+  if (!backend.has_value() || *backend != ControlPipeBackendType::kGrpc) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unsupported control_backend '", control_backend,
+                     "'; only 'grpc' is supported"));
+  }
+  ControlPipeConfig pipe_config;
+  pipe_config.backend_type = *backend;
+  pipe_config.allow_legacy_framing = false;
+  return pipe_config;
+}
+
 absl::StatusOr<std::unique_ptr<WeightTransferEngine>>
 WeightTransferEngine::Create(std::shared_ptr<HostStagingStore> host_staging) {
   return Create(std::move(host_staging), Options{});
@@ -902,6 +917,13 @@ absl::Status WeightTransferEngine::StagingState::CheckCanInstall(
     }
   }
   return absl::OkStatus();
+}
+
+absl::Status WeightTransferEngine::StageWeights(uint64_t uuid) {
+  return StageWeights(
+      uuid, [](uint64_t stage_uuid, HostStagingStore& staging) -> absl::Status {
+        return staging.StageWeights(stage_uuid);
+      });
 }
 
 absl::Status WeightTransferEngine::StageWeights(uint64_t uuid,
@@ -1362,9 +1384,25 @@ absl::Status WeightTransferEngine::WaitTransfer(uint64_t uuid,
 absl::Status WeightTransferEngine::InstallWeights(
     const ::tpu_sync::proto::InstallWeightsRequest& request) {
   ABSL_RETURN_IF_ERROR(ValidateInstallWeightsRequest(request));
+  // TODO(raiden-eng): Propagate and enforce request.timeout_ms() and RPC
+  // deadlines once H2D install copies support cancellation.
+  return InstallWeights(request.uuid());
+}
+
+absl::Status WeightTransferEngine::InstallWeights(uint64_t uuid) {
+  if (uuid == 0 ||
+      uuid > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("InstallWeights uuid must be in [1, ",
+                     std::numeric_limits<int64_t>::max(), "], got ", uuid));
+  }
   std::shared_ptr<const InstallWeightsCallback> callback;
   {
     absl::MutexLock lock(mu_);
+    if (options_.control_mode) {
+      return absl::FailedPreconditionError(
+          "WeightTransferEngine has no host staging in control-only mode");
+    }
     if (state_ == State::kStopped) {
       return absl::FailedPreconditionError(
           "WeightTransferEngine has been shut down");
@@ -1373,12 +1411,7 @@ absl::Status WeightTransferEngine::InstallWeights(
       return absl::FailedPreconditionError(
           "WeightTransferEngine has not been started");
     }
-    ABSL_RETURN_IF_ERROR(
-        staging_state_.CheckCanInstall(*host_staging_, request.uuid()));
-    if (install_weights_callback_ == nullptr) {
-      return absl::FailedPreconditionError(
-          "No install_weights_callback configured on WeightTransferEngine");
-    }
+    ABSL_RETURN_IF_ERROR(staging_state_.CheckCanInstall(*host_staging_, uuid));
     callback = install_weights_callback_;
     staging_state_.BeginInstall();
   }
@@ -1387,14 +1420,14 @@ absl::Status WeightTransferEngine::InstallWeights(
     absl::MutexLock lock(mu_);
     staging_state_.EndInstall();
   };
-  // Declared after |release_install| so the snapshot is destroyed outside |mu_|
-  // before EndInstall() wakes a waiting Shutdown(), including if |callback|
-  // throws.
+  // Declared after |release_install| so snapshot is destroyed outside |mu_|
+  // before EndInstall() wakes a waiting Shutdown(), including on exception.
   absl::Cleanup release_callback = [&callback]() { callback.reset(); };
 
-  // TODO(raiden-eng): Propagate and enforce request.timeout_ms() and RPC
-  // deadlines once H2D install copies support cancellation.
-  return (*callback)(request.uuid(), *host_staging_);
+  if (callback != nullptr) {
+    return (*callback)(uuid, *host_staging_);
+  }
+  return host_staging_->InstallWeights(uuid);
 }
 
 absl::StatusOr<WeightTransferEngine::BoundPorts> WeightTransferEngine::Start() {
@@ -1478,7 +1511,7 @@ void WeightTransferEngine::Shutdown() {
   transport_server.reset();
   transport_delegate.reset();
   transport_client.reset();
-  // 7. Drain any in-flight StageWeights or InstallWeights callback before
+  // 7. Drain any in-flight StageWeights or InstallWeights call before
   //    returning so host staging is quiescent on exit.
   {
     absl::MutexLock lock(mu_);
@@ -1487,9 +1520,12 @@ void WeightTransferEngine::Shutdown() {
     };
     mu_.Await(absl::Condition(&no_staging_io));
   }
-  // 8. Destroy the install callback outside |mu_| after draining in-flight
-  //    callbacks so all bound target references are released before return.
+  // 8. Destroy the install callback and release bound device buffer references
+  //    on |host_staging_| outside |mu_| after draining in-flight I/O.
   install_callback.reset();
+  if (host_staging_ != nullptr) {
+    host_staging_->ReleaseDeviceBindings();
+  }
 }
 
 }  // namespace tpu_raiden::weight_sync

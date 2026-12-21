@@ -211,5 +211,14 @@ TEST(HostStagingStoreTest, FailPendingResolvesUnsettledFuturesAndRejectsOk) {
   ABSL_EXPECT_OK(next_f1.Await());
 }
 
+TEST(HostStagingStoreTest, DefaultDeviceHooksReturnFailedPrecondition) {
+  auto store = MustOk(HostStagingStore::CreateAllocated({16}, 1));
+  EXPECT_THAT(store->StageWeights(/*uuid=*/1),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  EXPECT_THAT(store->InstallWeights(/*uuid=*/1),
+              StatusIs(absl::StatusCode::kFailedPrecondition));
+  store->ReleaseDeviceBindings();
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync

@@ -28,6 +28,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "xla/tsl/concurrency/future.h"
@@ -74,6 +75,11 @@ class WeightTransferEngine {
   using StageWeightsCallback = absl::AnyInvocable<absl::Status(
       uint64_t uuid, HostStagingStore& host_staging) &&>;
 
+  // Parses a control-plane backend name (currently only "grpc") into a
+  // ControlPipeConfig suitable for WeightTransferEngine::Options.
+  static absl::StatusOr<ControlPipeConfig> ParseControlBackend(
+      absl::string_view control_backend);
+
   struct Options {
     // Data plane.
     // Hostname or IP advertised as this worker's data-plane peer endpoint
@@ -100,8 +106,9 @@ class WeightTransferEngine {
 
     // Optional initial framework-specific H2D installer invoked by
     // InstallWeightsRequest. Can be set, replaced, or cleared later via
-    // SetInstallWeightsCallback(). When unset, InstallWeights returns
-    // FailedPreconditionError. Must be null when |control_mode| is true.
+    // SetInstallWeightsCallback(). When unset, InstallWeights delegates to
+    // host_staging_->InstallWeights(). Must be null when |control_mode| is
+    // true.
     InstallWeightsCallback install_weights_callback;
 
     // Transfer planning.
@@ -150,6 +157,11 @@ class WeightTransferEngine {
   absl::Status RegisterHostTransferPlan(
       uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan);
 
+  // Resets |host_staging_| for |uuid| and runs
+  // host_staging_->StageWeights(uuid) while blocking concurrent receive
+  // sessions, InstallWeights calls, and overlapping StageWeights calls.
+  absl::Status StageWeights(uint64_t uuid);
+
   // Resets |host_staging_| for |uuid| and runs |stage_fn| while blocking
   // concurrent receive sessions, InstallWeights calls, and overlapping
   // StageWeights calls. Concurrent send sessions for |uuid| remain permitted
@@ -171,6 +183,14 @@ class WeightTransferEngine {
   // Returns FailedPreconditionError if in control_mode or shut down.
   absl::Status SetInstallWeightsCallback(InstallWeightsCallback callback);
 
+  // Synchronously installs staged weights for |uuid| from |host_staging_| onto
+  // device memory via host_staging_->InstallWeights(uuid) (or legacy
+  // install_weights_callback if configured) while blocking concurrent staging
+  // resets, receive sessions, and overlapping installs. Equivalent to handling
+  // an InstallWeightsRequest RPC on the control plane; useful for local C++
+  // callers (e.g., Cerebro coprocessors).
+  absl::Status InstallWeights(uint64_t uuid);
+
   // Starts the data transport server and the control-plane server, returning
   // their bound ports.
   absl::StatusOr<BoundPorts> Start();
@@ -179,8 +199,8 @@ class WeightTransferEngine {
   // ingress, fails pending staging readiness futures, cancels active sessions,
   // stops data transport ingress, clears the registry, destroys owned
   // components in reverse dependency order, drains in-flight StageWeights and
-  // InstallWeights callbacks, and destroys any configured install callback
-  // outside |mu_| before returning.
+  // InstallWeights calls, calls host_staging_->ReleaseDeviceBindings(), and
+  // destroys any configured install callback outside |mu_| before returning.
   void Shutdown();
 
  private:

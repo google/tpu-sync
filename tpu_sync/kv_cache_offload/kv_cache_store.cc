@@ -101,6 +101,12 @@ constexpr int32_t kMaxPlacementTargets = 4;
 // kMaxEvictBatchBlocks because a step is one metadata RPC, not a transfer.
 constexpr size_t kMaxRepublishBatchBlocks = 512;
 
+bool DirectStorageEnabledFromEnv() {
+  const char* env = std::getenv("RAIDEN_ENABLE_DIRECT_STORAGE");
+  return env != nullptr &&
+         (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+}
+
 // Bind-and-advertise address for this store's RaidenController.
 //
 // Empty ip preserves the legacy behaviour (RaidenController binds the wildcard
@@ -680,6 +686,7 @@ KVCacheStore::KVCacheStore(
       raiden_controller_(std::move(raiden_controller)),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v = ValidateConstructionRules(
@@ -751,6 +758,7 @@ KVCacheStore::KVCacheStore(
     : raiden_id_(raiden_id),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v = ValidateConstructionRules(store_server_ip, num_shards);
@@ -817,6 +825,7 @@ KVCacheStore::KVCacheStore(
       raiden_controller_(std::move(raiden_controller)),
       store_server_ip_(store_server_ip),
       dp_rank_str_(absl::StrCat(raiden_id_.data_replica_idx)),
+      enable_direct_storage_(DirectStorageEnabledFromEnv()),
       lifetime_(std::make_shared<Lifetime>()) {
   lifetime_->store = this;
   if (absl::Status v =
@@ -1319,6 +1328,8 @@ absl::Status KVCacheStore::SaveLocal(
   if (secondary_backend != nullptr && !secondary_backend_name.empty()) {
     ::tpu_sync::proto::BackendTransferSpec spec;
     spec.set_name(secondary_backend_name);
+    spec.set_use_direct_storage(enable_direct_storage_ &&
+                                secondary_backend->SupportsDirectStorage());
 
     // OFFLOAD: the HBM side is the source and the host-DRAM staging side is
     // the destination. The staging blocks are deliberately retained on
@@ -1597,6 +1608,11 @@ void KVCacheStore::LoadFromSecondaryBackend(
   // SHARED_STORAGE block is recalled from backends_[1], regardless of the
   // backend name carried in its slice.
   const std::shared_ptr<KVCacheStoreBackend>& secondary_backend = backends_[1];
+  if (enable_direct_storage_ && secondary_backend->SupportsDirectStorage()) {
+    LoadFromDirectStorageBackend(secondary_backend, block_hashes,
+                                 device_block_ids);
+    return;
+  }
   const RecallClock::time_point start_ts = RecallClock::now();
 
   // Host staging blocks for the recall. May evict UNPINNED entries if short,
@@ -1698,6 +1714,57 @@ void KVCacheStore::LoadFromSecondaryBackend(
       MarkRecallDone(self->load_tracker_, self->dp_rank_str_,
                      telemetry::metric_labels::kTierSharedStorage, block_hashes,
                      start_ts);
+    }
+  });
+}
+
+void KVCacheStore::LoadFromDirectStorageBackend(
+    const std::shared_ptr<KVCacheStoreBackend>& secondary_backend,
+    absl::Span<const std::string> block_hashes,
+    absl::Span<const int> device_block_ids) {
+  const RecallClock::time_point start_ts = RecallClock::now();
+
+  ::tpu_sync::proto::BackendTransferSpec spec;
+  spec.set_name(secondary_backend->name());
+  spec.set_use_direct_storage(true);
+
+  // Direct Storage RECALL skips Host DRAM staging (`host_block_ids` empty) and
+  // reads directly into `hbm_ids` on TPU HBM, leaving tier 0 untouched
+  // (matching peer-load semantics).
+  const std::vector<int64_t> hbm_ids(device_block_ids.begin(),
+                                     device_block_ids.end());
+  tsl::Future<> future = raiden_controller_->TransferBackendBuffers(
+      ::tpu_sync::proto::TRANSFER_DIR_RECALL, block_hashes,
+      /*hbm_block_ids=*/hbm_ids, /*host_block_ids=*/{}, {spec});
+
+  // In-flight TransferBackendBuffers RPCs are not drained by ~KVCacheStore(),
+  // so guard access to `load_tracker_` through `lifetime_`.
+  future.OnReady([lifetime = lifetime_, secondary_backend, start_ts,
+                  block_hashes = std::vector<std::string>(block_hashes.begin(),
+                                                          block_hashes.end())](
+                     absl::Status status) {
+    if (!status.ok()) {
+      LOG(WARNING) << "[Store] Direct RECALL failed for backend='"
+                   << secondary_backend->name()
+                   << "' blocks=" << block_hashes.size() << ": " << status;
+      // Drop entries on failure so the next Lookup re-probes instead of
+      // serving stale cache hits.
+      secondary_backend->Delete(block_hashes);
+    }
+    absl::MutexLock lock(lifetime->mu);
+    KVCacheStore* self = lifetime->store;
+    if (self == nullptr) return;
+    if (status.ok()) {
+      MarkRecallDone(self->load_tracker_, self->dp_rank_str_,
+                     telemetry::metric_labels::kTierSharedStorage, block_hashes,
+                     start_ts);
+    } else {
+      MarkRecallFailed(self->load_tracker_, self->dp_rank_str_,
+                       telemetry::metric_labels::kTierSharedStorage,
+                       absl::IsNotFound(status)
+                           ? telemetry::metric_labels::kOutcomeNotFound
+                           : telemetry::metric_labels::kOutcomeTransferFailed,
+                       block_hashes, start_ts);
     }
   });
 }

@@ -262,12 +262,15 @@ struct MockTransferManager {
 
   int h2d_read_from_backend_calls = 0;
   int d2h_write_to_backend_calls = 0;
+  int direct_read_from_backend_calls = 0;
+  int direct_write_to_backend_calls = 0;
   absl::Status backend_transfer_status = absl::OkStatus();
   absl::Status backend_future_status = absl::OkStatus();
   std::vector<kv_cache::backends::BlockKey> last_h2d_backend_keys;
   std::vector<kv_cache::backends::BlockKey> last_d2h_backend_keys;
   std::vector<int64_t> last_backend_src_block_ids;
   std::vector<int64_t> last_backend_dst_block_ids;
+  std::vector<int64_t> last_direct_device_block_ids;
 
   absl::StatusOr<raiden::PjRtCopyFuture> H2dReadFromBackend(
       absl::Span<const std::shared_ptr<kv_cache::backends::KVBackend>> backends,
@@ -323,6 +326,34 @@ struct MockTransferManager {
         std::move(backend)};
     return D2hWriteToBackend(absl::MakeSpan(b), block_keys,
                              src_device_block_ids, dst_host_block_ids);
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids) {
+    ++direct_write_to_backend_calls;
+    last_direct_device_block_ids = src_device_block_ids;
+    if (!backend_transfer_status.ok()) return backend_transfer_status;
+    if (!backend_future_status.ok()) {
+      return raiden::PjRtCopyFuture(xla::Future<>(backend_future_status),
+                                    /*holds=*/{});
+    }
+    return raiden::PjRtCopyFuture(xla::Future<>(absl::OkStatus()),
+                                  /*holds=*/{});
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& dst_device_block_ids) {
+    ++direct_read_from_backend_calls;
+    last_direct_device_block_ids = dst_device_block_ids;
+    if (!backend_transfer_status.ok()) return backend_transfer_status;
+    if (!backend_future_status.ok()) {
+      return raiden::PjRtCopyFuture(xla::Future<>(backend_future_status),
+                                    /*holds=*/{});
+    }
+    return raiden::PjRtCopyFuture(xla::Future<>(absl::OkStatus()),
+                                  /*holds=*/{});
   }
 };
 

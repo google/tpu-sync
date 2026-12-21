@@ -394,8 +394,11 @@ grpc::Status WorkerServiceImpl::TransferBackendBuffers(
   // entry i describes exactly one block. The equivalent check used to live in
   // RaidenController::BuildTransferBuffersRequest, which this RPC bypasses
   // entirely, so it is enforced server-side here instead.
+  // Direct storage allows empty host_block_ids (required on RECALL).
+  const bool use_direct_storage = spec.use_direct_storage();
   if (request->hbm_block_ids_size() != num_blocks ||
-      request->host_block_ids_size() != num_blocks) {
+      (request->host_block_ids_size() != num_blocks &&
+       !(use_direct_storage && request->host_block_ids().empty()))) {
     LOG(ERROR) << "[Worker] Block id count mismatch: hbm_block_ids ("
                << request->hbm_block_ids_size() << "), host_block_ids ("
                << request->host_block_ids_size() << "), block_hashes ("
@@ -421,6 +424,18 @@ grpc::Status WorkerServiceImpl::TransferBackendBuffers(
         static_cast<int32_t>(absl::StatusCode::kFailedPrecondition));
     response->set_message(
         absl::StrCat("No backend registered for backend_name: ", backend_name));
+    return grpc::Status::OK;
+  }
+
+  if (use_direct_storage && !driver->SupportsDirectStorage()) {
+    LOG(ERROR) << "[Worker] Backend '" << backend_name
+               << "' does not support direct storage transfers";
+    response->set_success(false);
+    response->set_error_code(
+        static_cast<int32_t>(absl::StatusCode::kInvalidArgument));
+    response->set_message(
+        absl::StrCat("Backend '", backend_name,
+                     "' does not support direct storage transfers"));
     return grpc::Status::OK;
   }
 
@@ -456,6 +471,65 @@ grpc::Status WorkerServiceImpl::TransferBackendBuffers(
                                request->hbm_block_ids().end());
   std::vector<int64_t> host_ids(request->host_block_ids().begin(),
                                 request->host_block_ids().end());
+
+  if (use_direct_storage) {
+    absl::Status status;
+    switch (request->direction()) {
+      case ::tpu_sync::proto::TRANSFER_DIR_OFFLOAD: {
+        // Dispatch direct `HBM -> Storage` first and, when `host_ids` is also
+        // present (standard `KVCacheStore::Save`), fan out `HBM -> Host DRAM`
+        // in parallel before awaiting both futures.
+        absl::StatusOr<raiden::PjRtCopyFuture> direct_future =
+            transfer_manager_.DirectWriteToBackend(
+                block_keys, /*src_device_block_ids=*/hbm_ids);
+        if (!direct_future.ok()) {
+          status = direct_future.status();
+        } else if (host_ids.empty()) {
+          status = direct_future->Await();
+        } else {
+          const std::vector<int64_t> copy_sizes(num_blocks, 1);
+          absl::StatusOr<raiden::PjRtCopyFuture> d2h_future =
+              transfer_manager_.D2h(hbm_ids, host_ids, copy_sizes);
+          if (!d2h_future.ok()) {
+            direct_future->Await().IgnoreError();
+            status = d2h_future.status();
+          } else {
+            absl::Status direct_status = direct_future->Await();
+            absl::Status d2h_status = d2h_future->Await();
+            status = !direct_status.ok() ? direct_status : d2h_status;
+          }
+        }
+        break;
+      }
+      case ::tpu_sync::proto::TRANSFER_DIR_RECALL: {
+        if (!host_ids.empty()) {
+          status = absl::InvalidArgumentError(
+              "Direct storage RECALL requires empty host_block_ids");
+          break;
+        }
+        absl::StatusOr<raiden::PjRtCopyFuture> direct_future =
+            transfer_manager_.DirectReadFromBackend(
+                block_keys, /*dst_device_block_ids=*/hbm_ids);
+        status = !direct_future.ok() ? direct_future.status()
+                                     : direct_future->Await();
+        break;
+      }
+      default:
+        status = absl::InvalidArgumentError(absl::StrCat(
+            "Unsupported transfer direction: ", request->direction()));
+        break;
+    }
+    if (!status.ok()) {
+      LOG(ERROR) << "[Worker] Direct backend transfer failed: " << status;
+      response->set_success(false);
+      response->set_error_code(static_cast<int32_t>(status.code()));
+      response->set_message(status.message());
+      return grpc::Status::OK;
+    }
+    response->set_success(true);
+    response->set_message("SUCCESS");
+    return grpc::Status::OK;
+  }
 
   // The id vectors FLIP ORDER between the two directions, and both parameters
   // are std::vector<int64_t> -- passing (hbm_ids, host_ids) to both compiles

@@ -247,6 +247,34 @@ inline constexpr bool has_h2d_read_from_backend_v =
     has_h2d_read_from_backend<T>::value;
 
 template <typename T, typename = void>
+struct has_direct_write_to_backend : std::false_type {};
+
+template <typename T>
+struct has_direct_write_to_backend<
+    T,
+    std::void_t<decltype(std::declval<T&>().DirectWriteToBackend(
+        std::declval<const std::vector<kv_cache::backends::BlockKey>&>(),
+        std::declval<const std::vector<int64_t>&>()))>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool has_direct_write_to_backend_v =
+    has_direct_write_to_backend<T>::value;
+
+template <typename T, typename = void>
+struct has_direct_read_from_backend : std::false_type {};
+
+template <typename T>
+struct has_direct_read_from_backend<
+    T,
+    std::void_t<decltype(std::declval<T&>().DirectReadFromBackend(
+        std::declval<const std::vector<kv_cache::backends::BlockKey>&>(),
+        std::declval<const std::vector<int64_t>&>()))>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool has_direct_read_from_backend_v =
+    has_direct_read_from_backend<T>::value;
+
+template <typename T, typename = void>
 struct has_get_kv_backend : std::false_type {};
 
 template <typename T>
@@ -392,6 +420,12 @@ class KVManagerHolder {
             backends,
         const std::vector<kv_cache::backends::BlockKey>& block_keys,
         const std::vector<int64_t>& src_host_block_ids,
+        const std::vector<int64_t>& dst_device_block_ids) = 0;
+    virtual absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+        const std::vector<kv_cache::backends::BlockKey>& block_keys,
+        const std::vector<int64_t>& src_device_block_ids) = 0;
+    virtual absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+        const std::vector<kv_cache::backends::BlockKey>& block_keys,
         const std::vector<int64_t>& dst_device_block_ids) = 0;
 
     // Returns the backend plugin registered for the specified backend name, or
@@ -678,6 +712,32 @@ class KVManagerHolder {
             "manager.");
       }
     }
+    absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+        const std::vector<kv_cache::backends::BlockKey>& block_keys,
+        const std::vector<int64_t>& src_device_block_ids) override {
+      if constexpr (internal::has_direct_write_to_backend_v<T>) {
+        return impl_->DirectWriteToBackend(block_keys, src_device_block_ids);
+      } else if constexpr (internal::has_direct_write_to_backend_v<BaseT>) {
+        return base().DirectWriteToBackend(block_keys, src_device_block_ids);
+      } else {
+        return absl::UnimplementedError(
+            "DirectWriteToBackend is not implemented by the underlying "
+            "transfer manager.");
+      }
+    }
+    absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+        const std::vector<kv_cache::backends::BlockKey>& block_keys,
+        const std::vector<int64_t>& dst_device_block_ids) override {
+      if constexpr (internal::has_direct_read_from_backend_v<T>) {
+        return impl_->DirectReadFromBackend(block_keys, dst_device_block_ids);
+      } else if constexpr (internal::has_direct_read_from_backend_v<BaseT>) {
+        return base().DirectReadFromBackend(block_keys, dst_device_block_ids);
+      } else {
+        return absl::UnimplementedError(
+            "DirectReadFromBackend is not implemented by the underlying "
+            "transfer manager.");
+      }
+    }
 
     std::shared_ptr<kv_cache::backends::KVBackend> GetKVBackend(
         absl::string_view backend_name) const override {
@@ -924,6 +984,24 @@ class KVManagerHolder {
     const std::shared_ptr<kv_cache::backends::KVBackend> b[] = {backend};
     return H2dReadFromBackend(absl::MakeSpan(b), block_keys, src_host_block_ids,
                               dst_device_block_ids);
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectWriteToBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& src_device_block_ids) const {
+    if (!self_) {
+      return absl::InternalError("KVManagerHolder is null");
+    }
+    return self_->DirectWriteToBackend(block_keys, src_device_block_ids);
+  }
+
+  absl::StatusOr<raiden::PjRtCopyFuture> DirectReadFromBackend(
+      const std::vector<kv_cache::backends::BlockKey>& block_keys,
+      const std::vector<int64_t>& dst_device_block_ids) const {
+    if (!self_) {
+      return absl::InternalError("KVManagerHolder is null");
+    }
+    return self_->DirectReadFromBackend(block_keys, dst_device_block_ids);
   }
 
   // Returns the backend plugin registered for the specified backend name, or

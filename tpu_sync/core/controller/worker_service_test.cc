@@ -22,6 +22,7 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
@@ -34,6 +35,7 @@
 #include "tpu_sync/core/controller/worker_service_impl.h"
 #include "tpu_sync/core/kv_manager_holder.h"
 #include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/kv_cache_offload/backends/storage/posix_backend.h"
 #include "tpu_sync/kv_cache_offload/kv_cache_store_backend_factory.h"
 #include "tpu_sync/proto/worker_service.grpc.pb.h"
 #include "tpu_sync/proto/worker_service.pb.h"
@@ -772,6 +774,88 @@ TEST_F(WorkerServiceTest,
                        HasSubstr("Out-of-upper-bound error code")));
 
   raw_server->Shutdown();
+}
+
+TEST_F(WorkerServiceTest, TransferBackendBuffersDirectStorageFanoutAndChecks) {
+  class DirectStorageBackend
+      : public kv_cache::backends::storage::PosixKVBackend {
+   public:
+    using PosixKVBackend::PosixKVBackend;
+    bool SupportsDirectStorage() const override { return true; }
+  };
+
+  MockTransferManager mock_mgr;
+  kv_cache::BackendConfig posix_cfg;
+  posix_cfg.type = "posix";
+  posix_cfg.parallelism.tp_rank = 0;
+  posix_cfg.parallelism.tp_size = 1;
+  mock_mgr.RegisterKVBackends({posix_cfg});
+
+  auto direct_backend = std::make_shared<DirectStorageBackend>(
+      "direct", absl::flat_hash_map<std::string, std::string>{});
+  direct_backend->set_mapper(
+      std::make_shared<kv_cache::backends::storage::PosixPathMapper>(
+          "/tmp", "model",
+          kv_cache::backends::ParallelismConfig{.tp_size = 1, .tp_rank = 0}));
+  mock_mgr.backends["direct"] = direct_backend;
+  test_server_->service->SetTransferManager(KVManagerHolder(&mock_mgr));
+
+  // 1. Direct OFFLOAD with host_block_ids fans out DirectWriteToBackend + D2h.
+  ::tpu_sync::proto::TransferBackendBuffersRequest offload_req;
+  offload_req.set_direction(::tpu_sync::proto::TRANSFER_DIR_OFFLOAD);
+  offload_req.add_block_hashes("blk_0");
+  offload_req.add_hbm_block_ids(3);
+  offload_req.add_host_block_ids(7);
+  auto* offload_spec = offload_req.add_backend_specs();
+  offload_spec->set_name("direct");
+  offload_spec->set_use_direct_storage(true);
+  EXPECT_TRUE(
+      test_server_->client->TransferBackendBuffers(offload_req).Await().ok());
+  EXPECT_EQ(mock_mgr.direct_write_to_backend_calls, 1);
+  EXPECT_EQ(mock_mgr.d2h_write_to_backend_calls, 0);
+  EXPECT_EQ(mock_mgr.d2h_calls, 1);
+  EXPECT_THAT(mock_mgr.last_direct_device_block_ids, ElementsAre(3));
+  EXPECT_THAT(mock_mgr.last_src_offsets, ElementsAre(3));
+  EXPECT_THAT(mock_mgr.last_dst_offsets, ElementsAre(7));
+
+  // 2. Hostless direct OFFLOAD skips D2h and calls only DirectWriteToBackend.
+  ::tpu_sync::proto::TransferBackendBuffersRequest hostless_offload =
+      offload_req;
+  hostless_offload.clear_host_block_ids();
+  EXPECT_TRUE(test_server_->client->TransferBackendBuffers(hostless_offload)
+                  .Await()
+                  .ok());
+  EXPECT_EQ(mock_mgr.direct_write_to_backend_calls, 2);
+  EXPECT_EQ(mock_mgr.d2h_calls, 1);
+
+  // 3. Direct RECALL with empty host_block_ids calls DirectReadFromBackend.
+  ::tpu_sync::proto::TransferBackendBuffersRequest recall_req;
+  recall_req.set_direction(::tpu_sync::proto::TRANSFER_DIR_RECALL);
+  recall_req.add_block_hashes("blk_0");
+  recall_req.add_hbm_block_ids(5);
+  auto* recall_spec = recall_req.add_backend_specs();
+  recall_spec->set_name("direct");
+  recall_spec->set_use_direct_storage(true);
+  EXPECT_TRUE(
+      test_server_->client->TransferBackendBuffers(recall_req).Await().ok());
+  EXPECT_EQ(mock_mgr.direct_read_from_backend_calls, 1);
+  EXPECT_EQ(mock_mgr.h2d_read_from_backend_calls, 0);
+  EXPECT_THAT(mock_mgr.last_direct_device_block_ids, ElementsAre(5));
+
+  // 4. Direct RECALL rejects non-empty host_block_ids.
+  ::tpu_sync::proto::TransferBackendBuffersRequest bad_recall = recall_req;
+  bad_recall.add_host_block_ids(1);
+  EXPECT_THAT(test_server_->client->TransferBackendBuffers(bad_recall).Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("empty host_block_ids")));
+
+  // 5. use_direct_storage=true on a non-direct backend is rejected.
+  ::tpu_sync::proto::TransferBackendBuffersRequest non_direct_req = recall_req;
+  non_direct_req.mutable_backend_specs(0)->set_name("posix");
+  EXPECT_THAT(
+      test_server_->client->TransferBackendBuffers(non_direct_req).Await(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("does not support direct storage")));
 }
 }  // namespace
 }  // namespace controller

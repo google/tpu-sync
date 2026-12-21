@@ -429,14 +429,18 @@ class KVCacheStore {
   //   - Loaded from local host DRAM   -> HOST_AND_HBM
   //   - Loaded from a peer            -> nothing is recorded at all.
   //   - Recalled from SHARED_STORAGE  -> published into the host LRU as an
-  //                                      unpinned HOST_AND_HBM entry.
+  //                                      unpinned HOST_AND_HBM entry when
+  //                                      staged via Host DRAM, or nothing is
+  //                                      recorded when recalled via Direct
+  //                                      Storage (`SupportsDirectStorage()`).
   //
-  // A peer load leaves no entry because there is nothing here to describe: no
+  // A peer load or Direct Storage recall leaves no entry in tier 0 because no
   // local host copy is kept, so the entry could only say HBM with
   // host_block_id -1 -- which Evict cannot reclaim (it takes HOST and
   // HOST_AND_HBM only) and which nothing would ever remove. A later lookup()
-  // of such a hash is therefore a miss, and the caller's own block manager is
-  // what remembers it already owns the device block.
+  // therefore falls through tier 0 (for Direct Storage, back to
+  // SHARED_STORAGE), and the caller's own block manager remembers it owns the
+  // device block.
   //
   using PollLoadStatusResult = BlockTracker::StatusResult;
   PollLoadStatusResult PollLoadStatus();
@@ -665,6 +669,7 @@ class KVCacheStore {
   // Monitor and sweep knobs from the tier-0 BackendConfig, with zeros
   // resolved to the built-in defaults in Create.
   StoreMonitorConfig monitor_config_;
+  bool enable_direct_storage_ = false;
   // Pressure-episode state, touched only by SweepOnce on the monitor's
   // thread. One episode = the run of sweep steps from free blocks falling
   // below the low watermark until they recover to the high watermark (or
@@ -763,6 +768,15 @@ class KVCacheStore {
   // Must be called without `mutex_` held.
   void LoadFromSecondaryBackend(absl::Span<const std::string> block_hashes,
                                 absl::Span<const int> device_block_ids);
+
+  // Direct Storage (`SupportsDirectStorage()`) recall counterpart to
+  // `LoadFromSecondaryBackend`: reads straight into `device_block_ids` on TPU
+  // HBM without allocating Host DRAM staging slots or modifying `backends_[0]`.
+  // Must be called without `mutex_` held.
+  void LoadFromDirectStorageBackend(
+      const std::shared_ptr<KVCacheStoreBackend>& secondary_backend,
+      absl::Span<const std::string> block_hashes,
+      absl::Span<const int> device_block_ids);
 
  public:
   // Lowers the outstanding-write-through bound so a test can reach it without

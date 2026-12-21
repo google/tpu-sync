@@ -1105,6 +1105,36 @@ NumaAwareKVCacheManager::H2dReadFromBackend(
   return raiden::JoinPjRtCopyFutures(futures);
 }
 
+absl::StatusOr<raiden::PjRtCopyFuture>
+NumaAwareKVCacheManager::DirectWriteToBackend(
+    const std::vector<kv_cache::backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& src_device_block_ids) {
+  if (sub_managers_.size() != 1) {
+    return absl::UnimplementedError(
+        "Direct Storage needs exactly 1 sub-manager");
+  }
+  if (sub_managers_[0] == nullptr || sub_managers_[0]->base() == nullptr) {
+    return raiden::PjRtCopyFuture();
+  }
+  return sub_managers_[0]->base()->DirectWriteToBackend(block_keys,
+                                                        src_device_block_ids);
+}
+
+absl::StatusOr<raiden::PjRtCopyFuture>
+NumaAwareKVCacheManager::DirectReadFromBackend(
+    const std::vector<kv_cache::backends::BlockKey>& block_keys,
+    const std::vector<int64_t>& dst_device_block_ids) {
+  if (sub_managers_.size() != 1) {
+    return absl::UnimplementedError(
+        "Direct Storage needs exactly 1 sub-manager");
+  }
+  if (sub_managers_[0] == nullptr || sub_managers_[0]->base() == nullptr) {
+    return raiden::PjRtCopyFuture();
+  }
+  return sub_managers_[0]->base()->DirectReadFromBackend(block_keys,
+                                                         dst_device_block_ids);
+}
+
 std::shared_ptr<kv_cache::backends::KVBackend>
 NumaAwareKVCacheManager::GetKVBackend(absl::string_view backend_name) const {
   for (const auto& sub_mgr : sub_managers_) {

@@ -29,9 +29,11 @@
 
 #include "tpu_sync/core/numa_thread_pool.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -59,12 +61,11 @@ class TilingUtilsTest : public ::testing::TestWithParam<TilingMethod> {
       return ::tpu_raiden::weight_sync::TileBuffer(src_linear, dst_tiled, shape,
                                                    layout, numa_node);
     }
-    int64_t linear_bytes =
-        xla::ShapeUtil::ElementsIn(shape) *
-        xla::ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
-    int64_t tiled_bytes =
-        GetTiledBufferElements(shape) *
-        xla::ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
+    xla::Shape tiled_shape = shape;
+    *tiled_shape.mutable_layout() = layout;
+    int64_t linear_bytes = xla::ShapeUtil::ByteSizeOf(tiled_shape);
+    ABSL_ASSIGN_OR_RETURN(int64_t tiled_bytes,
+                          GetTiledBufferBytes(tiled_shape));
     std::memcpy(dst_tiled, src_linear, linear_bytes);
     return ::tpu_raiden::weight_sync::TileBufferInPlace(
         dst_tiled, tiled_bytes, shape, layout, numa_node);
@@ -2511,6 +2512,195 @@ TEST(TilingReferenceLargeTest, ParallelPathMatchesReference) {
                             xla::BF16, {2100, 2049}, {0, 1},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
+}
+
+xla::Shape MakePacked4BitShape(xla::PrimitiveType type,
+                               absl::Span<const int64_t> dims,
+                               absl::Span<const int64_t> minor_to_major,
+                               absl::Span<const xla::Tile> tiles) {
+  xla::Shape shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      type, dims, minor_to_major, tiles);
+  shape.mutable_layout()->set_element_size_in_bits(4);
+  return shape;
+}
+
+void VerifyPacked4BitAgainstXlaReference(const xla::Shape& shape,
+                                         bool verify_against_xla = true) {
+  const int64_t logical_elements = xla::ShapeUtil::ElementsIn(shape);
+  const int64_t linear_bytes = xla::ShapeUtil::ByteSizeOf(shape);
+  TF_ASSERT_OK_AND_ASSIGN(const int64_t tiled_bytes, GetTiledBufferBytes(shape));
+  EXPECT_EQ(linear_bytes, (logical_elements + 1) / 2);
+  EXPECT_EQ(tiled_bytes, (GetTiledBufferElements(shape) + 1) / 2);
+
+  std::mt19937 rng(42 + static_cast<uint32_t>(logical_elements));
+  std::vector<uint8_t> src_linear(linear_bytes);
+  for (int64_t i = 0; i < linear_bytes; ++i) {
+    src_linear[i] = static_cast<uint8_t>(rng() & 0xFF);
+  }
+  if (logical_elements % 2 != 0 && !src_linear.empty()) {
+    src_linear.back() &= 0x0F;
+  }
+
+  // Out-of-place TileBuffer (pre-fill with non-zero sentinel to verify
+  // padding is zeroed).
+  std::vector<uint8_t> dst_tiled(tiled_bytes, 0xAA);
+  ABSL_ASSERT_OK(
+      TileBuffer(src_linear.data(), dst_tiled.data(), shape, shape.layout()));
+
+  // Verify exact bit-level agreement with XLA's LinearIndexForNestedTiling.
+  if (verify_against_xla && !shape.layout().tiles().empty()) {
+    std::vector<uint8_t> expected_tiled(tiled_bytes, 0);
+    xla::Shape standard_shape =
+        xla::ShapeUtil::MakeShape(shape.element_type(), shape.dimensions());
+    xla::ShapeUtil::ForEachIndexNoStatus(
+        shape, [&](absl::Span<const int64_t> indices) -> bool {
+          const int64_t linear_idx =
+              xla::IndexUtil::MultidimensionalIndexToLinearIndex(standard_shape,
+                                                                 indices);
+          const int64_t physical_idx =
+              xla::LayoutUtil::LinearIndexForNestedTiling(shape, indices);
+          const uint8_t nibble =
+              (src_linear[linear_idx / 2] >> ((linear_idx & 1) * 4)) & 0x0F;
+          expected_tiled[physical_idx / 2] |=
+              static_cast<uint8_t>(nibble << ((physical_idx & 1) * 4));
+          return true;
+        });
+    EXPECT_EQ(dst_tiled, expected_tiled);
+  } else if (shape.layout().tiles().empty()) {
+    EXPECT_EQ(dst_tiled, src_linear);
+  }
+
+  // Out-of-place DetileBuffer round-trip.
+  std::vector<uint8_t> dst_linear(linear_bytes, 0x55);
+  ABSL_ASSERT_OK(
+      DetileBuffer(dst_tiled.data(), dst_linear.data(), shape, shape.layout()));
+  EXPECT_EQ(dst_linear, src_linear);
+
+  // In-place TileBufferInPlace matches out-of-place TileBuffer.
+  std::vector<uint8_t> inplace_buf(tiled_bytes, 0xCC);
+  std::memcpy(inplace_buf.data(), src_linear.data(), linear_bytes);
+  ABSL_ASSERT_OK(TileBufferInPlace(inplace_buf.data(), inplace_buf.size(),
+                                   shape, shape.layout()));
+  EXPECT_EQ(inplace_buf, dst_tiled);
+}
+
+TEST(TilingUtils4BitTest, PredicatesAndGetTiledBufferBytes) {
+  const xla::Shape aligned =
+      MakePacked4BitShape(xla::F4E2M1FN, {4, 64, 256}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})});
+  EXPECT_FALSE(IsStandardRowMajorTiled(aligned, aligned.layout()));
+  EXPECT_FALSE(IsStandardColMajorTiled(aligned, aligned.layout()));
+  EXPECT_EQ(GetTiledBufferElements(aligned), 4 * 64 * 256);
+  EXPECT_THAT(GetTiledBufferBytes(aligned),
+              absl_testing::IsOkAndHolds((4 * 64 * 256) / 2));
+
+  const xla::Shape padded =
+      MakePacked4BitShape(xla::F4E2M1FN, {2, 13, 130}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})});
+  // Ceil(13/8)*8 = 16, Ceil(130/128)*128 = 256.
+  EXPECT_EQ(GetTiledBufferElements(padded), 2 * 16 * 256);
+  EXPECT_THAT(GetTiledBufferBytes(padded),
+              absl_testing::IsOkAndHolds((2 * 16 * 256) / 2));
+
+  const xla::Shape col_major = MakePacked4BitShape(
+      xla::S4, {16, 128}, {0, 1}, {xla::Tile({8, 128}), xla::Tile({8, 1})});
+  EXPECT_FALSE(IsStandardColMajorTiled(col_major, col_major.layout()));
+  // Column-major {0, 1} puts dim 0 (16) in the minor tile dim (128) and dim 1
+  // (128) in the major tile dim (8): Ceil(128/8)*8 * Ceil(16/128)*128 = 16384.
+  EXPECT_THAT(GetTiledBufferBytes(col_major),
+              absl_testing::IsOkAndHolds((128 * 128) / 2));
+
+  // Whole-byte shapes still multiply by ByteSizeOfPrimitiveType.
+  const xla::Shape bf16 = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::BF16, {16, 128}, {1, 0}, {xla::Tile({8, 128}), xla::Tile({2, 1})});
+  EXPECT_THAT(GetTiledBufferBytes(bf16),
+              absl_testing::IsOkAndHolds(16 * 128 * 2));
+}
+
+TEST(TilingUtils4BitTest, AlignedAndPaddedRowMajor4BitFastPath) {
+  VerifyPacked4BitAgainstXlaReference(
+      MakePacked4BitShape(xla::F4E2M1FN, {4, 64, 256}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})}));
+  VerifyPacked4BitAgainstXlaReference(
+      MakePacked4BitShape(xla::F4E2M1FN, {2, 13, 130}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})}));
+  VerifyPacked4BitAgainstXlaReference(MakePacked4BitShape(
+      xla::S4, {17, 130}, {1, 0}, {xla::Tile({8, 128}), xla::Tile({8, 1})}));
+  VerifyPacked4BitAgainstXlaReference(MakePacked4BitShape(
+      xla::U4, {9, 258}, {1, 0}, {xla::Tile({8, 128}), xla::Tile({8, 1})}));
+}
+
+TEST(TilingUtils4BitTest, FallbackOddWidthColMajor1DAndUntiled) {
+  // Odd width & odd total elements -> general nibble fallback.
+  VerifyPacked4BitAgainstXlaReference(
+      MakePacked4BitShape(xla::F4E2M1FN, {3, 7, 11}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})}));
+  // Column-major 4-bit -> general nibble fallback.
+  VerifyPacked4BitAgainstXlaReference(
+      MakePacked4BitShape(xla::F4E2M1FN, {16, 128}, {0, 1},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})}));
+  // 1D tiled 4-bit -> general nibble fallback.
+  VerifyPacked4BitAgainstXlaReference(MakePacked4BitShape(
+      xla::F4E2M1FN, {250}, {0}, {xla::Tile({128}), xla::Tile({8, 1})}));
+  // Untiled 4-bit (both odd and even element counts).
+  VerifyPacked4BitAgainstXlaReference(
+      MakePacked4BitShape(xla::F4E2M1FN, {3, 7, 11}, {2, 1, 0}, {}));
+  VerifyPacked4BitAgainstXlaReference(
+      MakePacked4BitShape(xla::F4E2M1FN, {4, 16, 32}, {2, 1, 0}, {}));
+}
+
+TEST(TilingUtils4BitTest, ParallelLarge4BitShapeRoundTrip) {
+  // 4 * 2049 * 2100 / 2 = ~8.6 MB (> 8 MB parallelization threshold), with
+  // padding in both tiled dimensions.
+  const xla::Shape large =
+      MakePacked4BitShape(xla::F4E2M1FN, {4, 2049, 2100}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})});
+  VerifyPacked4BitAgainstXlaReference(large, /*verify_against_xla=*/false);
+}
+
+TEST(TilingUtils4BitTest, InPlaceCapacityTooSmallReturnsError) {
+  const xla::Shape shape =
+      MakePacked4BitShape(xla::F4E2M1FN, {2, 13, 130}, {2, 1, 0},
+                          {xla::Tile({8, 128}), xla::Tile({8, 1})});
+  TF_ASSERT_OK_AND_ASSIGN(const int64_t required_bytes,
+                       GetTiledBufferBytes(shape));
+  std::vector<uint8_t> buf(required_bytes - 1, 0);
+  EXPECT_THAT(TileBufferInPlace(buf.data(), buf.size(), shape, shape.layout()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(TilingUtils4BitTest, UnsupportedSubByteLayoutsReturnInvalidArgument) {
+  auto make_sub_byte = [](xla::PrimitiveType type, int64_t elem_bits,
+                          absl::Span<const xla::Tile> tiles) {
+    xla::Shape shape = xla::ShapeUtil::MakeShapeWithDenseLayout(type, {16, 128},
+                                                                {1, 0}, tiles);
+    shape.mutable_layout()->set_element_size_in_bits(elem_bits);
+    return shape;
+  };
+  const std::vector<xla::Tile> kTiles = {xla::Tile({8, 128})};
+  const std::vector<xla::Shape> unsupported_shapes = {
+      make_sub_byte(xla::S2, 2, kTiles),   make_sub_byte(xla::S2, 2, {}),
+      make_sub_byte(xla::PRED, 1, kTiles), make_sub_byte(xla::PRED, 1, {}),
+      make_sub_byte(xla::S8, 4, kTiles),
+  };
+
+  std::vector<uint8_t> buf_a(4096, 0);
+  std::vector<uint8_t> buf_b(4096, 0);
+  for (const xla::Shape& shape : unsupported_shapes) {
+    EXPECT_THAT(GetTiledBufferBytes(shape),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument))
+        << shape.ToString(/*print_layout=*/true);
+    EXPECT_THAT(TileBuffer(buf_a.data(), buf_b.data(), shape, shape.layout()),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument))
+        << shape.ToString(/*print_layout=*/true);
+    EXPECT_THAT(DetileBuffer(buf_a.data(), buf_b.data(), shape, shape.layout()),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument))
+        << shape.ToString(/*print_layout=*/true);
+    EXPECT_THAT(
+        TileBufferInPlace(buf_a.data(), buf_a.size(), shape, shape.layout()),
+        absl_testing::StatusIs(absl::StatusCode::kInvalidArgument))
+        << shape.ToString(/*print_layout=*/true);
+  }
 }
 
 }  // namespace

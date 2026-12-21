@@ -1773,6 +1773,121 @@ class WeightSynchronizerTorchTest(parameterized.TestCase):
     ws_dst.h2d()
     self._assert_bit_exact(dst_tensors, expected, "rebound_after_mismatch")
 
+  def test_fp4_e2m1fn_x2_direct_sync(self):
+    """Verifies bit-exact TPU sync directly into torch.float4_e2m1fn_x2.
+
+    Covers both fp4 -> fp4 (exercising both DetileBuffer and TileBuffer on
+    XLA's native F4E2M1FN T(8,128)(8,1)E(4) layout) and uint8 -> fp4 (matching
+    trainers that publish packed 4-bit weights as a 1-byte [E, K, N/2] view).
+    """
+    # Packed x2 shapes: (4, 64, 128) -> logical F4E2M1FN[4, 64, 256] (aligned);
+    # (2, 13, 65) -> logical F4E2M1FN[2, 13, 130] (padded in both H and W).
+    shapes = ((4, 64, 128), (2, 13, 65))
+    probe = torch.empty(
+        shapes[0], dtype=torch.float4_e2m1fn_x2, device=self.device
+    )
+    if probe.untyped_storage().nbytes() != 2 * probe.nbytes:
+      self.skipTest(
+          "torch.empty(float4_e2m1fn_x2) is not F4-backed here "
+          f"(storage {probe.untyped_storage().nbytes()} for nbytes "
+          f"{probe.nbytes})"
+      )
+    del probe
+
+    cpu_u8_list = []
+    for idx, shape in enumerate(shapes):
+      gen = torch.Generator().manual_seed(77_001 + idx)
+      cpu_u8_list.append(
+          torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8)
+      )
+
+    # Case 1: fp4 -> fp4 (DetileBuffer4Bit + TileBuffer4Bit against XLA TPU).
+    src_fp4 = [
+        [u8.view(torch.float4_e2m1fn_x2).to(self.device)] for u8 in cpu_u8_list
+    ]
+    dst_fp4 = [
+        [
+            torch.zeros(shape, dtype=torch.uint8)
+            .view(torch.float4_e2m1fn_x2)
+            .to(self.device)
+        ]
+        for shape in shapes
+    ]
+    torch.accelerator.synchronize()
+    for t in [s[0] for s in src_fp4] + [d[0] for d in dst_fp4]:
+      self.assertEqual(t.untyped_storage().nbytes(), 2 * t.nbytes)
+
+    ws_src_fp4 = WeightSynchronizer(
+        src_fp4, local_port=0, parallelism=1, bind_ip="127.0.0.1"
+    )
+    self.addCleanup(ws_src_fp4.shutdown)
+    ws_dst_fp4 = WeightSynchronizer(
+        dst_fp4, local_port=0, parallelism=1, bind_ip="127.0.0.1"
+    )
+    self.addCleanup(ws_dst_fp4.shutdown)
+
+    ws_src_fp4.push_weights([f"127.0.0.1:{ws_dst_fp4.local_port}"])
+    ws_dst_fp4.h2d()
+    torch.accelerator.synchronize()
+
+    total_packed_bytes = sum(u8.nbytes for u8 in cpu_u8_list)
+    src_detiled_bytes = ws_src_fp4.get_metrics()["total_detiled_bytes"]
+    dst_tiled_bytes = ws_dst_fp4.get_metrics()["total_tiled_bytes"]
+    self.assertGreater(src_detiled_bytes, 0)
+    self.assertLess(src_detiled_bytes, 2 * total_packed_bytes)
+    self.assertGreater(dst_tiled_bytes, 0)
+    self.assertLess(dst_tiled_bytes, 2 * total_packed_bytes)
+
+    for idx, expected_u8 in enumerate(cpu_u8_list):
+      got_u8 = dst_fp4[idx][0].cpu().view(torch.uint8)
+      self.assertTrue(
+          torch.equal(got_u8, expected_u8),
+          f"fp4 -> fp4 mismatch on layer {idx}",
+      )
+
+    # Case 2: uint8 [E, K, N/2] -> fp4 [E, K, N/2] (tunix#3535 wire format).
+    cpu_u8_v2 = []
+    for idx, shape in enumerate(shapes):
+      gen = torch.Generator().manual_seed(88_001 + idx)
+      cpu_u8_v2.append(
+          torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8)
+      )
+    src_u8 = [[u8.to(self.device)] for u8 in cpu_u8_v2]
+    dst_fp4_v2 = [
+        [
+            torch.zeros(shape, dtype=torch.uint8)
+            .view(torch.float4_e2m1fn_x2)
+            .to(self.device)
+        ]
+        for shape in shapes
+    ]
+    torch.accelerator.synchronize()
+    for d in dst_fp4_v2:
+      self.assertEqual(d[0].untyped_storage().nbytes(), 2 * d[0].nbytes)
+
+    ws_src_u8 = WeightSynchronizer(
+        src_u8, local_port=0, parallelism=1, bind_ip="127.0.0.1"
+    )
+    self.addCleanup(ws_src_u8.shutdown)
+    ws_dst_fp4.bind_weights(dst_fp4_v2)
+
+    ws_src_u8.push_weights([f"127.0.0.1:{ws_dst_fp4.local_port}"])
+    ws_dst_fp4.h2d()
+    torch.accelerator.synchronize()
+
+    dst_tiled_bytes_v2 = (
+        ws_dst_fp4.get_metrics()["total_tiled_bytes"] - dst_tiled_bytes
+    )
+    self.assertGreater(dst_tiled_bytes_v2, 0)
+    self.assertLess(dst_tiled_bytes_v2, 2 * total_packed_bytes)
+
+    for idx, expected_u8 in enumerate(cpu_u8_v2):
+      got_u8 = dst_fp4_v2[idx][0].cpu().view(torch.uint8)
+      self.assertTrue(
+          torch.equal(got_u8, expected_u8),
+          f"uint8 -> fp4 mismatch on layer {idx}",
+      )
+
 
 class WeightSynchronizerDeltaTest(parameterized.TestCase):
   """Delta weight sync on the PyTorch `WeightSynchronizer`."""

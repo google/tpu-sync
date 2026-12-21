@@ -31,12 +31,13 @@ cc_library(
         "//tpu_sync/core:numa_thread_pool",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@highway//:hwy",
         "@xla//xla:shape_util",
         "@xla//xla:util",
-        "@xla//xla/tsl/platform:errors",
     ],
 )
 
@@ -312,6 +313,7 @@ cc_test(
         "//tpu_sync/core:numa_thread_pool",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",

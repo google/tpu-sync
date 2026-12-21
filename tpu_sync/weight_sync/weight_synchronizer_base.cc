@@ -293,11 +293,10 @@ absl::Status WeightSynchronizerBase::InitDeviceBuffers(
         xla_layout = &dst_buffer.shape.layout();
       }
       if (xla_layout && !xla_layout->tiles().empty()) {
-        int64_t itemsize = xla::ShapeUtil::ByteSizeOfPrimitiveType(
-            dst_buffer.shape.element_type());
-        size_t physical_bytes =
-            tpu_raiden::weight_sync::GetTiledBufferElements(dst_buffer.shape) *
-            itemsize;
+        ABSL_ASSIGN_OR_RETURN(
+            const int64_t physical_bytes_signed,
+            tpu_raiden::weight_sync::GetTiledBufferBytes(dst_buffer.shape));
+        size_t physical_bytes = static_cast<size_t>(physical_bytes_signed);
         if (physical_bytes > 0) {
           shard_info.tiled_size = physical_bytes;
         }
@@ -1233,9 +1232,10 @@ WeightSynchronizerBase::TileShardLocked(
         "TileShard layer ", layer_idx, " shard ", shard_idx,
         ": host staging buffer is null for ", logical_bytes, " logical bytes"));
   }
-  const size_t physical_bytes =
-      tpu_raiden::weight_sync::GetTiledBufferElements(shard_hold.shape) *
-      xla::ShapeUtil::ByteSizeOfPrimitiveType(shard_hold.shape.element_type());
+  ABSL_ASSIGN_OR_RETURN(
+      const int64_t physical_bytes_signed,
+      tpu_raiden::weight_sync::GetTiledBufferBytes(shard_hold.shape));
+  const size_t physical_bytes = static_cast<size_t>(physical_bytes_signed);
   ABSL_ASSIGN_OR_RETURN(
       uint8_t* tiled_buffer_ptr,
       AcquireTiledScratchpadLocked(sp, physical_bytes, shard_hold.device));
@@ -1359,11 +1359,12 @@ absl::Status WeightSynchronizerBase::TileLayer(size_t layer_idx,
                if (!HasTiledLayout(shard_hold.shape)) return absl::OkStatus();
                const ShardBufferInfoBase& shard_info =
                    layers_[layer_idx].shards[i];
+               ABSL_ASSIGN_OR_RETURN(
+                   const int64_t physical_bytes_signed,
+                   tpu_raiden::weight_sync::GetTiledBufferBytes(
+                       shard_hold.shape));
                const size_t physical_bytes =
-                   tpu_raiden::weight_sync::GetTiledBufferElements(
-                       shard_hold.shape) *
-                   xla::ShapeUtil::ByteSizeOfPrimitiveType(
-                       shard_hold.shape.element_type());
+                   static_cast<size_t>(physical_bytes_signed);
                const size_t logical_bytes = static_cast<size_t>(
                    xla::ShapeUtil::ByteSizeOf(shard_hold.shape));
                if (physical_bytes > shard_info.host_size) {
@@ -1896,11 +1897,10 @@ xla::Future<> WeightSynchronizerBase::D2hShard(
 
   std::vector<xla::Future<>> shard_futures;
   if (is_tiled) {
-    int64_t itemsize = xla::ShapeUtil::ByteSizeOfPrimitiveType(
-        shard_hold.shape.element_type());
-    size_t physical_bytes =
-        tpu_raiden::weight_sync::GetTiledBufferElements(shard_hold.shape) *
-        itemsize;
+    ABSL_ASSIGN_OR_RETURN(
+        const int64_t physical_bytes_signed,
+        tpu_raiden::weight_sync::GetTiledBufferBytes(shard_hold.shape));
+    size_t physical_bytes = static_cast<size_t>(physical_bytes_signed);
 
     if (shard_idx >= tiled_scratchpads_.size() ||
         !tiled_scratchpads_[shard_idx]) {
@@ -3005,7 +3005,8 @@ absl::Status WeightSynchronizerBase::BindWeights(
 
   absl::MutexLock resolver_lock(device_buffer_resolver_mu_);
   ClearExplicitD2hState();
-  ReplaceBufferHolds(layer_buffers, /*allow_from_unbound=*/true);
+  ABSL_RETURN_IF_ERROR(
+      ReplaceBufferHolds(layer_buffers, /*allow_from_unbound=*/true));
   if (on_rebind != nullptr) {
     on_rebind();
   }
@@ -3033,7 +3034,7 @@ absl::Status WeightSynchronizerBase::CheckDeviceBuffersMatch(
   return absl::OkStatus();
 }
 
-void WeightSynchronizerBase::ReplaceBufferHolds(
+absl::Status WeightSynchronizerBase::ReplaceBufferHolds(
     const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
     bool allow_from_unbound) {
   std::vector<std::vector<raiden::BufferHoldAndAlias>> new_holds;
@@ -3050,11 +3051,10 @@ void WeightSynchronizerBase::ReplaceBufferHolds(
         xla_layout = &new_buffer.shape.layout();
       }
       if (xla_layout && !xla_layout->tiles().empty()) {
-        int64_t itemsize = xla::ShapeUtil::ByteSizeOfPrimitiveType(
-            new_buffer.shape.element_type());
-        size_t physical_bytes =
-            tpu_raiden::weight_sync::GetTiledBufferElements(new_buffer.shape) *
-            itemsize;
+        ABSL_ASSIGN_OR_RETURN(
+            const int64_t physical_bytes_signed,
+            tpu_raiden::weight_sync::GetTiledBufferBytes(new_buffer.shape));
+        size_t physical_bytes = static_cast<size_t>(physical_bytes_signed);
         if (physical_bytes > 0) {
           new_tiled_sizes[layer_idx][shard_idx] = physical_bytes;
         }
@@ -3065,7 +3065,7 @@ void WeightSynchronizerBase::ReplaceBufferHolds(
   }
   absl::MutexLock lock(buffer_holds_mu_);
   if (!allow_from_unbound && weights_unbound_) {
-    return;
+    return absl::OkStatus();
   }
   for (size_t layer_idx = 0; layer_idx < num_weight_layers_; ++layer_idx) {
     for (size_t shard_idx = 0; shard_idx < num_shards_; ++shard_idx) {
@@ -3077,6 +3077,7 @@ void WeightSynchronizerBase::ReplaceBufferHolds(
   }
   buffer_holds_ = std::move(new_holds);
   weights_unbound_ = false;
+  return absl::OkStatus();
 }
 
 void WeightSynchronizerBase::SetDeviceBufferResolver(
@@ -3101,7 +3102,8 @@ absl::Status WeightSynchronizerBase::RefreshDeviceBuffers() {
       std::vector<std::vector<raiden::RaidenBufferHandle>> layer_buffers,
       device_buffer_resolver_());
   ABSL_RETURN_IF_ERROR(CheckDeviceBuffersMatch(layer_buffers));
-  ReplaceBufferHolds(layer_buffers, /*allow_from_unbound=*/false);
+  ABSL_RETURN_IF_ERROR(
+      ReplaceBufferHolds(layer_buffers, /*allow_from_unbound=*/false));
   return absl::OkStatus();
 }
 

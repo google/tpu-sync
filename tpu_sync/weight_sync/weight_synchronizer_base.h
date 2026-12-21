@@ -870,7 +870,7 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Replaces buffer_holds_ with `layer_buffers`, which must have passed
   // CheckDeviceBuffersMatch(). When `allow_from_unbound` is false (refreshing
   // already-bound weights), leaves an intervening UnbindWeights() untouched.
-  void ReplaceBufferHolds(
+  absl::Status ReplaceBufferHolds(
       const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
       bool allow_from_unbound) ABSL_LOCKS_EXCLUDED(buffer_holds_mu_);
   // Rebinds the weights to the buffers `device_buffer_resolver_` returns. A

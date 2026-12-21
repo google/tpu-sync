@@ -28,15 +28,17 @@
 
 #include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "hwy/highway.h"
 #include "xla/index_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/errors.h"
 #include "xla/util.h"
 #include "tpu_sync/core/numa_thread_pool.h"
 
@@ -44,6 +46,9 @@ namespace tpu_raiden::weight_sync {
 
 bool IsStandardRowMajorTiled(const xla::Shape& shape,
                              const xla::Layout& layout) {
+  if (layout.element_size_in_bits() != 0 && layout.element_size_in_bits() < 8) {
+    return false;
+  }
   const int R = shape.dimensions().size();
   if (R < 1) return false;
   if (layout.minor_to_major().size() != R) return false;
@@ -117,6 +122,9 @@ bool IsStandardRowMajorTiled(const xla::Shape& shape,
 
 bool IsStandardColMajorTiled(const xla::Shape& shape,
                              const xla::Layout& layout) {
+  if (layout.element_size_in_bits() != 0 && layout.element_size_in_bits() < 8) {
+    return false;
+  }
   const int R = shape.dimensions().size();
   if (R < 2) return false;
   if (layout.minor_to_major().size() != R) return false;
@@ -2088,6 +2096,416 @@ absl::Status TileBufferInPlaceRowMajor(uint8_t* buffer, size_t buffer_capacity,
   return absl::OkStatus();
 }
 
+bool IsPacked4Bit(const xla::Shape& shape, const xla::Layout& layout) {
+  const xla::PrimitiveType type = shape.element_type();
+  return layout.element_size_in_bits() == 4 &&
+         xla::primitive_util::IsSubByteNonPredType(type) &&
+         xla::primitive_util::BitWidth(type) == 4;
+}
+
+absl::Status ValidateSupportedSubByteLayout(const xla::Shape& shape,
+                                            const xla::Layout& layout) {
+  const int64_t elem_bits = layout.element_size_in_bits();
+  if (elem_bits != 0 && elem_bits < 8 && !IsPacked4Bit(shape, layout)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Unsupported packed sub-byte layout: element_type=",
+        xla::primitive_util::LowercasePrimitiveTypeName(shape.element_type()),
+        ", element_size_in_bits=", elem_bits,
+        " (only packed 4-bit sub-byte types with element_size_in_bits=4 are "
+        "supported)."));
+  }
+  return absl::OkStatus();
+}
+
+// Returns true if |shape| and |layout| describe a row-major packed 4-bit tensor
+// with TPU sublane-packing layout T(tile_H, tile_W)(8, 1)E(4), where tile_H is
+// a multiple of 8 and both tile_W and the minor dimension W are even.
+bool IsStandardRowMajor4BitTiled(const xla::Shape& shape,
+                                 const xla::Layout& layout) {
+  if (!IsPacked4Bit(shape, layout)) return false;
+  const int R = shape.dimensions().size();
+  if (R < 2) return false;
+  if (layout.minor_to_major().size() != R) return false;
+  for (int i = 0; i < R; ++i) {
+    if (layout.minor_to_major(i) != R - 1 - i) {
+      return false;
+    }
+  }
+  if (layout.tiles().size() != 2) return false;
+  const auto& t0 = layout.tiles(0);
+  const auto& t1 = layout.tiles(1);
+  if (t0.dimensions().size() != 2 || t1.dimensions().size() != 2) {
+    return false;
+  }
+  const int64_t tile_H = t0.dimension(0);
+  const int64_t tile_W = t0.dimension(1);
+  if (tile_H <= 0 || tile_W <= 0 || tile_H % 8 != 0 || tile_W % 2 != 0) {
+    return false;
+  }
+  if (t1.dimension(0) != 8 || t1.dimension(1) != 1) {
+    return false;
+  }
+  const int64_t W = shape.dimensions(layout.minor_to_major(0));
+  return W % 2 == 0;
+}
+
+// Packs one (tile_H, tile_W) tile of a row-major packed 4-bit matrix into
+// T(tile_H, tile_W)(8, 1)E(4) layout. Each byte of src_batch_ptr holds two
+// adjacent columns (even column in bits [3:0], odd column in bits [7:4]); each
+// 32-bit word of dst_tile_ptr holds 8 consecutive rows for one column (row 0 in
+// bits [3:0] .. row 7 in bits [31:28]).
+void TileSingleTile4BitNoPadding(const uint8_t* src_batch_ptr,
+                                 uint8_t* dst_tile_ptr, int64_t tile_row,
+                                 int64_t tile_col, int64_t tile_H,
+                                 int64_t tile_W, int64_t linear_row_bytes) {
+  const int64_t num_groups = tile_H / 8;
+  const int64_t col_pair_start = (tile_col * tile_W) / 2;
+  const int64_t tile_col_pairs = tile_W / 2;
+  const int64_t group_stride_bytes = tile_W * 4;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    const int64_t r0 = tile_row * tile_H + g * 8;
+    const uint8_t* s0 =
+        src_batch_ptr + (r0 + 0) * linear_row_bytes + col_pair_start;
+    const uint8_t* s1 =
+        src_batch_ptr + (r0 + 1) * linear_row_bytes + col_pair_start;
+    const uint8_t* s2 =
+        src_batch_ptr + (r0 + 2) * linear_row_bytes + col_pair_start;
+    const uint8_t* s3 =
+        src_batch_ptr + (r0 + 3) * linear_row_bytes + col_pair_start;
+    const uint8_t* s4 =
+        src_batch_ptr + (r0 + 4) * linear_row_bytes + col_pair_start;
+    const uint8_t* s5 =
+        src_batch_ptr + (r0 + 5) * linear_row_bytes + col_pair_start;
+    const uint8_t* s6 =
+        src_batch_ptr + (r0 + 6) * linear_row_bytes + col_pair_start;
+    const uint8_t* s7 =
+        src_batch_ptr + (r0 + 7) * linear_row_bytes + col_pair_start;
+    uint8_t* dst_group = dst_tile_ptr + g * group_stride_bytes;
+
+    for (int64_t cp = 0; cp < tile_col_pairs; ++cp) {
+      const uint8_t b0 = s0[cp];
+      const uint8_t b1 = s1[cp];
+      const uint8_t b2 = s2[cp];
+      const uint8_t b3 = s3[cp];
+      const uint8_t b4 = s4[cp];
+      const uint8_t b5 = s5[cp];
+      const uint8_t b6 = s6[cp];
+      const uint8_t b7 = s7[cp];
+
+      const uint32_t w_even = static_cast<uint32_t>(b0 & 0x0F) |
+                              (static_cast<uint32_t>(b1 & 0x0F) << 4) |
+                              (static_cast<uint32_t>(b2 & 0x0F) << 8) |
+                              (static_cast<uint32_t>(b3 & 0x0F) << 12) |
+                              (static_cast<uint32_t>(b4 & 0x0F) << 16) |
+                              (static_cast<uint32_t>(b5 & 0x0F) << 20) |
+                              (static_cast<uint32_t>(b6 & 0x0F) << 24) |
+                              (static_cast<uint32_t>(b7 & 0x0F) << 28);
+      const uint32_t w_odd = static_cast<uint32_t>(b0 >> 4) |
+                             (static_cast<uint32_t>(b1 >> 4) << 4) |
+                             (static_cast<uint32_t>(b2 >> 4) << 8) |
+                             (static_cast<uint32_t>(b3 >> 4) << 12) |
+                             (static_cast<uint32_t>(b4 >> 4) << 16) |
+                             (static_cast<uint32_t>(b5 >> 4) << 20) |
+                             (static_cast<uint32_t>(b6 >> 4) << 24) |
+                             (static_cast<uint32_t>(b7 >> 4) << 28);
+
+      StoreUnaligned<uint32_t>(dst_group + (2 * cp) * 4, w_even);
+      StoreUnaligned<uint32_t>(dst_group + (2 * cp + 1) * 4, w_odd);
+    }
+  }
+}
+
+void TileSingleTile4BitWithPadding(const uint8_t* src_batch_ptr,
+                                   uint8_t* dst_tile_ptr, int64_t tile_row,
+                                   int64_t tile_col, int64_t tile_H,
+                                   int64_t tile_W, int64_t H, int64_t W,
+                                   int64_t linear_row_bytes,
+                                   int64_t tile_size_bytes) {
+  const int64_t logical_col_start = tile_col * tile_W;
+  const int64_t valid_col_pairs =
+      std::clamp<int64_t>((W - logical_col_start) / 2, 0, tile_W / 2);
+  if (valid_col_pairs <= 0) {
+    ZeroRowHighway(dst_tile_ptr, static_cast<size_t>(tile_size_bytes));
+    return;
+  }
+
+  const int64_t num_groups = tile_H / 8;
+  const int64_t col_pair_start = logical_col_start / 2;
+  const int64_t group_stride_bytes = tile_W * 4;
+  const int64_t tail_bytes = (tile_W - 2 * valid_col_pairs) * 4;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    const int64_t r0 = tile_row * tile_H + g * 8;
+    uint8_t* dst_group = dst_tile_ptr + g * group_stride_bytes;
+    if (r0 >= H) {
+      ZeroRowHighway(dst_group, static_cast<size_t>(group_stride_bytes));
+      continue;
+    }
+
+    const uint8_t* src[8];
+    for (int p = 0; p < 8; ++p) {
+      src[p] =
+          (r0 + p < H)
+              ? (src_batch_ptr + (r0 + p) * linear_row_bytes + col_pair_start)
+              : nullptr;
+    }
+
+    for (int64_t cp = 0; cp < valid_col_pairs; ++cp) {
+      uint32_t w_even = 0;
+      uint32_t w_odd = 0;
+      for (int p = 0; p < 8; ++p) {
+        if (src[p] != nullptr) {
+          const uint8_t b = src[p][cp];
+          w_even |= static_cast<uint32_t>(b & 0x0F) << (4 * p);
+          w_odd |= static_cast<uint32_t>(b >> 4) << (4 * p);
+        }
+      }
+      StoreUnaligned<uint32_t>(dst_group + (2 * cp) * 4, w_even);
+      StoreUnaligned<uint32_t>(dst_group + (2 * cp + 1) * 4, w_odd);
+    }
+
+    if (tail_bytes > 0) {
+      ZeroRowHighway(dst_group + (2 * valid_col_pairs) * 4,
+                     static_cast<size_t>(tail_bytes));
+    }
+  }
+}
+
+void DetileSingleTile4BitNoPadding(const uint8_t* src_tile_ptr,
+                                   uint8_t* dst_batch_ptr, int64_t tile_row,
+                                   int64_t tile_col, int64_t tile_H,
+                                   int64_t tile_W, int64_t linear_row_bytes) {
+  const int64_t num_groups = tile_H / 8;
+  const int64_t col_pair_start = (tile_col * tile_W) / 2;
+  const int64_t tile_col_pairs = tile_W / 2;
+  const int64_t group_stride_bytes = tile_W * 4;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    const int64_t r0 = tile_row * tile_H + g * 8;
+    uint8_t* d0 = dst_batch_ptr + (r0 + 0) * linear_row_bytes + col_pair_start;
+    uint8_t* d1 = dst_batch_ptr + (r0 + 1) * linear_row_bytes + col_pair_start;
+    uint8_t* d2 = dst_batch_ptr + (r0 + 2) * linear_row_bytes + col_pair_start;
+    uint8_t* d3 = dst_batch_ptr + (r0 + 3) * linear_row_bytes + col_pair_start;
+    uint8_t* d4 = dst_batch_ptr + (r0 + 4) * linear_row_bytes + col_pair_start;
+    uint8_t* d5 = dst_batch_ptr + (r0 + 5) * linear_row_bytes + col_pair_start;
+    uint8_t* d6 = dst_batch_ptr + (r0 + 6) * linear_row_bytes + col_pair_start;
+    uint8_t* d7 = dst_batch_ptr + (r0 + 7) * linear_row_bytes + col_pair_start;
+    const uint8_t* src_group = src_tile_ptr + g * group_stride_bytes;
+
+    for (int64_t cp = 0; cp < tile_col_pairs; ++cp) {
+      const uint32_t w_even = LoadUnaligned<uint32_t>(src_group + (2 * cp) * 4);
+      const uint32_t w_odd =
+          LoadUnaligned<uint32_t>(src_group + (2 * cp + 1) * 4);
+
+      d0[cp] = static_cast<uint8_t>(((w_even >> 0) & 0x0F) |
+                                    (((w_odd >> 0) & 0x0F) << 4));
+      d1[cp] = static_cast<uint8_t>(((w_even >> 4) & 0x0F) |
+                                    (((w_odd >> 4) & 0x0F) << 4));
+      d2[cp] = static_cast<uint8_t>(((w_even >> 8) & 0x0F) |
+                                    (((w_odd >> 8) & 0x0F) << 4));
+      d3[cp] = static_cast<uint8_t>(((w_even >> 12) & 0x0F) |
+                                    (((w_odd >> 12) & 0x0F) << 4));
+      d4[cp] = static_cast<uint8_t>(((w_even >> 16) & 0x0F) |
+                                    (((w_odd >> 16) & 0x0F) << 4));
+      d5[cp] = static_cast<uint8_t>(((w_even >> 20) & 0x0F) |
+                                    (((w_odd >> 20) & 0x0F) << 4));
+      d6[cp] = static_cast<uint8_t>(((w_even >> 24) & 0x0F) |
+                                    (((w_odd >> 24) & 0x0F) << 4));
+      d7[cp] = static_cast<uint8_t>(((w_even >> 28) & 0x0F) |
+                                    (((w_odd >> 28) & 0x0F) << 4));
+    }
+  }
+}
+
+void DetileSingleTile4BitWithPadding(const uint8_t* src_tile_ptr,
+                                     uint8_t* dst_batch_ptr, int64_t tile_row,
+                                     int64_t tile_col, int64_t tile_H,
+                                     int64_t tile_W, int64_t H, int64_t W,
+                                     int64_t linear_row_bytes) {
+  const int64_t logical_col_start = tile_col * tile_W;
+  const int64_t valid_col_pairs =
+      std::clamp<int64_t>((W - logical_col_start) / 2, 0, tile_W / 2);
+  if (valid_col_pairs <= 0) {
+    return;
+  }
+
+  const int64_t num_groups = tile_H / 8;
+  const int64_t col_pair_start = logical_col_start / 2;
+  const int64_t group_stride_bytes = tile_W * 4;
+
+  for (int64_t g = 0; g < num_groups; ++g) {
+    const int64_t r0 = tile_row * tile_H + g * 8;
+    if (r0 >= H) {
+      continue;
+    }
+
+    uint8_t* dst[8];
+    for (int p = 0; p < 8; ++p) {
+      dst[p] =
+          (r0 + p < H)
+              ? (dst_batch_ptr + (r0 + p) * linear_row_bytes + col_pair_start)
+              : nullptr;
+    }
+    const uint8_t* src_group = src_tile_ptr + g * group_stride_bytes;
+
+    for (int64_t cp = 0; cp < valid_col_pairs; ++cp) {
+      const uint32_t w_even = LoadUnaligned<uint32_t>(src_group + (2 * cp) * 4);
+      const uint32_t w_odd =
+          LoadUnaligned<uint32_t>(src_group + (2 * cp + 1) * 4);
+      for (int p = 0; p < 8; ++p) {
+        if (dst[p] != nullptr) {
+          dst[p][cp] = static_cast<uint8_t>(((w_even >> (4 * p)) & 0x0F) |
+                                            (((w_odd >> (4 * p)) & 0x0F) << 4));
+        }
+      }
+    }
+  }
+}
+
+absl::Status TileBuffer4BitOptimized(
+    const uint8_t* src_linear, uint8_t* dst_tiled, const xla::Shape& shape,
+    const xla::Layout& layout, std::optional<int> numa_node = std::nullopt) {
+  const int R = shape.dimensions().size();
+  const int64_t H = shape.dimensions(layout.minor_to_major(1));
+  const int64_t W = shape.dimensions(layout.minor_to_major(0));
+  const int64_t tile_H = layout.tiles(0).dimension(0);
+  const int64_t tile_W = layout.tiles(0).dimension(1);
+  const int64_t num_tiles_0 = xla::CeilOfRatio(H, tile_H);
+  const int64_t num_tiles_1 = xla::CeilOfRatio(W, tile_W);
+  const int64_t tile_size_bytes = (tile_H * tile_W) / 2;
+
+  int64_t batch_size = 1;
+  for (int i = 2; i < R; ++i) {
+    batch_size *= shape.dimensions(layout.minor_to_major(i));
+  }
+
+  const int64_t linear_row_bytes = W / 2;
+  const int64_t matrix_size_bytes = H * linear_row_bytes;
+  const int64_t tiled_matrix_size_bytes =
+      num_tiles_0 * num_tiles_1 * tile_size_bytes;
+  const bool has_padding = (H % tile_H != 0) || (W % tile_W != 0);
+
+  const int64_t total_tasks = batch_size * num_tiles_0;
+  const int64_t total_bytes = batch_size * matrix_size_bytes;
+  const int64_t desired_chunks =
+      std::max<int64_t>(1, total_bytes / kParallelizationThresholdBytes);
+
+  auto run_task = [&](int64_t b, int64_t tile_row) {
+    const uint8_t* src_batch_ptr = src_linear + b * matrix_size_bytes;
+    uint8_t* dst_batch_ptr = dst_tiled + b * tiled_matrix_size_bytes;
+    if (!has_padding) {
+      for (int64_t tile_col = 0; tile_col < num_tiles_1; ++tile_col) {
+        const int64_t tile_index = tile_row * num_tiles_1 + tile_col;
+        uint8_t* dst_tile_ptr = dst_batch_ptr + tile_index * tile_size_bytes;
+        TileSingleTile4BitNoPadding(src_batch_ptr, dst_tile_ptr, tile_row,
+                                    tile_col, tile_H, tile_W, linear_row_bytes);
+      }
+    } else {
+      const bool is_row_interior = (tile_row * tile_H + tile_H <= H);
+      for (int64_t tile_col = 0; tile_col < num_tiles_1; ++tile_col) {
+        const int64_t tile_index = tile_row * num_tiles_1 + tile_col;
+        uint8_t* dst_tile_ptr = dst_batch_ptr + tile_index * tile_size_bytes;
+        const bool is_col_interior = (tile_col * tile_W + tile_W <= W);
+        if (is_row_interior && is_col_interior) {
+          TileSingleTile4BitNoPadding(src_batch_ptr, dst_tile_ptr, tile_row,
+                                      tile_col, tile_H, tile_W,
+                                      linear_row_bytes);
+        } else {
+          TileSingleTile4BitWithPadding(src_batch_ptr, dst_tile_ptr, tile_row,
+                                        tile_col, tile_H, tile_W, H, W,
+                                        linear_row_bytes, tile_size_bytes);
+        }
+      }
+    }
+  };
+
+  if (desired_chunks <= 1 || total_tasks <= 1) {
+    for (int64_t b = 0; b < batch_size; ++b) {
+      for (int64_t tile_row = 0; tile_row < num_tiles_0; ++tile_row) {
+        run_task(b, tile_row);
+      }
+    }
+  } else {
+    ExecuteParallelTasks(total_tasks, num_tiles_0, desired_chunks, numa_node,
+                         run_task);
+  }
+  return absl::OkStatus();
+}
+
+absl::Status DetileBuffer4BitOptimized(
+    const uint8_t* src_tiled, uint8_t* dst_linear, const xla::Shape& shape,
+    const xla::Layout& layout, std::optional<int> numa_node = std::nullopt) {
+  const int R = shape.dimensions().size();
+  const int64_t H = shape.dimensions(layout.minor_to_major(1));
+  const int64_t W = shape.dimensions(layout.minor_to_major(0));
+  const int64_t tile_H = layout.tiles(0).dimension(0);
+  const int64_t tile_W = layout.tiles(0).dimension(1);
+  const int64_t num_tiles_0 = xla::CeilOfRatio(H, tile_H);
+  const int64_t num_tiles_1 = xla::CeilOfRatio(W, tile_W);
+  const int64_t tile_size_bytes = (tile_H * tile_W) / 2;
+
+  int64_t batch_size = 1;
+  for (int i = 2; i < R; ++i) {
+    batch_size *= shape.dimensions(layout.minor_to_major(i));
+  }
+
+  const int64_t linear_row_bytes = W / 2;
+  const int64_t matrix_size_bytes = H * linear_row_bytes;
+  const int64_t tiled_matrix_size_bytes =
+      num_tiles_0 * num_tiles_1 * tile_size_bytes;
+  const bool has_padding = (H % tile_H != 0) || (W % tile_W != 0);
+
+  const int64_t total_tasks = batch_size * num_tiles_0;
+  const int64_t total_bytes = batch_size * matrix_size_bytes;
+  const int64_t desired_chunks =
+      std::max<int64_t>(1, total_bytes / kParallelizationThresholdBytes);
+
+  auto run_task = [&](int64_t b, int64_t tile_row) {
+    const uint8_t* src_batch_ptr = src_tiled + b * tiled_matrix_size_bytes;
+    uint8_t* dst_batch_ptr = dst_linear + b * matrix_size_bytes;
+    if (!has_padding) {
+      for (int64_t tile_col = 0; tile_col < num_tiles_1; ++tile_col) {
+        const int64_t tile_index = tile_row * num_tiles_1 + tile_col;
+        const uint8_t* src_tile_ptr =
+            src_batch_ptr + tile_index * tile_size_bytes;
+        DetileSingleTile4BitNoPadding(src_tile_ptr, dst_batch_ptr, tile_row,
+                                      tile_col, tile_H, tile_W,
+                                      linear_row_bytes);
+      }
+    } else {
+      const bool is_row_interior = (tile_row * tile_H + tile_H <= H);
+      for (int64_t tile_col = 0; tile_col < num_tiles_1; ++tile_col) {
+        const int64_t tile_index = tile_row * num_tiles_1 + tile_col;
+        const uint8_t* src_tile_ptr =
+            src_batch_ptr + tile_index * tile_size_bytes;
+        const bool is_col_interior = (tile_col * tile_W + tile_W <= W);
+        if (is_row_interior && is_col_interior) {
+          DetileSingleTile4BitNoPadding(src_tile_ptr, dst_batch_ptr, tile_row,
+                                        tile_col, tile_H, tile_W,
+                                        linear_row_bytes);
+        } else {
+          DetileSingleTile4BitWithPadding(src_tile_ptr, dst_batch_ptr, tile_row,
+                                          tile_col, tile_H, tile_W, H, W,
+                                          linear_row_bytes);
+        }
+      }
+    }
+  };
+
+  if (desired_chunks <= 1 || total_tasks <= 1) {
+    for (int64_t b = 0; b < batch_size; ++b) {
+      for (int64_t tile_row = 0; tile_row < num_tiles_0; ++tile_row) {
+        run_task(b, tile_row);
+      }
+    }
+  } else {
+    ExecuteParallelTasks(total_tasks, num_tiles_0, desired_chunks, numa_node,
+                         run_task);
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 int64_t GetTiledBufferElements(const xla::Shape& shape) {
@@ -2147,11 +2565,26 @@ int64_t GetTiledBufferElements(const xla::Shape& shape) {
   return total_elements;
 }
 
+absl::StatusOr<int64_t> GetTiledBufferBytes(const xla::Shape& shape) {
+  if (shape.has_layout()) {
+    ABSL_RETURN_IF_ERROR(ValidateSupportedSubByteLayout(shape, shape.layout()));
+  }
+  const int64_t elements = GetTiledBufferElements(shape);
+  if (shape.has_layout() && IsPacked4Bit(shape, shape.layout())) {
+    return xla::CeilOfRatio<int64_t>(elements, 2);
+  }
+  return elements *
+         xla::ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
+}
+
 absl::Status DetileBuffer(const uint8_t* src_tiled, uint8_t* dst_linear,
                           const xla::Shape& shape, const xla::Layout& layout,
                           std::optional<int> numa_node) {
+  ABSL_RETURN_IF_ERROR(ValidateSupportedSubByteLayout(shape, layout));
   if (layout.tiles().empty()) {
-    const int64_t bytes = xla::ShapeUtil::ByteSizeOf(shape);
+    xla::Shape shape_with_layout = shape;
+    *shape_with_layout.mutable_layout() = layout;
+    const int64_t bytes = xla::ShapeUtil::ByteSizeOf(shape_with_layout);
     if (bytes > 0) {
       std::memcpy(dst_linear, src_tiled, bytes);
     }
@@ -2166,6 +2599,36 @@ absl::Status DetileBuffer(const uint8_t* src_tiled, uint8_t* dst_linear,
   if (IsStandardColMajorTiled(shape, layout)) {
     return DetileBufferColMajorOptimized(src_tiled, dst_linear, shape, layout,
                                          numa_node);
+  }
+
+  if (IsStandardRowMajor4BitTiled(shape, layout)) {
+    return DetileBuffer4BitOptimized(src_tiled, dst_linear, shape, layout,
+                                     numa_node);
+  }
+
+  if (IsPacked4Bit(shape, layout)) {
+    xla::Shape tiled_shape = shape;
+    *tiled_shape.mutable_layout() = layout;
+    const int64_t linear_bytes = xla::ShapeUtil::ByteSizeOf(tiled_shape);
+    if (linear_bytes > 0) {
+      std::memset(dst_linear, 0, linear_bytes);
+    }
+    xla::Shape standard_shape =
+        xla::ShapeUtil::MakeShape(shape.element_type(), shape.dimensions());
+    xla::ShapeUtil::ForEachIndexNoStatus(
+        tiled_shape, [&](absl::Span<const int64_t> indices) -> bool {
+          const int64_t linear_idx =
+              xla::IndexUtil::MultidimensionalIndexToLinearIndex(standard_shape,
+                                                                 indices);
+          const int64_t physical_idx =
+              xla::LayoutUtil::LinearIndexForNestedTiling(tiled_shape, indices);
+          const uint8_t nibble =
+              (src_tiled[physical_idx / 2] >> ((physical_idx & 1) * 4)) & 0x0F;
+          dst_linear[linear_idx / 2] |=
+              static_cast<uint8_t>(nibble << ((linear_idx & 1) * 4));
+          return true;
+        });
+    return absl::OkStatus();
   }
 
   int64_t itemsize =
@@ -2196,18 +2659,20 @@ absl::Status DetileBuffer(const uint8_t* src_tiled, uint8_t* dst_linear,
 absl::Status TileBuffer(const uint8_t* src_linear, uint8_t* dst_tiled,
                         const xla::Shape& shape, const xla::Layout& layout,
                         std::optional<int> numa_node) {
+  ABSL_RETURN_IF_ERROR(ValidateSupportedSubByteLayout(shape, layout));
   if (src_linear == dst_tiled) {
     xla::Shape tiled_shape = shape;
     *tiled_shape.mutable_layout() = layout;
-    int64_t itemsize =
-        xla::ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
-    int64_t total_physical_elements = GetTiledBufferElements(tiled_shape);
-    return TileBufferInPlace(dst_tiled, total_physical_elements * itemsize,
-                             shape, layout, numa_node);
+    ABSL_ASSIGN_OR_RETURN(const int64_t tiled_bytes,
+                          GetTiledBufferBytes(tiled_shape));
+    return TileBufferInPlace(dst_tiled, static_cast<size_t>(tiled_bytes), shape,
+                             layout, numa_node);
   }
 
   if (layout.tiles().empty()) {
-    const int64_t bytes = xla::ShapeUtil::ByteSizeOf(shape);
+    xla::Shape shape_with_layout = shape;
+    *shape_with_layout.mutable_layout() = layout;
+    const int64_t bytes = xla::ShapeUtil::ByteSizeOf(shape_with_layout);
     if (bytes > 0) {
       std::memcpy(dst_tiled, src_linear, bytes);
     }
@@ -2222,6 +2687,37 @@ absl::Status TileBuffer(const uint8_t* src_linear, uint8_t* dst_tiled,
   if (IsStandardColMajorTiled(shape, layout)) {
     return TileBufferColMajorOptimized(src_linear, dst_tiled, shape, layout,
                                        numa_node);
+  }
+
+  if (IsStandardRowMajor4BitTiled(shape, layout)) {
+    return TileBuffer4BitOptimized(src_linear, dst_tiled, shape, layout,
+                                   numa_node);
+  }
+
+  if (IsPacked4Bit(shape, layout)) {
+    xla::Shape tiled_shape = shape;
+    *tiled_shape.mutable_layout() = layout;
+    ABSL_ASSIGN_OR_RETURN(const int64_t total_physical_bytes,
+                          GetTiledBufferBytes(tiled_shape));
+    if (total_physical_bytes > 0) {
+      std::memset(dst_tiled, 0, total_physical_bytes);
+    }
+    xla::Shape standard_shape =
+        xla::ShapeUtil::MakeShape(shape.element_type(), shape.dimensions());
+    xla::ShapeUtil::ForEachIndexNoStatus(
+        tiled_shape, [&](absl::Span<const int64_t> indices) -> bool {
+          const int64_t linear_idx =
+              xla::IndexUtil::MultidimensionalIndexToLinearIndex(standard_shape,
+                                                                 indices);
+          const int64_t physical_idx =
+              xla::LayoutUtil::LinearIndexForNestedTiling(tiled_shape, indices);
+          const uint8_t nibble =
+              (src_linear[linear_idx / 2] >> ((linear_idx & 1) * 4)) & 0x0F;
+          dst_tiled[physical_idx / 2] |=
+              static_cast<uint8_t>(nibble << ((physical_idx & 1) * 4));
+          return true;
+        });
+    return absl::OkStatus();
   }
 
   int64_t itemsize =
@@ -2262,6 +2758,7 @@ absl::Status TileBufferInPlace(uint8_t* buffer, size_t buffer_capacity,
                                const xla::Shape& shape,
                                const xla::Layout& layout,
                                std::optional<int> numa_node) {
+  ABSL_RETURN_IF_ERROR(ValidateSupportedSubByteLayout(shape, layout));
   if (layout.tiles().empty()) {
     return absl::OkStatus();
   }
@@ -2272,20 +2769,19 @@ absl::Status TileBufferInPlace(uint8_t* buffer, size_t buffer_capacity,
 
   xla::Shape tiled_shape = shape;
   *tiled_shape.mutable_layout() = layout;
-  int64_t itemsize =
-      xla::ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
-  int64_t total_physical_elements = GetTiledBufferElements(tiled_shape);
-  if (buffer_capacity <
-      static_cast<size_t>(total_physical_elements * itemsize)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("Buffer capacity ", buffer_capacity,
-                     " is smaller than required tiled buffer size ",
-                     total_physical_elements * itemsize));
+  ABSL_ASSIGN_OR_RETURN(const int64_t total_physical_bytes,
+                        GetTiledBufferBytes(tiled_shape));
+  if (buffer_capacity < static_cast<size_t>(total_physical_bytes)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Buffer capacity ", buffer_capacity,
+        " is smaller than required tiled buffer size ", total_physical_bytes));
   }
 
-  // Fallback for non-row-major layouts: allocate scratchpad, tile, and copy.
-  std::vector<uint8_t> tmp(total_physical_elements * itemsize);
-  TF_RETURN_IF_ERROR(TileBuffer(buffer, tmp.data(), shape, layout, numa_node));
+  // Fallback for non-row-major or sub-byte layouts: allocate scratchpad, tile,
+  // and copy.
+  std::vector<uint8_t> tmp(total_physical_bytes);
+  ABSL_RETURN_IF_ERROR(
+      TileBuffer(buffer, tmp.data(), shape, layout, numa_node));
   std::memcpy(buffer, tmp.data(), tmp.size());
   return absl::OkStatus();
 }

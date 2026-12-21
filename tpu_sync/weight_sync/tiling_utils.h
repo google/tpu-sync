@@ -19,6 +19,7 @@
 #include <optional>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "xla/layout.h"
 #include "xla/shape.h"
 
@@ -37,6 +38,12 @@ bool IsStandardColMajorTiled(const xla::Shape& shape,
 // Calculates the total number of physical elements required for a tiled buffer.
 int64_t GetTiledBufferElements(const xla::Shape& shape);
 
+// Calculates the total number of physical bytes required for a tiled buffer.
+// Accounts for packed 4-bit layouts (layout.element_size_in_bits() == 4 on
+// 4-bit sub-byte types) and returns InvalidArgumentError for unsupported
+// sub-byte element_size_in_bits() widths.
+absl::StatusOr<int64_t> GetTiledBufferBytes(const xla::Shape& shape);
+
 // Large tensors are tiled in parallel: one chunk on the calling thread and
 // the rest as helper tasks on a shared pool. When |numa_node| is set, the
 // helper tasks are pinned to that node; callers should pass the node of the
@@ -54,7 +61,7 @@ absl::Status TileBuffer(const uint8_t* src_linear, uint8_t* dst_tiled,
 
 // Tiles a buffer in place based on shape and layout without allocating an
 // intermediate full-size buffer. |buffer| must have a capacity of at least
-// GetTiledBufferElements(shape) * itemsize.
+// GetTiledBufferBytes(shape) (with |layout| applied).
 absl::Status TileBufferInPlace(uint8_t* buffer, size_t buffer_capacity,
                                const xla::Shape& shape,
                                const xla::Layout& layout,

@@ -794,6 +794,49 @@ WeightReceiveSession::CreatePullReceiveSession(
 
 absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
 WeightReceiveSession::CreatePushReceiveSession(
+    const ::tpu_sync::rpc::StartTransferRequest& request,
+    WeightReceiveSessionOptions options) {
+  const int64_t uuid = request.uuid();
+  if (uuid < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartTransferRequest uuid must be non-negative, got ", uuid));
+  }
+
+  BufferCountsPerBundle expected_per_bundle;
+  auto& bundle_counts = expected_per_bundle[0];
+  size_t total_expected = 0;
+  for (const auto& [raw_buffer_id, count] :
+       request.expected_layer_chunk_counts()) {
+    if (raw_buffer_id < 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Negative buffer_id in expected_layer_chunk_counts: ",
+                       raw_buffer_id));
+    }
+    if (count < 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Negative expected chunk count for buffer_id=", raw_buffer_id, ": ",
+          count));
+    }
+    if (count == 0) {
+      continue;
+    }
+    const uint64_t count_u64 = static_cast<uint64_t>(count);
+    if (count_u64 > std::numeric_limits<size_t>::max() - total_expected) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Overflow accumulating expected_layer_chunk_counts at buffer_id=",
+          raw_buffer_id));
+    }
+    bundle_counts[static_cast<uint64_t>(raw_buffer_id)] =
+        static_cast<size_t>(count_u64);
+    total_expected += static_cast<size_t>(count_u64);
+  }
+  return std::make_shared<PushReceiveSession>(static_cast<uint64_t>(uuid),
+                                              std::move(expected_per_bundle),
+                                              std::move(options));
+}
+
+absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+WeightReceiveSession::CreatePushReceiveSession(
     const std::vector<WeightTransferSpec>& specs,
     WeightReceiveSessionOptions options) {
   if (specs.empty()) {

@@ -34,8 +34,10 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
@@ -96,6 +98,45 @@ absl::StatusOr<TestPeerController> StartPeerController(
       .pipe = std::move(pipe),
       .address = absl::StrCat("127.0.0.1:", port),
   };
+}
+
+std::vector<::tpu_sync::proto::JobEntityProto> MakeDstJobs(
+    const std::string& peer_addr, int num_devices = 1) {
+  std::vector<::tpu_sync::proto::JobEntityProto> dst_jobs(1);
+  dst_jobs[0].set_job_id("sampler-0");
+  auto* worker = dst_jobs[0].add_workers();
+  for (int d = 0; d < num_devices; ++d) {
+    auto* dev = worker->add_devices();
+    dev->set_device_id(d);
+    dev->add_data_endpoints(peer_addr);
+  }
+  return dst_jobs;
+}
+
+std::shared_ptr<::tpu_sync::proto::HostTransferPlan> MakeSingleTensorPlan(
+    ::tpu_sync::proto::PlanRole role, uint64_t tensor_index = 0,
+    uint64_t run_bytes = 4, std::optional<uint64_t> bundle_id = std::nullopt) {
+  auto plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+  plan->set_role(role);
+  plan->set_host_id(0);
+  auto* t = plan->add_tensors();
+  t->set_tensor_index(static_cast<int32_t>(tensor_index));
+  t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+  auto* op = t->add_ops();
+  op->set_src_host(0);
+  op->set_src_local_shard_idx(0);
+  auto* dt = op->add_dst_targets();
+  dt->set_host(0);
+  dt->add_local_shard_indices(0);
+  op->mutable_desc()->set_src_byte_offset(0);
+  op->mutable_desc()->set_dst_byte_offset(0);
+  op->mutable_desc()->set_run_bytes(run_bytes);
+  if (bundle_id.has_value()) {
+    auto* b = plan->add_bundles();
+    b->set_bundle_id(*bundle_id);
+    b->add_tensor_indices(static_cast<int32_t>(tensor_index));
+  }
+  return plan;
 }
 
 std::vector<WeightTransferSpec> MakeSingleBundleSpecs(
@@ -191,18 +232,68 @@ class TestSendTransportRouter final : public GrpcTransportDelegate {
 
 TEST(WeightSendSessionTest, PushSendAndPushReceiveWholeModelEndToEnd) {
   TestSendTransportRouter router;
-  // Layer 0 dst_shard 0 receives 2 contiguous batches (from src_shard 0 and 1).
+  // Tensor 0 dst_shard 0 receives 2 contiguous ops (from src_shard 0 and 1).
   router.AddHostBuffer(/*buffer_id=*/0, /*shard_id=*/0, /*size_bytes=*/8, 0);
-  // Layer 1 dst_shard 0 receives a strided gather (src_stride=4, dst_stride=2).
+  // Tensor 1 dst_shard 0 receives a strided gather (src_stride=4,
+  // dst_stride=2).
   router.AddHostBuffer(/*buffer_id=*/1, /*shard_id=*/0, /*size_bytes=*/6, 0);
+
+  auto build_plan = [](::tpu_sync::proto::PlanRole role) {
+    auto plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    plan->set_role(role);
+    plan->set_host_id(0);
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(0);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op0 = t->add_ops();
+      op0->set_src_host(0);
+      op0->set_src_local_shard_idx(0);
+      auto* dt0 = op0->add_dst_targets();
+      dt0->set_host(0);
+      dt0->add_local_shard_indices(0);
+      op0->mutable_desc()->set_src_byte_offset(0);
+      op0->mutable_desc()->set_dst_byte_offset(0);
+      op0->mutable_desc()->set_run_bytes(4);
+
+      auto* op1 = t->add_ops();
+      op1->set_src_host(0);
+      op1->set_src_local_shard_idx(1);
+      auto* dt1 = op1->add_dst_targets();
+      dt1->set_host(0);
+      dt1->add_local_shard_indices(0);
+      op1->mutable_desc()->set_src_byte_offset(0);
+      op1->mutable_desc()->set_dst_byte_offset(4);
+      op1->mutable_desc()->set_run_bytes(4);
+    }
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(1);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(1);
+      op->mutable_desc()->set_run_bytes(2);
+      auto* loop = op->mutable_desc()->add_loops();
+      loop->set_count(2);
+      loop->set_src_stride_bytes(4);
+      loop->set_dst_stride_bytes(2);
+    }
+    return plan;
+  };
+
+  auto send_plan = build_plan(::tpu_sync::proto::PLAN_ROLE_SEND);
+  auto recv_plan = build_plan(::tpu_sync::proto::PLAN_ROLE_RECV);
 
   absl::Mutex cb_mu;
   std::vector<uint64_t> completed_layers;
-
-  ::tpu_sync::rpc::StartTransferRequest recv_spec;
-  recv_spec.set_uuid(1001);
-  (*recv_spec.mutable_expected_layer_chunk_counts())[0] = 2;
-  (*recv_spec.mutable_expected_layer_chunk_counts())[1] = 1;
 
   WeightReceiveSessionOptions recv_options;
   recv_options.on_layer_received = [&](uint64_t layer_idx) {
@@ -210,12 +301,12 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveWholeModelEndToEnd) {
     completed_layers.push_back(layer_idx);
     return absl::OkStatus();
   };
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-      recv_session_or = WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(recv_spec)), std::move(recv_options));
-  ASSERT_THAT(recv_session_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
-      *std::move(recv_session_or);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> recv_session,
+      WeightReceiveSession::CreatePushReceiveSession(
+          /*uuid=*/1001, *recv_plan, /*bundle_ids=*/{},
+          [&](uint64_t b, uint32_t s) { return router.GetHostBuffer(b, s); },
+          std::move(recv_options)));
   router.RegisterPushReceiveSession(/*uuid=*/1001, recv_session);
 
   GrpcTransportServer server(&router);
@@ -224,46 +315,11 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveWholeModelEndToEnd) {
 
   ASSERT_THAT(recv_session->Start(), IsOk());
 
-  // Source host buffers for 2 layers.
+  // Source host buffers for 2 tensors.
   const std::vector<uint8_t> src_l0_s0 = {1, 2, 3, 4};
   const std::vector<uint8_t> src_l0_s1 = {5, 6, 7, 8};
   // Strided source: pick [10, 20] at offset 0 and [30, 40] at offset 4.
   const std::vector<uint8_t> src_l1_s0 = {10, 20, 99, 99, 30, 40, 99, 99};
-
-  ::tpu_sync::rpc::StartTransferRequest send_spec;
-  send_spec.set_uuid(1001);
-  send_spec.set_is_sender(true);
-  send_spec.set_parallelism(2);
-  {
-    auto* entry = (*send_spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
-  {
-    auto* entry = (*send_spec.mutable_shard_push_schedules())[1].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(4);
-    entry->set_size_bytes(4);
-  }
-  {
-    auto* entry = (*send_spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(1);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(1);
-    entry->set_size_bytes(2);
-    entry->set_count(2);
-    entry->set_src_stride_bytes(4);
-    entry->set_dst_stride_bytes(2);
-  }
 
   auto src_provider =
       [&](uint64_t buffer_id,
@@ -280,12 +336,12 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveWholeModelEndToEnd) {
     return absl::NotFoundError("Unknown source buffer");
   };
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
-      send_session_or = WeightSendSession::CreatePushSendSession(
-          &client, MakeSingleBundleSpecs(send_spec), src_provider);
-  ASSERT_THAT(send_session_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> send_session =
-      *std::move(send_session_or);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send_session,
+      WeightSendSession::CreatePushSendSession(
+          &client, /*uuid=*/1001, send_plan, /*bundle_ids=*/{},
+          MakeDstJobs(server.address()), src_provider,
+          WeightSendSessionOptions{.max_concurrency = 2}));
 
   ASSERT_THAT(send_session->Start(), IsOk());
   EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
@@ -587,35 +643,33 @@ TEST(WeightSendSessionTest, RejectsNegativeParallelismAndExcessiveExpansion) {
   const std::vector<uint8_t> src(4, 1);
   auto provider = [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); };
 
-  ::tpu_sync::rpc::StartTransferRequest neg_spec;
-  neg_spec.set_uuid(7001);
-  neg_spec.set_parallelism(-1);
+  auto empty_plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+  empty_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  empty_plan->set_host_id(0);
   EXPECT_THAT(WeightSendSession::CreatePushSendSession(
-                  &client, MakeSingleBundleSpecs(neg_spec), provider),
+                  &client, /*uuid=*/7001, empty_plan, /*bundle_ids=*/{},
+                  /*dst_jobs=*/{}, provider,
+                  WeightSendSessionOptions{.max_concurrency = -1}),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
   // Zero-stride outer expansion exceeding kMaxChunkItemsPerSession is rejected.
-  ::tpu_sync::rpc::StartTransferRequest huge_spec;
-  huge_spec.set_uuid(7002);
-  auto* entry = (*huge_spec.mutable_shard_push_schedules())[0].add_entries();
-  entry->add_dst_peers("127.0.0.1:1234");
-  entry->set_layer_idx(0);
-  entry->set_dst_shard_idx(0);
-  entry->set_src_offset_bytes(0);
-  entry->set_dst_offset_bytes(0);
-  entry->set_size_bytes(0);
-  entry->add_outer_counts(2000);
-  entry->add_outer_counts(2000);
-  entry->add_outer_src_strides_bytes(0);
-  entry->add_outer_src_strides_bytes(0);
-  entry->add_outer_dst_strides_bytes(0);
-  entry->add_outer_dst_strides_bytes(0);
-  EXPECT_THAT(WeightSendSession::CreatePushSendSession(
-                  &client, MakeSingleBundleSpecs(huge_spec), provider),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(WeightSendSession::CreatePullSendSession(
-                  MakeSingleBundleSpecs(huge_spec), provider),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+  auto huge_plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                        /*tensor_index=*/0, /*run_bytes=*/2);
+  auto* desc = huge_plan->mutable_tensors(0)->mutable_ops(0)->mutable_desc();
+  for (int i = 0; i < 2; ++i) {
+    auto* loop = desc->add_loops();
+    loop->set_count(2000);
+    loop->set_src_stride_bytes(0);
+    loop->set_dst_stride_bytes(0);
+  }
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> push_send,
+                       WeightSendSession::CreatePushSendSession(
+                           &client, /*uuid=*/7002, huge_plan, /*bundle_ids=*/{},
+                           MakeDstJobs("127.0.0.1:1"), provider));
+  ASSERT_THAT(push_send->Start(), IsOk());
+  EXPECT_THAT(push_send->GetDoneFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("chunk expansion exceeds limit")));
 }
 
 TEST(WeightSendSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
@@ -625,41 +679,34 @@ TEST(WeightSendSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
     return absl::NotFoundError("unused");
   };
 
-  ::tpu_sync::rpc::StartTransferRequest spec;
-  spec.set_uuid(3);
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> push_send_or =
-      WeightSendSession::CreatePushSendSession(
-          &client, MakeSingleBundleSpecs(spec), unused_provider);
-  ASSERT_THAT(push_send_or, IsOk());
-  ASSERT_THAT((*push_send_or)->Start(), IsOk());
-  EXPECT_TRUE((*push_send_or)->GetDoneFuture().IsReady());
-  EXPECT_THAT((*push_send_or)->GetDoneFuture().Await(), IsOk());
-
-  spec.set_uuid(4);
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> pull_send_or =
-      WeightSendSession::CreatePullSendSession(MakeSingleBundleSpecs(spec),
-                                               unused_provider);
-  ASSERT_THAT(pull_send_or, IsOk());
-  ASSERT_THAT((*pull_send_or)->Start(), IsOk());
-  EXPECT_TRUE((*pull_send_or)->GetDoneFuture().IsReady());
-  EXPECT_THAT((*pull_send_or)->GetDoneFuture().Await(), IsOk());
+  auto empty_plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+  empty_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  empty_plan->set_host_id(0);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> push_send,
+                       WeightSendSession::CreatePushSendSession(
+                           &client, /*uuid=*/3, empty_plan, /*bundle_ids=*/{},
+                           /*dst_jobs=*/{}, unused_provider));
+  ASSERT_THAT(push_send->Start(), IsOk());
+  EXPECT_TRUE(push_send->GetDoneFuture().IsReady());
+  EXPECT_THAT(push_send->GetDoneFuture().Await(), IsOk());
 }
 
 TEST(WeightSendSessionTest, TransferSessionInterfaceContracts) {
   GrpcTransportClient client;
   auto past = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-  ::tpu_sync::rpc::StartTransferRequest spec;
-  spec.set_uuid(10);
+  auto empty_plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+  empty_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  empty_plan->set_host_id(0);
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send,
       WeightSendSession::CreatePushSendSession(
-          &client, MakeSingleBundleSpecs(spec),
+          &client, /*uuid=*/10, empty_plan, /*bundle_ids=*/{}, /*dst_jobs=*/{},
           [](uint64_t, uint32_t) -> absl::StatusOr<absl::Span<const uint8_t>> {
             return absl::NotFoundError("unused");
           },
-          WeightSendSessionOptions{.deadline = past});
-  ASSERT_THAT(send_or, IsOk());
-  ::tpu_raiden::TransferSession* send_iface = send_or->get();
+          WeightSendSessionOptions{.deadline = past}));
+  ::tpu_raiden::TransferSession* send_iface = send.get();
   EXPECT_EQ(send_iface->plan(), std::nullopt);
   EXPECT_EQ(send_iface->deadline(), past);
   EXPECT_FALSE(send_iface->TryBeginOp());
@@ -678,45 +725,30 @@ TEST(WeightSendSessionTest, PushSendWaitsForDataReadyFutureBeforeSending) {
   ASSERT_THAT(server.Start(0), IsOkAndHolds(Gt(0)));
   GrpcTransportClient client;
 
-  ::tpu_sync::rpc::StartTransferRequest recv_spec;
-  recv_spec.set_uuid(8001);
-  (*recv_spec.mutable_expected_layer_chunk_counts())[0] = 1;
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
+  auto send_plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND);
+  auto recv_plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_RECV);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> recv_session,
       WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(recv_spec)));
-  ASSERT_THAT(recv_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> recv_session =
-      *std::move(recv_or);
+          /*uuid=*/8001, *recv_plan, /*bundle_ids=*/{},
+          [&](uint64_t b, uint32_t s) { return router.GetHostBuffer(b, s); }));
   router.RegisterSession(8001, recv_session);
   ASSERT_THAT(recv_session->Start(), IsOk());
 
   std::vector<uint8_t> src(4, 0);
   auto [promise, future] = tsl::MakePromise<>();
 
-  ::tpu_sync::rpc::StartTransferRequest send_spec;
-  send_spec.set_uuid(8001);
-  send_spec.set_is_sender(true);
-  {
-    auto* entry = (*send_spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
-
   WeightSendSessionOptions options;
   options.data_ready_future_provider = [f = future](size_t) { return f; };
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send_session,
       WeightSendSession::CreatePushSendSession(
-          &client, MakeSingleBundleSpecs(send_spec),
+          &client, /*uuid=*/8001, send_plan, /*bundle_ids=*/{},
+          MakeDstJobs(server.address()),
           [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
-          std::move(options));
-  ASSERT_THAT(send_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> send_session =
-      *std::move(send_or);
+          std::move(options)));
 
   EXPECT_FALSE(send_session->GetDataReadyFuture(0).IsReady());
   ASSERT_THAT(send_session->Start(), IsOk());
@@ -735,30 +767,21 @@ TEST(WeightSendSessionTest, PushSendWaitsForDataReadyFutureBeforeSending) {
 TEST(WeightSendSessionTest, PushSendFailsOnDataReadyError) {
   GrpcTransportClient client;
   const std::vector<uint8_t> src(4, 1);
-  ::tpu_sync::rpc::StartTransferRequest spec;
-  spec.set_uuid(8002);
-  {
-    auto* entry = (*spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers("127.0.0.1:1");
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
+  auto send_plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND);
 
   auto [promise, future] = tsl::MakePromise<>();
   WeightSendSessionOptions options;
   options.data_ready_future_provider = [f = future](size_t) { return f; };
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send,
       WeightSendSession::CreatePushSendSession(
-          &client, MakeSingleBundleSpecs(spec),
+          &client, /*uuid=*/8002, send_plan, /*bundle_ids=*/{},
+          MakeDstJobs("127.0.0.1:1"),
           [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
-          std::move(options));
-  ASSERT_THAT(send_or, IsOk());
-  ASSERT_THAT((*send_or)->Start(), IsOk());
+          std::move(options)));
+  ASSERT_THAT(send->Start(), IsOk());
   promise.Set(absl::InternalError("d2h failed"));
-  EXPECT_THAT((*send_or)->GetDoneFuture().Await(),
+  EXPECT_THAT(send->GetDoneFuture().Await(),
               StatusIs(absl::StatusCode::kInternal));
 }
 
@@ -903,146 +926,55 @@ TEST(WeightSendSessionTest, PullSendFailsOnDataReadyError) {
 TEST(WeightSendSessionTest, DataReadyGuardsInvalidFutureAndUnknownBuf) {
   GrpcTransportClient client;
   const std::vector<uint8_t> src = {1, 2, 3, 4};
-
-  ::tpu_sync::rpc::StartTransferRequest spec;
-  spec.set_uuid(8007);
-  {
-    auto* entry = (*spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers("127.0.0.1:1");
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
+  auto send_plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND);
 
   // Invalid tsl::Future<> returned by provider produces kInternal instead of
   // crashing.
-  {
-    WeightSendSessionOptions opts;
-    opts.data_ready_future_provider = [](size_t) { return tsl::Future<>(); };
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
-        WeightSendSession::CreatePushSendSession(
-            &client, MakeSingleBundleSpecs(spec),
-            [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
-            std::move(opts));
-    ASSERT_THAT(send_or, IsOk());
-    EXPECT_THAT((*send_or)->GetDataReadyFuture(0).Await(),
-                StatusIs(absl::StatusCode::kInternal));
-  }
-
-  // PullSendSession ignores unknown buffer_id in GetDataReadyFuture so a bogus
-  // pull returns kNotFound without invoking the provider or aborting the
-  // session.
-  {
-    TestSendTransportRouter router;
-    bool provider_called_for_unknown = false;
-    WeightSendSessionOptions opts;
-    opts.data_ready_future_provider = [&](size_t layer) {
-      if (layer != 0) {
-        provider_called_for_unknown = true;
-        return tsl::Future<>(absl::InternalError("unexpected layer"));
-      }
-      return tsl::Future<>(absl::OkStatus());
-    };
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
-        WeightSendSession::CreatePullSendSession(
-            MakeSingleBundleSpecs(spec),
-            [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
-            std::move(opts));
-    ASSERT_THAT(send_or, IsOk());
-    router.RegisterSession(8007, *send_or);
-    ASSERT_THAT((*send_or)->Start(), IsOk());
-
-    GrpcTransportServer server(&router);
-    ASSERT_THAT(server.Start(0), IsOkAndHolds(Gt(0)));
-    std::vector<uint8_t> dst(4, 0);
-    EXPECT_THAT(client.PullChunks(server.address(),
-                                  PullChunksRequest{.uuid = 8007,
-                                                    .buffer_id = 999,
-                                                    .shard_id = 0,
-                                                    .chunk_batch_id = 0},
-                                  absl::MakeSpan(dst)),
-                StatusIs(absl::StatusCode::kNotFound));
-    EXPECT_FALSE(provider_called_for_unknown);
-    EXPECT_FALSE((*send_or)->GetDoneFuture().IsReady());
-
-    // Valid pull still succeeds.
-    EXPECT_THAT(client.PullChunks(server.address(),
-                                  PullChunksRequest{.uuid = 8007,
-                                                    .buffer_id = 0,
-                                                    .shard_id = 0,
-                                                    .chunk_batch_id = 0},
-                                  absl::MakeSpan(dst)),
-                IsOk());
-    EXPECT_THAT((*send_or)->GetDoneFuture().Await(), IsOk());
-    EXPECT_THAT(dst, ElementsAre(1, 2, 3, 4));
-    server.Stop();
-  }
-
-  // Direct OnPullChunks awaits a pending valid future before serving.
-  {
-    TestSendTransportRouter router;
-    auto [promise, future] = tsl::MakePromise<>();
-    WeightSendSessionOptions opts;
-    opts.data_ready_future_provider = [f = future](size_t) { return f; };
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
-        WeightSendSession::CreatePullSendSession(
-            MakeSingleBundleSpecs(spec),
-            [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
-            std::move(opts));
-    ASSERT_THAT(send_or, IsOk());
-    router.RegisterSession(8007, *send_or);
-    ASSERT_THAT((*send_or)->Start(), IsOk());
-
-    PullChunksRequest req{
-        .uuid = 8007, .buffer_id = 0, .shard_id = 0, .chunk_batch_id = 0};
-    absl::StatusOr<PullChunksResponse> resp;
-    std::thread pull_thread([&]() { resp = router.OnPullChunks(req); });
-    promise.Set(absl::OkStatus());
-    pull_thread.join();
-
-    ASSERT_THAT(resp, IsOk());
-    resp->owner.reset();
-    EXPECT_THAT((*send_or)->GetDoneFuture().Await(), IsOk());
-  }
+  WeightSendSessionOptions opts;
+  opts.data_ready_future_provider = [](size_t) { return tsl::Future<>(); };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send,
+      WeightSendSession::CreatePushSendSession(
+          &client, /*uuid=*/8007, send_plan, /*bundle_ids=*/{},
+          MakeDstJobs("127.0.0.1:1"),
+          [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
+          std::move(opts)));
+  EXPECT_THAT(send->GetDataReadyFuture(0).Await(),
+              StatusIs(absl::StatusCode::kInternal));
 }
 
 TEST(WeightSendSessionTest, GetDoneFutureSupportsOnReadyBeforeAndAfterSettle) {
+  GrpcTransportClient client;
   const std::vector<uint8_t> src = {1, 2, 3, 4};
-  ::tpu_sync::rpc::StartTransferRequest spec;
-  spec.set_uuid(8008);
-  {
-    auto* entry = (*spec.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers("127.0.0.1:1");
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_or =
-      WeightSendSession::CreatePullSendSession(
-          MakeSingleBundleSpecs(spec),
-          [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); });
-  ASSERT_THAT(send_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(send_or);
+  auto send_plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND);
+  auto [ready_promise, ready_future] = tsl::MakePromise<>();
+  WeightSendSessionOptions opts;
+  opts.data_ready_future_provider = [f = ready_future](size_t) { return f; };
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> session,
+      WeightSendSession::CreatePushSendSession(
+          &client, /*uuid=*/8008, send_plan, /*bundle_ids=*/{},
+          MakeDstJobs("127.0.0.1:1"),
+          [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); },
+          std::move(opts)));
   ASSERT_THAT(session->Start(), IsOk());
 
   tsl::Future<> done = session->GetDoneFuture();
   EXPECT_FALSE(done.IsReady());
-  bool pre_called = false;
+  absl::Notification pre_called;
   absl::Status pre_status;
   done.OnReady([&](absl::Status status) {
-    pre_called = true;
     pre_status = std::move(status);
+    pre_called.Notify();
   });
-  EXPECT_FALSE(pre_called);
+  EXPECT_FALSE(pre_called.HasBeenNotified());
 
   session->Finish(absl::CancelledError("aborted"));
+  ready_promise.Set(absl::CancelledError("aborted"));
+  EXPECT_THAT(done.Await(), StatusIs(absl::StatusCode::kCancelled));
+  pre_called.WaitForNotification();
   EXPECT_TRUE(done.IsReady());
   EXPECT_TRUE(session->GetDoneFuture().IsReady());
-  EXPECT_TRUE(pre_called);
   EXPECT_THAT(pre_status, StatusIs(absl::StatusCode::kCancelled));
   EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kCancelled));
 
@@ -1061,72 +993,61 @@ TEST(WeightSendSessionTest,
   GrpcTransportClient client;
   const std::vector<uint8_t> src(4, 1);
   auto provider = [&](uint64_t, uint32_t) { return absl::MakeConstSpan(src); };
+  const auto dst_jobs = MakeDstJobs("127.0.0.1:1");
 
-  // Empty specs vector is rejected.
-  EXPECT_THAT(WeightSendSession::CreatePushSendSession(&client, {}, provider),
+  // Null host_plan is rejected.
+  EXPECT_THAT(WeightSendSession::CreatePushSendSession(&client, /*uuid=*/9001,
+                                                       /*host_plan=*/nullptr,
+                                                       {}, dst_jobs, provider),
               StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(WeightSendSession::CreatePullSendSession({}, provider),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Wrong role (PLAN_ROLE_RECV) is rejected.
+  {
+    auto recv_role = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_RECV);
+    EXPECT_THAT(WeightSendSession::CreatePushSendSession(
+                    &client, /*uuid=*/9001, recv_role, {}, dst_jobs, provider),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 
   // Duplicate bundle_id is rejected.
   {
-    ::tpu_sync::rpc::StartTransferRequest req;
-    req.set_uuid(9001);
-    std::vector<WeightTransferSpec> specs = {
-        WeightTransferSpec{.bundle_id = 7, .request = req},
-        WeightTransferSpec{.bundle_id = 7, .request = req},
-    };
-    EXPECT_THAT(
-        WeightSendSession::CreatePushSendSession(&client, specs, provider),
-        StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(WeightSendSession::CreatePullSendSession(specs, provider),
+    auto plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                     /*tensor_index=*/0, /*run_bytes=*/4,
+                                     /*bundle_id=*/7);
+    auto* t1 = plan->add_tensors();
+    t1->set_tensor_index(1);
+    t1->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    auto* dup_b = plan->add_bundles();
+    dup_b->set_bundle_id(7);
+    dup_b->add_tensor_indices(1);
+    EXPECT_THAT(WeightSendSession::CreatePushSendSession(
+                    &client, /*uuid=*/9001, plan, {}, dst_jobs, provider),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
-  // Mismatched uuid across bundles is rejected.
+  // Overlapping tensor_index across bundles is rejected.
   {
-    ::tpu_sync::rpc::StartTransferRequest req0;
-    req0.set_uuid(9001);
-    ::tpu_sync::rpc::StartTransferRequest req1;
-    req1.set_uuid(9002);
-    std::vector<WeightTransferSpec> specs = {
-        WeightTransferSpec{.bundle_id = 0, .request = req0},
-        WeightTransferSpec{.bundle_id = 1, .request = req1},
-    };
-    EXPECT_THAT(
-        WeightSendSession::CreatePushSendSession(&client, specs, provider),
-        StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(WeightSendSession::CreatePullSendSession(specs, provider),
+    auto plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                     /*tensor_index=*/0, /*run_bytes=*/4,
+                                     /*bundle_id=*/0);
+    auto* b1 = plan->add_bundles();
+    b1->set_bundle_id(1);
+    b1->add_tensor_indices(0);
+    EXPECT_THAT(WeightSendSession::CreatePushSendSession(
+                    &client, /*uuid=*/9001, plan, {}, dst_jobs, provider),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
-  // Overlapping buffer_id across bundles is rejected.
+  // Unknown requested bundle_id is rejected.
   {
-    ::tpu_sync::rpc::StartTransferRequest req0;
-    req0.set_uuid(9001);
-    auto* entry0 = (*req0.mutable_shard_push_schedules())[0].add_entries();
-    entry0->add_dst_peers("127.0.0.1:1");
-    entry0->set_layer_idx(0);
-    entry0->set_dst_shard_idx(0);
-    entry0->set_size_bytes(4);
-
-    ::tpu_sync::rpc::StartTransferRequest req1;
-    req1.set_uuid(9001);
-    auto* entry1 = (*req1.mutable_shard_push_schedules())[1].add_entries();
-    entry1->add_dst_peers("127.0.0.1:1");
-    entry1->set_layer_idx(0);
-    entry1->set_dst_shard_idx(0);
-    entry1->set_size_bytes(4);
-
-    std::vector<WeightTransferSpec> specs = {
-        WeightTransferSpec{.bundle_id = 0, .request = req0},
-        WeightTransferSpec{.bundle_id = 1, .request = req1},
-    };
+    auto plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                     /*tensor_index=*/0, /*run_bytes=*/4,
+                                     /*bundle_id=*/10);
+    const std::vector<uint64_t> bad_bundle = {999};
     EXPECT_THAT(
-        WeightSendSession::CreatePushSendSession(&client, specs, provider),
-        StatusIs(absl::StatusCode::kInvalidArgument));
-    EXPECT_THAT(WeightSendSession::CreatePullSendSession(specs, provider),
-                StatusIs(absl::StatusCode::kInvalidArgument));
+        WeightSendSession::CreatePushSendSession(
+            &client, /*uuid=*/9001, plan, bad_bundle, dst_jobs, provider),
+        StatusIs(absl::StatusCode::kNotFound));
   }
 }
 
@@ -1140,89 +1061,84 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveMultipleBundlesEndToEnd) {
   ASSERT_THAT(server.Start(0), IsOkAndHolds(Gt(0)));
   GrpcTransportClient client;
 
-  // Receiver expects Bundle 10 (buffers 0 & 1), Bundle 20 (buffer 2), and an
-  // empty Bundle 30.
-  ::tpu_sync::rpc::StartTransferRequest recv_b10;
-  recv_b10.set_uuid(9100);
-  (*recv_b10.mutable_expected_layer_chunk_counts())[0] = 2;
-  (*recv_b10.mutable_expected_layer_chunk_counts())[1] = 1;
-  ::tpu_sync::rpc::StartTransferRequest recv_b20;
-  recv_b20.set_uuid(9100);
-  (*recv_b20.mutable_expected_layer_chunk_counts())[2] = 1;
-  ::tpu_sync::rpc::StartTransferRequest recv_b30;
-  recv_b30.set_uuid(9100);
+  // Bundle 10 (tensors 0 & 1) and Bundle 20 (tensor 2).
+  auto build_plan = [](::tpu_sync::proto::PlanRole role) {
+    auto plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+    plan->set_role(role);
+    plan->set_host_id(0);
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(0);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op0 = t->add_ops();
+      op0->set_src_host(0);
+      op0->set_src_local_shard_idx(0);
+      auto* dt0 = op0->add_dst_targets();
+      dt0->set_host(0);
+      dt0->add_local_shard_indices(0);
+      op0->mutable_desc()->set_run_bytes(4);
 
-  std::vector<WeightTransferSpec> recv_specs = {
-      WeightTransferSpec{.bundle_id = 10, .request = std::move(recv_b10)},
-      WeightTransferSpec{.bundle_id = 20, .request = std::move(recv_b20)},
-      WeightTransferSpec{.bundle_id = 30, .request = std::move(recv_b30)},
+      auto* op1 = t->add_ops();
+      op1->set_src_host(0);
+      op1->set_src_local_shard_idx(1);
+      auto* dt1 = op1->add_dst_targets();
+      dt1->set_host(0);
+      dt1->add_local_shard_indices(0);
+      op1->mutable_desc()->set_dst_byte_offset(4);
+      op1->mutable_desc()->set_run_bytes(4);
+    }
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(1);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_run_bytes(2);
+    }
+    {
+      auto* t = plan->add_tensors();
+      t->set_tensor_index(2);
+      t->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = t->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_run_bytes(3);
+    }
+    auto* b10 = plan->add_bundles();
+    b10->set_bundle_id(10);
+    b10->add_tensor_indices(0);
+    b10->add_tensor_indices(1);
+    auto* b20 = plan->add_bundles();
+    b20->set_bundle_id(20);
+    b20->add_tensor_indices(2);
+    return plan;
   };
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_session =
-      WeightReceiveSession::CreatePushReceiveSession(recv_specs);
-  ASSERT_THAT(recv_session, IsOk());
-  router.RegisterSession(/*uuid=*/9100, *recv_session);
-  ASSERT_THAT((*recv_session)->Start(), IsOk());
+
+  auto send_plan = build_plan(::tpu_sync::proto::PLAN_ROLE_SEND);
+  auto recv_plan = build_plan(::tpu_sync::proto::PLAN_ROLE_RECV);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> recv_session,
+      WeightReceiveSession::CreatePushReceiveSession(
+          /*uuid=*/9100, *recv_plan, /*bundle_ids=*/{},
+          [&](uint64_t b, uint32_t s) { return router.GetHostBuffer(b, s); }));
+  router.RegisterSession(/*uuid=*/9100, recv_session);
+  ASSERT_THAT(recv_session->Start(), IsOk());
 
   const std::vector<uint8_t> src_b0_s0 = {1, 2, 3, 4};
   const std::vector<uint8_t> src_b0_s1 = {5, 6, 7, 8};
   const std::vector<uint8_t> src_b1_s0 = {9, 10};
   const std::vector<uint8_t> src_b2_s0 = {11, 12, 13};
-
-  ::tpu_sync::rpc::StartTransferRequest send_b10;
-  send_b10.set_uuid(9100);
-  send_b10.set_is_sender(true);
-  send_b10.set_parallelism(2);
-  {
-    auto* entry = (*send_b10.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
-  {
-    auto* entry = (*send_b10.mutable_shard_push_schedules())[1].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(4);
-    entry->set_size_bytes(4);
-  }
-  {
-    auto* entry = (*send_b10.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(1);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(2);
-  }
-
-  ::tpu_sync::rpc::StartTransferRequest send_b20;
-  send_b20.set_uuid(9100);
-  send_b20.set_is_sender(true);
-  send_b20.set_parallelism(3);
-  {
-    auto* entry = (*send_b20.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(server.address());
-    entry->set_layer_idx(2);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(3);
-  }
-
-  ::tpu_sync::rpc::StartTransferRequest send_b30;
-  send_b30.set_uuid(9100);
-  send_b30.set_is_sender(true);
-
-  std::vector<WeightTransferSpec> send_specs = {
-      WeightTransferSpec{.bundle_id = 10, .request = std::move(send_b10)},
-      WeightTransferSpec{.bundle_id = 20, .request = std::move(send_b20)},
-      WeightTransferSpec{.bundle_id = 30, .request = std::move(send_b30)},
-  };
 
   auto src_provider =
       [&](uint64_t buffer_id,
@@ -1234,14 +1150,16 @@ TEST(WeightSendSessionTest, PushSendAndPushReceiveMultipleBundlesEndToEnd) {
     return absl::NotFoundError("Unknown source buffer");
   };
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> send_session =
-      WeightSendSession::CreatePushSendSession(&client, send_specs,
-                                               src_provider);
-  ASSERT_THAT(send_session, IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send_session,
+      WeightSendSession::CreatePushSendSession(
+          &client, /*uuid=*/9100, send_plan, /*bundle_ids=*/{},
+          MakeDstJobs(server.address()), src_provider,
+          WeightSendSessionOptions{.max_concurrency = 3}));
 
-  ASSERT_THAT((*send_session)->Start(), IsOk());
-  EXPECT_THAT((*send_session)->GetDoneFuture().Await(), IsOk());
-  EXPECT_THAT((*recv_session)->GetDoneFuture().Await(), IsOk());
+  ASSERT_THAT(send_session->Start(), IsOk());
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(recv_session->GetDoneFuture().Await(), IsOk());
 
   EXPECT_THAT(router.ReadHostBuffer(0, 0), ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
   EXPECT_THAT(router.ReadHostBuffer(1, 0), ElementsAre(9, 10));

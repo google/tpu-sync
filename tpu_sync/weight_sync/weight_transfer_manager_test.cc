@@ -42,13 +42,10 @@
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
-#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
 #include "tpu_sync/weight_sync/job_entity.h"
-#include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -223,62 +220,85 @@ ControlPipeConfig MakeControlConfig(ControlPipeBackendType backend) {
 
 std::string LocalAddress(int port) { return absl::StrCat("127.0.0.1:", port); }
 
-std::shared_ptr<const CompiledTransferPlan> MakeTestPlan(uint64_t plan_id) {
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
+::tpu_sync::proto::HostTransferPlan MakeV2ManagerPlan(
+    ::tpu_sync::proto::PlanRole role, int32_t host_id, int32_t tensor_index,
+    int32_t dst_host = 0, int32_t dst_slot = 0) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(host_id);
+  ::tpu_sync::proto::TensorTransferPlan* t = plan.add_tensors();
+  t->set_tensor_index(tensor_index);
+  t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+  ::tpu_sync::proto::CopyOp* op = t->add_ops();
+  op->set_src_host(role == ::tpu_sync::proto::PLAN_ROLE_SEND ? host_id : 0);
+  op->set_src_local_shard_idx(0);
+  ::tpu_sync::proto::DstTarget* target = op->add_dst_targets();
+  target->set_host(role == ::tpu_sync::proto::PLAN_ROLE_RECV ? host_id
+                                                             : dst_host);
+  target->add_local_shard_indices(dst_slot);
+  op->mutable_desc()->set_run_bytes(64);
   return plan;
 }
 
-std::shared_ptr<const CompiledTransferPlan> MakeTwoLayerPushReceivePlan(
-    uint64_t plan_id) {
-  ::tpu_sync::rpc::StartTransferRequest req;
-  (*req.mutable_expected_layer_chunk_counts())[0] = 2;
-  (*req.mutable_expected_layer_chunk_counts())[1] = 1;
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->bundle_specs.push_back(
-      WeightTransferSpec{.bundle_id = 0, .request = std::move(req)});
+::tpu_sync::proto::HostTransferPlan MakeTwoLayerHostPlan(
+    ::tpu_sync::proto::PlanRole role) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(0);
+  {
+    auto* tensor = plan.add_tensors();
+    tensor->set_tensor_index(0);
+    tensor->set_staging_format(
+        ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    {
+      auto* op = tensor->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* target = op->add_dst_targets();
+      target->set_host(0);
+      target->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(0);
+      op->mutable_desc()->set_run_bytes(4);
+    }
+    {
+      auto* op = tensor->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(1);
+      auto* target = op->add_dst_targets();
+      target->set_host(0);
+      target->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(4);
+      op->mutable_desc()->set_run_bytes(4);
+    }
+  }
+  {
+    auto* tensor = plan.add_tensors();
+    tensor->set_tensor_index(1);
+    tensor->set_staging_format(
+        ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    auto* op = tensor->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* target = op->add_dst_targets();
+    target->set_host(0);
+    target->add_local_shard_indices(0);
+    op->mutable_desc()->set_src_byte_offset(0);
+    op->mutable_desc()->set_dst_byte_offset(1);
+    op->mutable_desc()->set_run_bytes(4);
+  }
   return plan;
 }
 
-std::shared_ptr<const CompiledTransferPlan> MakeTwoLayerPushSendPlan(
-    uint64_t plan_id, const std::string& receiver_data_addr) {
-  ::tpu_sync::rpc::StartTransferRequest req;
-  req.set_is_sender(true);
-  req.set_parallelism(2);
-  {
-    auto* entry = (*req.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(receiver_data_addr);
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(0);
-    entry->set_size_bytes(4);
-  }
-  {
-    auto* entry = (*req.mutable_shard_push_schedules())[1].add_entries();
-    entry->add_dst_peers(receiver_data_addr);
-    entry->set_layer_idx(0);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(4);
-    entry->set_size_bytes(4);
-  }
-  {
-    auto* entry = (*req.mutable_shard_push_schedules())[0].add_entries();
-    entry->add_dst_peers(receiver_data_addr);
-    entry->set_layer_idx(1);
-    entry->set_dst_shard_idx(0);
-    entry->set_src_offset_bytes(0);
-    entry->set_dst_offset_bytes(1);
-    entry->set_size_bytes(4);
-  }
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->bundle_specs.push_back(
-      WeightTransferSpec{.bundle_id = 0, .request = std::move(req)});
-  return plan;
+::tpu_sync::proto::JobEntityProto MakeSingleHostJobProto(
+    const std::string& job_id, const std::string& data_endpoint) {
+  ::tpu_sync::proto::JobEntityProto job;
+  job.set_job_id(job_id);
+  auto* device = job.add_workers()->add_devices();
+  device->set_device_id(0);
+  device->add_data_endpoints(data_endpoint);
+  return job;
 }
 
 void CopyIntoBuffer(HostStagingStore& store, uint64_t buffer_id,
@@ -382,17 +402,7 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
       manager->InstallWeights({dst_job}, /*uuid=*/10, absl::Seconds(1)).Await(),
       StatusIs(absl::StatusCode::kFailedPrecondition));
 
-  // Plan validation before Start().
-  EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/1, nullptr),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(
-      manager->RegisterTransferPlan(/*plan_id=*/1, MakeTestPlan(2)),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("mismatch")));
-  ABSL_ASSERT_OK(manager->RegisterTransferPlan(/*plan_id=*/1, MakeTestPlan(1)));
-  EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/1, MakeTestPlan(1)),
-              StatusIs(absl::StatusCode::kAlreadyExists));
-
-  // Logical V2 host-plan registration validation.
+  // Single-host plan validation before Start().
   auto make_host_plan = [](::tpu_sync::proto::PlanRole role, int32_t host_id) {
     ::tpu_sync::proto::HostTransferPlan plan;
     plan.set_role(role);
@@ -403,6 +413,20 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
       make_host_plan(::tpu_sync::proto::PLAN_ROLE_SEND, 0);
   const auto valid_recv_0 =
       make_host_plan(::tpu_sync::proto::PLAN_ROLE_RECV, 0);
+  EXPECT_THAT(manager->RegisterHostTransferPlan(
+                  /*plan_id=*/1,
+                  make_host_plan(::tpu_sync::proto::PLAN_ROLE_UNSPECIFIED, 0)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(
+      manager->RegisterHostTransferPlan(
+          /*plan_id=*/1, make_host_plan(::tpu_sync::proto::PLAN_ROLE_SEND, -1)),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  ABSL_ASSERT_OK(
+      manager->RegisterHostTransferPlan(/*plan_id=*/1, valid_send_0));
+  EXPECT_THAT(manager->RegisterHostTransferPlan(/*plan_id=*/1, valid_send_0),
+              StatusIs(absl::StatusCode::kAlreadyExists));
+
+  // Logical V2 host-plan registration validation.
   EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/40, {}, {valid_recv_0}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("send_plans")));
@@ -432,9 +456,6 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
   EXPECT_THAT(manager->RegisterTransferPlan(kPushPlanId, {valid_send_0},
                                             {valid_recv_0}),
               StatusIs(absl::StatusCode::kAlreadyExists));
-  EXPECT_THAT(
-      manager->RegisterTransferPlan(kPushPlanId, MakeTestPlan(kPushPlanId)),
-      StatusIs(absl::StatusCode::kAlreadyExists));
   EXPECT_THAT(manager->RegisterHostTransferPlan(kPushPlanId, valid_send_0),
               StatusIs(absl::StatusCode::kAlreadyExists));
   // Registered V2 plan still requires Start() before StartTransfer().
@@ -601,7 +622,7 @@ TEST(WeightTransferManagerTest, LifecycleAndValidation) {
   EXPECT_THAT(manager->controller_address(), IsEmpty());
   EXPECT_THAT(manager->Start(),
               StatusIs(absl::StatusCode::kFailedPrecondition));
-  EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/2, MakeTestPlan(2)),
+  EXPECT_THAT(manager->RegisterHostTransferPlan(/*plan_id=*/2, valid_send_0),
               StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(manager->RegisterTransferPlan(/*plan_id=*/43, {valid_send_0},
                                             {valid_recv_0}),
@@ -713,11 +734,10 @@ TEST_P(WeightTransferManagerControlPipeTest,
   constexpr uint64_t kRecvPlanId = 80;
   constexpr uint64_t kSendPlanId = 81;
   constexpr uint64_t kUuid = 701;
-  ABSL_ASSERT_OK(orchestrator->RegisterTransferPlan(
-      kRecvPlanId, MakeTwoLayerPushReceivePlan(kRecvPlanId)));
-  ABSL_ASSERT_OK(orchestrator->RegisterTransferPlan(
-      kSendPlanId, MakeTwoLayerPushSendPlan(
-                       kSendPlanId, LocalAddress(recv_ports.data_port))));
+  ABSL_ASSERT_OK(orchestrator->RegisterHostTransferPlan(
+      kRecvPlanId, MakeTwoLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV)));
+  ABSL_ASSERT_OK(orchestrator->RegisterHostTransferPlan(
+      kSendPlanId, MakeTwoLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND)));
 
   CopyIntoBuffer(*send_store, 0, 0, std::vector<uint8_t>{1, 2, 3, 4});
   CopyIntoBuffer(*send_store, 0, 1, std::vector<uint8_t>{5, 6, 7, 8});
@@ -734,7 +754,8 @@ TEST_P(WeightTransferManagerControlPipeTest,
   ::tpu_sync::proto::StartWeightTransferRequest send_req;
   send_req.set_uuid(kUuid);
   send_req.set_plan_id(kSendPlanId);
-  send_req.mutable_push_send();
+  *send_req.mutable_push_send()->add_dst_jobs() =
+      MakeSingleHostJobProto("receiver", LocalAddress(recv_ports.data_port));
   send_req.set_timeout_ms(10000);
   ABSL_ASSERT_OK(client->Call(send_ctrl, send_req));
 
@@ -765,29 +786,41 @@ TEST_P(WeightTransferManagerControlPipeTest,
   const std::string expected_ctrl = LocalAddress(port);
   ASSERT_EQ(manager->controller_address(), expected_ctrl);
 
-  // All 2 source workers and 3 destination workers must enter their handlers
-  // concurrently so source dispatch does not block destination dispatch.
-  TimedBarrier all_workers_barrier(5);
-  auto worker_handler =
+  // All 2 source workers must enter Phase 1 concurrently, and all 4 destination
+  // workers across 2 destination jobs must enter Phase 2 concurrently.
+  TimedBarrier src_barrier(2);
+  TimedBarrier dst_barrier(4);
+  auto src_handler =
       [&](const ::tpu_sync::proto::StartWeightTransferRequest& /*req*/)
       -> absl::Status {
-    if (!all_workers_barrier.ArriveAndWait(absl::Seconds(5))) {
+    if (!src_barrier.ArriveAndWait(absl::Seconds(5))) {
       return absl::DeadlineExceededError(
-          "Source and destination workers were not dispatched concurrently");
+          "Source workers were not dispatched concurrently");
+    }
+    return absl::OkStatus();
+  };
+  auto dst_handler =
+      [&](const ::tpu_sync::proto::StartWeightTransferRequest& /*req*/)
+      -> absl::Status {
+    if (!dst_barrier.ArriveAndWait(absl::Seconds(5))) {
+      return absl::DeadlineExceededError(
+          "Destination workers were not dispatched concurrently");
     }
     return absl::OkStatus();
   };
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w0,
-                       MockWorkerServer::Create(ctrl_config, worker_handler));
+                       MockWorkerServer::Create(ctrl_config, src_handler));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w1,
-                       MockWorkerServer::Create(ctrl_config, worker_handler));
+                       MockWorkerServer::Create(ctrl_config, src_handler));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w0,
-                       MockWorkerServer::Create(ctrl_config, worker_handler));
+                       MockWorkerServer::Create(ctrl_config, dst_handler));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w1,
-                       MockWorkerServer::Create(ctrl_config, worker_handler));
+                       MockWorkerServer::Create(ctrl_config, dst_handler));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w0,
-                       MockWorkerServer::Create(ctrl_config, worker_handler));
+                       MockWorkerServer::Create(ctrl_config, dst_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w1,
+                       MockWorkerServer::Create(ctrl_config, dst_handler));
 
   TF_ASSERT_OK_AND_ASSIGN(
       JobEntity src_job,
@@ -809,15 +842,24 @@ TEST_P(WeightTransferManagerControlPipeTest,
       JobEntity dst_job_1,
       JobEntity::Create(
           "sampler-1",
-          {JobEntity::Worker{.control_endpoint = dst1_w0->endpoint()}}));
+          {
+              JobEntity::Worker{.control_endpoint = dst1_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = dst1_w1->endpoint()},
+          }));
+
+  ::tpu_sync::proto::HostTransferPlan single_plan =
+      MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0);
+  auto* b0 = single_plan.add_bundles();
+  b0->set_bundle_id(0);
+  b0->add_tensor_indices(0);
+  auto* b1 = single_plan.add_bundles();
+  b1->set_bundle_id(1);
+  b1->add_tensor_indices(0);
 
   constexpr uint64_t kUuid = 42;
   constexpr uint64_t kPlanId = 99;
-  auto pull_plan = std::make_shared<CompiledTransferPlan>();
-  pull_plan->plan_id = kPlanId;
-  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
-  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 1});
-  ABSL_ASSERT_OK(manager->RegisterTransferPlan(kPlanId, std::move(pull_plan)));
+  ABSL_ASSERT_OK(
+      manager->RegisterHostTransferPlan(kPlanId, std::move(single_plan)));
   tsl::Future<void> future = manager->StartTransfer(
       src_job, {dst_job_0, dst_job_1}, kUuid, kPlanId, absl::Seconds(10));
   ABSL_ASSERT_OK(future.Await());
@@ -826,7 +868,6 @@ TEST_P(WeightTransferManagerControlPipeTest,
     const auto reqs = src_worker->requests();
     ASSERT_EQ(reqs.size(), 1);
     EXPECT_EQ(reqs[0].uuid(), kUuid);
-    EXPECT_EQ(reqs[0].plan_id(), kPlanId);
     ASSERT_TRUE(reqs[0].has_pull_send());
     EXPECT_THAT(reqs[0].pull_send().bundle_controllers(),
                 UnorderedElementsAre(::testing::Pair(0, src_w0->endpoint()),
@@ -834,11 +875,10 @@ TEST_P(WeightTransferManagerControlPipeTest,
     EXPECT_GT(reqs[0].timeout_ms(), 0);
   }
   for (const MockWorkerServer* dst_worker :
-       {dst0_w0.get(), dst0_w1.get(), dst1_w0.get()}) {
+       {dst0_w0.get(), dst0_w1.get(), dst1_w0.get(), dst1_w1.get()}) {
     const auto reqs = dst_worker->requests();
     ASSERT_EQ(reqs.size(), 1);
     EXPECT_EQ(reqs[0].uuid(), kUuid);
-    EXPECT_EQ(reqs[0].plan_id(), kPlanId);
     ASSERT_TRUE(reqs[0].has_pull_receive());
     EXPECT_THAT(reqs[0].pull_receive().bundle_controllers(),
                 UnorderedElementsAre(::testing::Pair(0, src_w0->endpoint()),
@@ -891,14 +931,22 @@ TEST_P(WeightTransferManagerControlPipeTest,
           }));
   TF_ASSERT_OK_AND_ASSIGN(
       JobEntity dst_job,
-      JobEntity::Create(
-          "sampler-0",
-          {JobEntity::Worker{.control_endpoint = dst_worker->endpoint()}}));
+      JobEntity::Create("sampler-0",
+                        {JobEntity::Worker{
+                            .control_endpoint = dst_worker->endpoint(),
+                            .devices = {{
+                                .device_id = 0,
+                                .data_endpoints = {"10.0.0.1:9000"},
+                            }},
+                        }}));
 
-  auto pull_plan = std::make_shared<CompiledTransferPlan>();
-  pull_plan->plan_id = 3;
-  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
-  ABSL_ASSERT_OK(manager->RegisterTransferPlan(3, std::move(pull_plan)));
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      3,
+      {
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0),
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1, 1),
+      },
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0, 0)}));
 
   EXPECT_THAT(
       manager
@@ -950,17 +998,30 @@ TEST_P(WeightTransferManagerControlPipeTest,
           {JobEntity::Worker{.control_endpoint = src_worker->endpoint()}}));
   TF_ASSERT_OK_AND_ASSIGN(
       JobEntity dst_job,
-      JobEntity::Create(
-          "sampler-0",
-          {
-              JobEntity::Worker{.control_endpoint = dst_ok->endpoint()},
-              JobEntity::Worker{.control_endpoint = dst_fail->endpoint()},
-          }));
+      JobEntity::Create("sampler-0",
+                        {
+                            JobEntity::Worker{
+                                .control_endpoint = dst_ok->endpoint(),
+                                .devices = {{
+                                    .device_id = 0,
+                                    .data_endpoints = {"10.0.0.1:9000"},
+                                }},
+                            },
+                            JobEntity::Worker{
+                                .control_endpoint = dst_fail->endpoint(),
+                                .devices = {{
+                                    .device_id = 1,
+                                    .data_endpoints = {"10.0.0.2:9000"},
+                                }},
+                            },
+                        }));
 
-  auto pull_plan = std::make_shared<CompiledTransferPlan>();
-  pull_plan->plan_id = 4;
-  pull_plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = 0});
-  ABSL_ASSERT_OK(manager->RegisterTransferPlan(4, std::move(pull_plan)));
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      4, {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0)},
+      {
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0, 0),
+          MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 1, 1),
+      }));
 
   EXPECT_THAT(manager
                   ->StartTransfer(src_job, {dst_job}, /*uuid=*/8,
@@ -968,8 +1029,9 @@ TEST_P(WeightTransferManagerControlPipeTest,
                   .Await(),
               StatusIs(absl::StatusCode::kUnavailable,
                        HasSubstr(dst_fail->endpoint())));
-  ASSERT_EQ(src_worker->requests().size(), 1);
-  EXPECT_EQ(src_worker->requests()[0].timeout_ms(), 0);
+  ASSERT_EQ(src_worker->requests().size(), 0);
+  ASSERT_EQ(dst_ok->requests().size(), 1);
+  EXPECT_EQ(dst_ok->requests()[0].timeout_ms(), 0);
 
   manager->Shutdown();
 }
@@ -1077,26 +1139,6 @@ TEST_P(WeightTransferManagerControlPipeTest,
   EXPECT_EQ(dst_ok->install_requests()[0].timeout_ms(), 0);
 
   manager->Shutdown();
-}
-
-::tpu_sync::proto::HostTransferPlan MakeV2ManagerPlan(
-    ::tpu_sync::proto::PlanRole role, int32_t host_id, int32_t tensor_index,
-    int32_t dst_host = 0, int32_t dst_slot = 0) {
-  ::tpu_sync::proto::HostTransferPlan plan;
-  plan.set_role(role);
-  plan.set_host_id(host_id);
-  ::tpu_sync::proto::TensorTransferPlan* t = plan.add_tensors();
-  t->set_tensor_index(tensor_index);
-  t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
-  ::tpu_sync::proto::CopyOp* op = t->add_ops();
-  op->set_src_host(role == ::tpu_sync::proto::PLAN_ROLE_SEND ? host_id : 0);
-  op->set_src_local_shard_idx(0);
-  ::tpu_sync::proto::DstTarget* target = op->add_dst_targets();
-  target->set_host(role == ::tpu_sync::proto::PLAN_ROLE_RECV ? host_id
-                                                             : dst_host);
-  target->add_local_shard_indices(dst_slot);
-  op->mutable_desc()->set_run_bytes(64);
-  return plan;
 }
 
 TEST_P(WeightTransferManagerControlPipeTest,
@@ -1636,26 +1678,14 @@ TEST_P(WeightTransferManagerControlPipeTest,
        StartTransferAssignsBundleControllersAcrossSrcWorkers) {
   const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
 
-  auto make_legacy_plan = [](uint64_t plan_id,
-                             absl::Span<const uint64_t> bundle_ids) {
-    auto plan = std::make_shared<CompiledTransferPlan>();
-    plan->plan_id = plan_id;
-    for (uint64_t bundle_id : bundle_ids) {
-      plan->bundle_specs.push_back(WeightTransferSpec{.bundle_id = bundle_id});
-    }
-    return plan;
-  };
-  auto make_v2_plan = []() {
+  auto make_bundled_host_plan = [](absl::Span<const uint64_t> bundle_ids) {
     ::tpu_sync::proto::HostTransferPlan plan =
-        MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 1);
-    plan.clear_bundles();
-    auto* b1 = plan.add_bundles();
-    b1->set_bundle_id(1);
-    b1->add_tensor_indices(0);
-    auto* b2 = plan.add_bundles();
-    b2->set_bundle_id(2);
-    auto* b3 = plan.add_bundles();
-    b3->set_bundle_id(3);
+        MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0);
+    for (uint64_t bundle_id : bundle_ids) {
+      auto* b = plan.add_bundles();
+      b->set_bundle_id(bundle_id);
+      b->add_tensor_indices(0);
+    }
     return plan;
   };
 
@@ -1694,12 +1724,13 @@ TEST_P(WeightTransferManagerControlPipeTest,
   TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
   EXPECT_THAT(port, Gt(0));
   // Register out of order to verify deterministic round-robin on sorted IDs.
-  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
-      500, make_legacy_plan(500, {40ULL, 10ULL, 30ULL, 20ULL})));
-  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(501, make_v2_plan()));
+  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
+      500, make_bundled_host_plan({40ULL, 10ULL, 30ULL, 20ULL})));
+  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
+      501, make_bundled_host_plan({1ULL, 2ULL, 3ULL})));
   // Fewer bundles than source workers: uses one source worker per bundle.
-  ABSL_ASSERT_OK(
-      manager->RegisterTransferPlan(502, make_legacy_plan(502, {8ULL, 5ULL})));
+  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
+      502, make_bundled_host_plan({8ULL, 5ULL})));
 
   ABSL_ASSERT_OK(manager
                      ->StartTransfer(src_job, {dst_job}, /*uuid=*/70,

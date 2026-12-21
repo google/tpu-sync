@@ -33,6 +33,7 @@
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
+#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/weight_transfer_spec.h"
@@ -75,6 +76,16 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
   CreatePullReceiveSession(GrpcTransportClient* client,
                            const std::vector<WeightTransferSpec>& specs,
                            HostBufferProvider host_buffer_provider,
+                           WeightReceiveSessionOptions options = {});
+
+  // Creates a passive push-based receive session from a V1 StartTransferRequest
+  // (used by WeightSynchronizerBase::PrepareVersionedReceive), tracking
+  // expected chunk batches per buffer from |expected_layer_chunk_counts()|.
+  // Admits incoming pushes and data only after Start(); Start() takes only
+  // session-internal leaf locks and neither blocks nor calls back into the
+  // manager.
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePushReceiveSession(const ::tpu_sync::rpc::StartTransferRequest& request,
                            WeightReceiveSessionOptions options = {});
 
   // Creates a passive push-based receive session from |specs|, tracking

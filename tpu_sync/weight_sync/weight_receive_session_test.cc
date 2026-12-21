@@ -38,6 +38,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
 #include "tpu_sync/common/control_pipe/control_dispatcher.h"
 #include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
@@ -372,12 +373,9 @@ TEST(WeightReceiveSessionTest, PushReceiveSessionReceivesWholeModelFromSpec) {
     return absl::OkStatus();
   };
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session_or =
-      WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)), std::move(options));
-  ASSERT_THAT(session_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> session =
-      *std::move(session_or);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> session,
+      WeightReceiveSession::CreatePushReceiveSession(spec, std::move(options)));
   delegate.RegisterPushReceiveSession(/*uuid=*/1001, session);
 
   GrpcTransportServer server(&delegate);
@@ -1035,59 +1033,37 @@ TEST(WeightReceiveSessionTest,
 }
 
 TEST(WeightReceiveSessionTest,
-     PushReceiveSessionRejectsInvalidSpecsAndCrossBundleConflicts) {
-  // Empty specs vector is rejected.
-  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession({}),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-
+     PushReceiveSessionRejectsInvalidStartTransferRequest) {
   // Negative uuid is rejected.
   ::tpu_sync::rpc::StartTransferRequest bad_uuid_req;
   bad_uuid_req.set_uuid(-1);
-  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
-                  MakeSingleBundleSpecs(std::move(bad_uuid_req))),
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(bad_uuid_req),
               StatusIs(absl::StatusCode::kInvalidArgument));
 
-  // Duplicate bundle_id is rejected.
-  {
-    ::tpu_sync::rpc::StartTransferRequest req;
-    req.set_uuid(10);
-    std::vector<WeightTransferSpec> specs = {
-        WeightTransferSpec{.bundle_id = 3, .request = req},
-        WeightTransferSpec{.bundle_id = 3, .request = req},
-    };
-    EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(specs),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-  }
+  // Negative buffer_id is rejected.
+  ::tpu_sync::rpc::StartTransferRequest bad_buf_req;
+  bad_buf_req.set_uuid(10);
+  (*bad_buf_req.mutable_expected_layer_chunk_counts())[-1] = 1;
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(bad_buf_req),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 
-  // Mismatched uuid across bundles is rejected.
-  {
-    ::tpu_sync::rpc::StartTransferRequest req0;
-    req0.set_uuid(10);
-    ::tpu_sync::rpc::StartTransferRequest req1;
-    req1.set_uuid(11);
-    std::vector<WeightTransferSpec> specs = {
-        WeightTransferSpec{.bundle_id = 0, .request = req0},
-        WeightTransferSpec{.bundle_id = 1, .request = req1},
-    };
-    EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(specs),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-  }
+  // Negative expected count is rejected.
+  ::tpu_sync::rpc::StartTransferRequest bad_count_req;
+  bad_count_req.set_uuid(10);
+  (*bad_count_req.mutable_expected_layer_chunk_counts())[0] = -1;
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(bad_count_req),
+              StatusIs(absl::StatusCode::kInvalidArgument));
 
-  // Overlapping buffer_id across bundles is rejected.
-  {
-    ::tpu_sync::rpc::StartTransferRequest req0;
-    req0.set_uuid(10);
-    (*req0.mutable_expected_layer_chunk_counts())[2] = 1;
-    ::tpu_sync::rpc::StartTransferRequest req1;
-    req1.set_uuid(10);
-    (*req1.mutable_expected_layer_chunk_counts())[2] = 1;
-    std::vector<WeightTransferSpec> specs = {
-        WeightTransferSpec{.bundle_id = 0, .request = req0},
-        WeightTransferSpec{.bundle_id = 1, .request = req1},
-    };
-    EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(specs),
-                StatusIs(absl::StatusCode::kInvalidArgument));
-  }
+  // Zero expected count is ignored (completes immediately on Start).
+  ::tpu_sync::rpc::StartTransferRequest zero_count_req;
+  zero_count_req.set_uuid(10);
+  (*zero_count_req.mutable_expected_layer_chunk_counts())[0] = 0;
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> zero_session,
+      WeightReceiveSession::CreatePushReceiveSession(zero_count_req));
+  ASSERT_THAT(zero_session->Start(), IsOk());
+  EXPECT_TRUE(zero_session->GetDoneFuture().IsReady());
+  EXPECT_THAT(zero_session->GetDoneFuture().Await(), IsOk());
 }
 
 TEST(WeightReceiveSessionTest, PushReceiveSessionAdmitsOnlyAfterStart) {
@@ -1095,11 +1071,8 @@ TEST(WeightReceiveSessionTest, PushReceiveSessionAdmitsOnlyAfterStart) {
   spec.set_uuid(7008);
   (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> created =
-      WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)));
-  ABSL_ASSERT_OK(created);
-  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(created);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> session,
+                       WeightReceiveSession::CreatePushReceiveSession(spec));
 
   EXPECT_FALSE(session->TryBeginOp());
   EXPECT_THAT(
@@ -1131,11 +1104,8 @@ TEST(WeightReceiveSessionTest, PushReceiveStartFailsWhenFinishedBeforeStart) {
   spec.set_uuid(7009);
   (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> created =
-      WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)));
-  ABSL_ASSERT_OK(created);
-  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(created);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> session,
+                       WeightReceiveSession::CreatePushReceiveSession(spec));
 
   session->Finish(absl::AbortedError("aborted before start"));
   EXPECT_TRUE(session->GetDoneFuture().IsReady());
@@ -1154,11 +1124,8 @@ TEST(WeightReceiveSessionTest, PushReceiveDrainAndStickyFailureSemantics) {
   spec.set_uuid(7007);
   (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
-      WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)));
-  ASSERT_THAT(recv_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(recv_or);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> session,
+                       WeightReceiveSession::CreatePushReceiveSession(spec));
   ASSERT_THAT(session->Start(), IsOk());
 
   EXPECT_THAT(session->Start(),
@@ -1193,40 +1160,31 @@ TEST(WeightReceiveSessionTest, PushReceiveDrainAndStickyFailureSemantics) {
 }
 
 TEST(WeightReceiveSessionTest, EmptySpecsCompleteImmediatelyOnStart) {
-  GrpcTransportClient client;
-  ::tpu_sync::rpc::StartTransferRequest spec;
-  spec.set_uuid(1);
-  std::vector<WeightTransferSpec> pull_specs = MakeSingleBundleSpecs(spec);
-  absl::StatusOr<std::unique_ptr<ControlPipe>> control_pipe =
-      CreateGrpcControlPipe();
-  ASSERT_THAT(control_pipe, IsOk());
-
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> pull_recv_or =
-      WeightReceiveSession::CreatePullReceiveSession(
-          &client, pull_specs,
+  ::tpu_sync::proto::HostTransferPlan empty_plan;
+  empty_plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  empty_plan.set_host_id(0);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> host_push_recv,
+      WeightReceiveSession::CreatePushReceiveSession(
+          /*uuid=*/1, empty_plan, /*bundle_ids=*/{},
           [](uint64_t, uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
             return absl::NotFoundError("unused");
-          },
-          WeightReceiveSessionOptions{
-              .control_pipe = control_pipe->get(),
-              .bundle_controllers = {{0, "127.0.0.1:9999"}},
-              .publish_peer_endpoint = "127.0.0.1:19005",
-          });
-  ASSERT_THAT(pull_recv_or, IsOk());
-  ASSERT_THAT((*pull_recv_or)->Start(), IsOk());
-  EXPECT_TRUE((*pull_recv_or)->GetDoneFuture().IsReady());
-  EXPECT_THAT((*pull_recv_or)->GetDoneFuture().Await(), IsOk());
+          }));
+  EXPECT_FALSE(host_push_recv->TryBeginOp());
+  ASSERT_THAT(host_push_recv->Start(), IsOk());
+  EXPECT_FALSE(host_push_recv->TryBeginOp());
+  EXPECT_TRUE(host_push_recv->GetDoneFuture().IsReady());
+  EXPECT_THAT(host_push_recv->GetDoneFuture().Await(), IsOk());
 
+  ::tpu_sync::rpc::StartTransferRequest spec;
   spec.set_uuid(2);
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> push_recv_or =
-      WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)));
-  ASSERT_THAT(push_recv_or, IsOk());
-  EXPECT_FALSE((*push_recv_or)->TryBeginOp());
-  ASSERT_THAT((*push_recv_or)->Start(), IsOk());
-  EXPECT_FALSE((*push_recv_or)->TryBeginOp());
-  EXPECT_TRUE((*push_recv_or)->GetDoneFuture().IsReady());
-  EXPECT_THAT((*push_recv_or)->GetDoneFuture().Await(), IsOk());
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> push_recv,
+                       WeightReceiveSession::CreatePushReceiveSession(spec));
+  EXPECT_FALSE(push_recv->TryBeginOp());
+  ASSERT_THAT(push_recv->Start(), IsOk());
+  EXPECT_FALSE(push_recv->TryBeginOp());
+  EXPECT_TRUE(push_recv->GetDoneFuture().IsReady());
+  EXPECT_THAT(push_recv->GetDoneFuture().Await(), IsOk());
 }
 
 TEST(WeightReceiveSessionTest, TransferSessionInterfaceContracts) {
@@ -1235,12 +1193,11 @@ TEST(WeightReceiveSessionTest, TransferSessionInterfaceContracts) {
   spec.set_uuid(11);
   (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> recv,
       WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)),
-          WeightReceiveSessionOptions{.deadline = past});
-  ASSERT_THAT(recv_or, IsOk());
-  ::tpu_raiden::TransferSession* recv_iface = recv_or->get();
+          spec, WeightReceiveSessionOptions{.deadline = past}));
+  ::tpu_raiden::TransferSession* recv_iface = recv.get();
   EXPECT_EQ(recv_iface->plan(), std::nullopt);
   EXPECT_EQ(recv_iface->deadline(), past);
   EXPECT_THAT(recv_iface->ResolveStagingSlot(0),
@@ -1263,8 +1220,7 @@ TEST(WeightReceiveSessionTest, PushReceiveRejectsTotalExpectedOverflow) {
   (*spec.mutable_expected_layer_chunk_counts())[2] =
       std::numeric_limits<int64_t>::max();
 
-  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(
-                  MakeSingleBundleSpecs(std::move(spec))),
+  EXPECT_THAT(WeightReceiveSession::CreatePushReceiveSession(spec),
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
@@ -1274,11 +1230,8 @@ TEST(WeightReceiveSessionTest,
   spec.set_uuid(13);
   (*spec.mutable_expected_layer_chunk_counts())[0] = 1;
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> recv_or =
-      WeightReceiveSession::CreatePushReceiveSession(
-          MakeSingleBundleSpecs(std::move(spec)));
-  ASSERT_THAT(recv_or, IsOk());
-  std::shared_ptr<::tpu_raiden::TransferSession> session = *std::move(recv_or);
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> session,
+                       WeightReceiveSession::CreatePushReceiveSession(spec));
   ASSERT_THAT(session->Start(), IsOk());
   ASSERT_TRUE(session->TryBeginOp());
 
@@ -1480,25 +1433,45 @@ TEST(WeightReceiveSessionTest,
   delegate.AddHostBuffer(/*buffer_id=*/1, /*shard_id=*/0, /*size_bytes=*/2, 0);
   delegate.AddHostBuffer(/*buffer_id=*/2, /*shard_id=*/0, /*size_bytes=*/3, 0);
 
-  // Bundle 10 has buffer 0 (2 chunks); Bundle 20 has buffers 1 and 2 (1 chunk
-  // each); Bundle 30 is empty (0 chunks) and does not block completion.
-  ::tpu_sync::rpc::StartTransferRequest spec_b10;
-  spec_b10.set_uuid(4600);
-  (*spec_b10.mutable_expected_layer_chunk_counts())[0] = 2;
-
-  ::tpu_sync::rpc::StartTransferRequest spec_b20;
-  spec_b20.set_uuid(4600);
-  (*spec_b20.mutable_expected_layer_chunk_counts())[1] = 1;
-  (*spec_b20.mutable_expected_layer_chunk_counts())[2] = 1;
-
-  ::tpu_sync::rpc::StartTransferRequest spec_b30;
-  spec_b30.set_uuid(4600);
-
-  std::vector<WeightTransferSpec> specs = {
-      WeightTransferSpec{.bundle_id = 10, .request = std::move(spec_b10)},
-      WeightTransferSpec{.bundle_id = 20, .request = std::move(spec_b20)},
-      WeightTransferSpec{.bundle_id = 30, .request = std::move(spec_b30)},
-  };
+  // Bundle 10 has tensor 0 (2 batches from src_host 0 and 1); Bundle 20 has
+  // tensors 1 and 2 (1 batch each).
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(0);
+  {
+    auto* t0 = plan.add_tensors();
+    t0->set_tensor_index(0);
+    t0->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    for (int src_host : {0, 1}) {
+      auto* op = t0->add_ops();
+      op->set_src_host(src_host);
+      op->set_src_local_shard_idx(0);
+      auto* dt = op->add_dst_targets();
+      dt->set_host(0);
+      dt->add_local_shard_indices(0);
+      op->mutable_desc()->set_run_bytes(4);
+    }
+  }
+  for (const auto& [tensor_idx, size] :
+       std::vector<std::pair<int32_t, uint64_t>>{{1, 2}, {2, 3}}) {
+    auto* t = plan.add_tensors();
+    t->set_tensor_index(tensor_idx);
+    t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    auto* op = t->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(0);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(size);
+  }
+  auto* b10 = plan.add_bundles();
+  b10->set_bundle_id(10);
+  b10->add_tensor_indices(0);
+  auto* b20 = plan.add_bundles();
+  b20->set_bundle_id(20);
+  b20->add_tensor_indices(1);
+  b20->add_tensor_indices(2);
 
   absl::Mutex mu;
   std::vector<uint64_t> completed_buffers;
@@ -1509,17 +1482,20 @@ TEST(WeightReceiveSessionTest,
     return absl::OkStatus();
   };
 
-  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
-      WeightReceiveSession::CreatePushReceiveSession(specs, std::move(options));
-  ASSERT_THAT(session, IsOk());
-  delegate.RegisterPushReceiveSession(/*uuid=*/4600, *session);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> session,
+      WeightReceiveSession::CreatePushReceiveSession(
+          /*uuid=*/4600, plan, /*bundle_ids=*/{},
+          [&](uint64_t b, uint32_t s) { return delegate.GetHostBuffer(b, s); },
+          std::move(options)));
+  delegate.RegisterPushReceiveSession(/*uuid=*/4600, session);
 
   GrpcTransportServer data_server(&delegate);
   ASSERT_THAT(data_server.Start(0), IsOkAndHolds(Gt(0)));
   GrpcTransportClient data_client;
 
-  ASSERT_THAT((*session)->Start(), IsOk());
-  EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
+  ASSERT_THAT(session->Start(), IsOk());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   const std::vector<uint8_t> l0_p0 = {1, 2, 3, 4};
   const std::vector<uint8_t> l0_p1 = {5, 6, 7, 8};
@@ -1551,7 +1527,7 @@ TEST(WeightReceiveSessionTest,
                                           .byte_offset = 0}},
           }),
       IsOk());
-  EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // Completing bundle 10 leaves the session open while bundle 20 is incomplete.
   ASSERT_THAT(
@@ -1566,7 +1542,7 @@ TEST(WeightReceiveSessionTest,
                                           .byte_offset = 4}},
           }),
       IsOk());
-  EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
   // Completing bundle 20 completes the session.
   ASSERT_THAT(
@@ -1582,7 +1558,7 @@ TEST(WeightReceiveSessionTest,
           }),
       IsOk());
 
-  EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
   EXPECT_THAT(delegate.ReadHostBuffer(0, 0),
               ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
   EXPECT_THAT(delegate.ReadHostBuffer(1, 0), ElementsAre(9, 10));
@@ -1597,54 +1573,65 @@ TEST(WeightReceiveSessionTest,
 
 TEST(WeightReceiveSessionTest,
      MultiBundleFailureAndCancellationPropagateToDoneFuture) {
-  auto make_two_bundle_specs = [](int64_t uuid) {
-    ::tpu_sync::rpc::StartTransferRequest spec_b10;
-    spec_b10.set_uuid(uuid);
-    (*spec_b10.mutable_expected_layer_chunk_counts())[0] = 1;
-    ::tpu_sync::rpc::StartTransferRequest spec_b20;
-    spec_b20.set_uuid(uuid);
-    (*spec_b20.mutable_expected_layer_chunk_counts())[1] = 1;
-    return std::vector<WeightTransferSpec>{
-        WeightTransferSpec{.bundle_id = 10, .request = std::move(spec_b10)},
-        WeightTransferSpec{.bundle_id = 20, .request = std::move(spec_b20)},
-    };
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(0);
+  for (const auto& [bundle_id, tensor_idx] :
+       std::vector<std::pair<uint64_t, int32_t>>{{10, 0}, {20, 1}}) {
+    auto* t = plan.add_tensors();
+    t->set_tensor_index(tensor_idx);
+    t->set_staging_format(::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    auto* op = t->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(0);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(4);
+    auto* b = plan.add_bundles();
+    b->set_bundle_id(bundle_id);
+    b->add_tensor_indices(tensor_idx);
+  }
+  auto unused_provider = [](uint64_t,
+                            uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
+    return absl::NotFoundError("unused");
   };
 
   // 1. Completing bundle 10 then cancelling waits for in-flight drain before
   // resolving GetDoneFuture().
   {
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<::tpu_raiden::TransferSession> session,
         WeightReceiveSession::CreatePushReceiveSession(
-            make_two_bundle_specs(4701));
-    ASSERT_THAT(session, IsOk());
-    ASSERT_THAT((*session)->Start(), IsOk());
+            /*uuid=*/4701, plan, /*bundle_ids=*/{}, unused_provider));
+    ASSERT_THAT(session->Start(), IsOk());
 
-    ASSERT_THAT((*session)->OnDataReceived(0, {}, {}), IsOk());
-    EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
+    ASSERT_THAT(session->OnDataReceived(0, {}, {}), IsOk());
+    EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
-    ASSERT_TRUE((*session)->TryBeginOp());
-    (*session)->Finish(absl::CancelledError("aborted"));
-    EXPECT_FALSE((*session)->GetDoneFuture().IsReady());
+    ASSERT_TRUE(session->TryBeginOp());
+    session->Finish(absl::CancelledError("aborted"));
+    EXPECT_FALSE(session->GetDoneFuture().IsReady());
 
-    (*session)->EndOp();
-    EXPECT_TRUE((*session)->GetDoneFuture().IsReady());
-    EXPECT_THAT((*session)->GetDoneFuture().Await(),
+    session->EndOp();
+    EXPECT_TRUE(session->GetDoneFuture().IsReady());
+    EXPECT_THAT(session->GetDoneFuture().Await(),
                 StatusIs(absl::StatusCode::kCancelled));
   }
 
   // 2. on_layer_received error on bundle 10 fails the multi-bundle session.
   {
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<::tpu_raiden::TransferSession> session,
         WeightReceiveSession::CreatePushReceiveSession(
-            make_two_bundle_specs(4703),
+            /*uuid=*/4703, plan, /*bundle_ids=*/{}, unused_provider,
             WeightReceiveSessionOptions{.on_layer_received = [](uint64_t) {
               return absl::InternalError("h2d failed");
-            }});
-    ASSERT_THAT(session, IsOk());
-    ASSERT_THAT((*session)->Start(), IsOk());
-    EXPECT_THAT((*session)->OnDataReceived(0, {}, {}),
+            }}));
+    ASSERT_THAT(session->Start(), IsOk());
+    EXPECT_THAT(session->OnDataReceived(0, {}, {}),
                 StatusIs(absl::StatusCode::kInternal));
-    EXPECT_THAT((*session)->GetDoneFuture().Await(),
+    EXPECT_THAT(session->GetDoneFuture().Await(),
                 StatusIs(absl::StatusCode::kInternal));
   }
 
@@ -1652,20 +1639,20 @@ TEST(WeightReceiveSessionTest,
   // to both GetDoneFuture() and GetStatus(), ignoring the re-entrant bundle
   // abort notification from JoinFutures.
   {
-    absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> session =
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<::tpu_raiden::TransferSession> session,
         WeightReceiveSession::CreatePushReceiveSession(
-            make_two_bundle_specs(4704));
-    ASSERT_THAT(session, IsOk());
-    ASSERT_THAT((*session)->Start(), IsOk());
+            /*uuid=*/4704, plan, /*bundle_ids=*/{}, unused_provider));
+    ASSERT_THAT(session->Start(), IsOk());
 
-    (*session)->Finish(absl::OkStatus());
-    EXPECT_TRUE((*session)->GetDoneFuture().IsReady());
-    EXPECT_THAT((*session)->GetDoneFuture().Await(), IsOk());
-    EXPECT_THAT((*session)->GetStatus(), IsOk());
+    session->Finish(absl::OkStatus());
+    EXPECT_TRUE(session->GetDoneFuture().IsReady());
+    EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
+    EXPECT_THAT(session->GetStatus(), IsOk());
 
     // Subsequent Finish calls after terminal settlement do not mutate status_.
-    (*session)->Finish(absl::CancelledError("late cancel"));
-    EXPECT_THAT((*session)->GetStatus(), IsOk());
+    session->Finish(absl::CancelledError("late cancel"));
+    EXPECT_THAT(session->GetStatus(), IsOk());
   }
 }
 

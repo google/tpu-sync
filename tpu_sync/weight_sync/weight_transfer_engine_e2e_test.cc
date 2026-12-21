@@ -39,14 +39,12 @@
 #include "tpu_sync/common/control_pipe/control_pipe_client.h"
 #include "tpu_sync/common/control_pipe/control_pipe_server.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
-#include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/weight_sync/host_staging_store.h"
-#include "tpu_sync/weight_sync/transfer_plan_cache.h"
 #include "tpu_sync/weight_sync/weight_transfer_engine.h"
 #include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 #include "tpu_sync/weight_sync/weight_transfer_session_manager.h"
-#include "tpu_sync/weight_sync/weight_transfer_spec.h"
 
 namespace tpu_raiden::weight_sync {
 
@@ -117,16 +115,35 @@ void CopyIntoBuffer(HostStagingStore& store, uint64_t buffer_id,
   std::copy(bytes.begin(), bytes.end(), dst.begin());
 }
 
+::tpu_sync::proto::JobEntityProto MakeSingleHostJob(
+    const std::string& job_id, const std::string& data_endpoint,
+    int num_devices = 1) {
+  ::tpu_sync::proto::JobEntityProto job;
+  job.set_job_id(job_id);
+  auto* worker = job.add_workers();
+  for (int d = 0; d < num_devices; ++d) {
+    auto* device = worker->add_devices();
+    device->set_device_id(d);
+    device->add_data_endpoints(data_endpoint);
+  }
+  return job;
+}
+
 absl::Status CallStartTransfer(
     ControlPipeClient& client, const std::string& control_addr, uint64_t uuid,
-    uint64_t plan_id, WeightTransferSessionType mode, int64_t timeout_ms) {
+    uint64_t plan_id, WeightTransferSessionType mode, int64_t timeout_ms,
+    absl::Span<const ::tpu_sync::proto::JobEntityProto> dst_jobs = {}) {
   ::tpu_sync::proto::StartWeightTransferRequest req;
   req.set_uuid(uuid);
   req.set_plan_id(plan_id);
   switch (mode) {
-    case WeightTransferSessionType::kPushSend:
-      req.mutable_push_send();
+    case WeightTransferSessionType::kPushSend: {
+      auto* push_send = req.mutable_push_send();
+      for (const ::tpu_sync::proto::JobEntityProto& job : dst_jobs) {
+        *push_send->add_dst_jobs() = job;
+      }
       break;
+    }
     case WeightTransferSessionType::kPullSend:
       req.mutable_pull_send();
       break;
@@ -150,91 +167,91 @@ absl::Status CallWaitTransfer(
   return client.Call(control_addr, req, rpc_timeout).status();
 }
 
-std::shared_ptr<const CompiledTransferPlan> MakeReceivePlan(
-    uint64_t plan_id, absl::Span<const int32_t> chunks_per_layer) {
-  ::tpu_sync::rpc::StartTransferRequest req;
-  for (size_t layer = 0; layer < chunks_per_layer.size(); ++layer) {
-    (*req.mutable_expected_layer_chunk_counts())[static_cast<int32_t>(layer)] =
-        chunks_per_layer[layer];
-  }
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->bundle_specs.push_back(
-      WeightTransferSpec{.bundle_id = 0, .request = std::move(req)});
-  return plan;
+::tpu_sync::proto::FetchTransferPlanResponse ToFetchPlanResponse(
+    uint64_t plan_id, ::tpu_sync::proto::HostTransferPlan host_plan) {
+  ::tpu_sync::proto::FetchTransferPlanResponse resp;
+  resp.set_plan_id(plan_id);
+  *resp.mutable_host_plan() = std::move(host_plan);
+  return resp;
 }
 
-// Builds a trainer push plan that fans out 2 source shards per layer to:
-// - sampler_a_data (resharding 2 -> 1 by concatenating shards into dst shard 0)
-// - sampler_b_data (resharding 2 -> 2 by swapping shard 0 <-> shard 1)
-std::shared_ptr<const CompiledTransferPlan> MakeFanOutTrainerPlan(
-    uint64_t plan_id, absl::Span<const size_t> layer_shard_sizes,
-    const std::string& sampler_a_data, const std::string& sampler_b_data) {
-  ::tpu_sync::rpc::StartTransferRequest req;
-  req.set_is_sender(true);
-  req.set_parallelism(2);
+// Builds a HostTransferPlan resharding 2 -> 1 by concatenating source shards 0
+// and 1 into destination shard 0 for each layer.
+::tpu_sync::proto::HostTransferPlan MakeConcatHostPlan(
+    ::tpu_sync::proto::PlanRole role,
+    absl::Span<const size_t> layer_shard_sizes) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(0);
   for (size_t layer = 0; layer < layer_shard_sizes.size(); ++layer) {
     const int64_t shard_bytes = static_cast<int64_t>(layer_shard_sizes[layer]);
+    auto* tensor = plan.add_tensors();
+    tensor->set_tensor_index(static_cast<int32_t>(layer));
+    tensor->set_staging_format(
+        ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
     for (int32_t src_shard = 0; src_shard < 2; ++src_shard) {
-      auto* schedule = &(*req.mutable_shard_push_schedules())[src_shard];
-
-      // Sampler A: 2 -> 1 concatenation into dst_shard_idx = 0.
-      auto* to_a = schedule->add_entries();
-      to_a->add_dst_peers(sampler_a_data);
-      to_a->set_layer_idx(static_cast<int32_t>(layer));
-      to_a->set_dst_shard_idx(0);
-      to_a->set_src_offset_bytes(0);
-      to_a->set_dst_offset_bytes(src_shard * shard_bytes);
-      to_a->set_size_bytes(shard_bytes);
-
-      // Sampler B: 2 -> 2 shard swap.
-      auto* to_b = schedule->add_entries();
-      to_b->add_dst_peers(sampler_b_data);
-      to_b->set_layer_idx(static_cast<int32_t>(layer));
-      to_b->set_dst_shard_idx(1 - src_shard);
-      to_b->set_src_offset_bytes(0);
-      to_b->set_dst_offset_bytes(0);
-      to_b->set_size_bytes(shard_bytes);
+      auto* op = tensor->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(src_shard);
+      auto* target = op->add_dst_targets();
+      target->set_host(0);
+      target->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(src_shard * shard_bytes);
+      op->mutable_desc()->set_run_bytes(shard_bytes);
     }
   }
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->bundle_specs.push_back(
-      WeightTransferSpec{.bundle_id = 0, .request = std::move(req)});
   return plan;
 }
 
-std::shared_ptr<const CompiledTransferPlan> MakeSingleLayerSendPlan(
-    uint64_t plan_id, const std::string& receiver_data_addr,
-    int64_t size_bytes) {
-  ::tpu_sync::rpc::StartTransferRequest req;
-  req.set_is_sender(true);
-  req.set_parallelism(1);
-  auto* entry = (*req.mutable_shard_push_schedules())[0].add_entries();
-  entry->add_dst_peers(receiver_data_addr);
-  entry->set_layer_idx(0);
-  entry->set_dst_shard_idx(0);
-  entry->set_src_offset_bytes(0);
-  entry->set_dst_offset_bytes(0);
-  entry->set_size_bytes(size_bytes);
-
-  auto plan = std::make_shared<CompiledTransferPlan>();
-  plan->plan_id = plan_id;
-  plan->bundle_specs.push_back(
-      WeightTransferSpec{.bundle_id = 0, .request = std::move(req)});
-  return plan;
-}
-
-::tpu_sync::proto::FetchTransferPlanResponse ToFetchPlanResponse(
-    const CompiledTransferPlan& plan) {
-  ::tpu_sync::proto::FetchTransferPlanResponse resp;
-  resp.set_plan_id(plan.plan_id);
-  for (const WeightTransferSpec& spec : plan.bundle_specs) {
-    auto* spec_proto = resp.add_bundle_specs();
-    spec_proto->set_bundle_id(spec.bundle_id);
-    *spec_proto->mutable_request() = spec.request;
+// Builds a HostTransferPlan resharding 2 -> 2 by swapping shard 0 <-> shard 1
+// for each layer.
+::tpu_sync::proto::HostTransferPlan MakeSwapHostPlan(
+    ::tpu_sync::proto::PlanRole role,
+    absl::Span<const size_t> layer_shard_sizes) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(0);
+  for (size_t layer = 0; layer < layer_shard_sizes.size(); ++layer) {
+    const int64_t shard_bytes = static_cast<int64_t>(layer_shard_sizes[layer]);
+    auto* tensor = plan.add_tensors();
+    tensor->set_tensor_index(static_cast<int32_t>(layer));
+    tensor->set_staging_format(
+        ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+    for (int32_t src_shard = 0; src_shard < 2; ++src_shard) {
+      auto* op = tensor->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(src_shard);
+      auto* target = op->add_dst_targets();
+      target->set_host(0);
+      target->add_local_shard_indices(1 - src_shard);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(0);
+      op->mutable_desc()->set_run_bytes(shard_bytes);
+    }
   }
-  return resp;
+  return plan;
+}
+
+::tpu_sync::proto::HostTransferPlan MakeSingleLayerHostPlan(
+    ::tpu_sync::proto::PlanRole role, int64_t size_bytes) {
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(role);
+  plan.set_host_id(0);
+  auto* tensor = plan.add_tensors();
+  tensor->set_tensor_index(0);
+  tensor->set_staging_format(
+      ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+  auto* op = tensor->add_ops();
+  op->set_src_host(0);
+  op->set_src_local_shard_idx(0);
+  auto* target = op->add_dst_targets();
+  target->set_host(0);
+  target->add_local_shard_indices(0);
+  op->mutable_desc()->set_src_byte_offset(0);
+  op->mutable_desc()->set_dst_byte_offset(0);
+  op->mutable_desc()->set_run_bytes(size_bytes);
+  return plan;
 }
 
 class TestPlanOrchestrator {
@@ -286,8 +303,8 @@ TEST_P(WeightTransferEngineE2ETest,
        CoordinatedPushOneTrainerToTwoSamplersPipelinedAndMultiEpoch) {
   const std::vector<size_t> trainer_layer_sizes = {4, 6, 8};
   const std::vector<size_t> sampler_a_layer_sizes = {8, 12, 16};
-  const std::vector<int32_t> chunks_per_layer = {2, 2, 2};
-  constexpr uint64_t kPlanId = 100;
+  constexpr uint64_t kPlanIdA = 100;
+  constexpr uint64_t kPlanIdB = 101;
 
   TF_ASSERT_OK_AND_ASSIGN(
       std::shared_ptr<HostStagingStore> trainer_store,
@@ -301,14 +318,16 @@ TEST_P(WeightTransferEngineE2ETest,
 
   ControlPipeConfig config = MakeControlConfig(GetParam());
   std::atomic<int> sampler_a_plan_fetches{0};
-  TF_ASSERT_OK_AND_ASSIGN(TestPlanOrchestrator sampler_a_orchestrator,
-                       TestPlanOrchestrator::Create(
-                           config, [&sampler_a_plan_fetches,
-                                    chunks_per_layer](uint64_t plan_id) {
-                             ++sampler_a_plan_fetches;
-                             return ToFetchPlanResponse(
-                                 *MakeReceivePlan(plan_id, chunks_per_layer));
-                           }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator sampler_a_orchestrator,
+      TestPlanOrchestrator::Create(
+          config,
+          [&sampler_a_plan_fetches, trainer_layer_sizes](uint64_t plan_id) {
+            ++sampler_a_plan_fetches;
+            return ToFetchPlanResponse(
+                plan_id, MakeConcatHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV,
+                                            trainer_layer_sizes));
+          }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler_a,
       WeightTransferEngine::Create(
@@ -318,14 +337,16 @@ TEST_P(WeightTransferEngineE2ETest,
               .transfer_plan_holder = sampler_a_orchestrator.address(),
           }));
   std::atomic<int> sampler_b_plan_fetches{0};
-  TF_ASSERT_OK_AND_ASSIGN(TestPlanOrchestrator sampler_b_orchestrator,
-                       TestPlanOrchestrator::Create(
-                           config, [&sampler_b_plan_fetches,
-                                    chunks_per_layer](uint64_t plan_id) {
-                             ++sampler_b_plan_fetches;
-                             return ToFetchPlanResponse(
-                                 *MakeReceivePlan(plan_id, chunks_per_layer));
-                           }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      TestPlanOrchestrator sampler_b_orchestrator,
+      TestPlanOrchestrator::Create(
+          config,
+          [&sampler_b_plan_fetches, trainer_layer_sizes](uint64_t plan_id) {
+            ++sampler_b_plan_fetches;
+            return ToFetchPlanResponse(
+                plan_id, MakeSwapHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV,
+                                          trainer_layer_sizes));
+          }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler_b,
       WeightTransferEngine::Create(
@@ -343,14 +364,26 @@ TEST_P(WeightTransferEngineE2ETest,
   std::atomic<int> trainer_plan_fetches{0};
   const std::string sampler_a_data = LocalAddress(sampler_a_ports.data_port);
   const std::string sampler_b_data = LocalAddress(sampler_b_ports.data_port);
+  const std::vector<::tpu_sync::proto::JobEntityProto> sampler_a_job = {
+      MakeSingleHostJob("sampler-a", sampler_a_data, /*num_devices=*/1),
+  };
+  const std::vector<::tpu_sync::proto::JobEntityProto> sampler_b_job = {
+      MakeSingleHostJob("sampler-b", sampler_b_data, /*num_devices=*/2),
+  };
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator trainer_orchestrator,
       TestPlanOrchestrator::Create(
-          config, [&trainer_plan_fetches, trainer_layer_sizes, sampler_a_data,
-                   sampler_b_data](uint64_t plan_id) {
+          config,
+          [&trainer_plan_fetches, trainer_layer_sizes](uint64_t plan_id) {
             ++trainer_plan_fetches;
-            return ToFetchPlanResponse(*MakeFanOutTrainerPlan(
-                plan_id, trainer_layer_sizes, sampler_a_data, sampler_b_data));
+            if (plan_id == kPlanIdA) {
+              return ToFetchPlanResponse(
+                  plan_id, MakeConcatHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                              trainer_layer_sizes));
+            }
+            return ToFetchPlanResponse(
+                plan_id, MakeSwapHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                          trainer_layer_sizes));
           }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
@@ -370,20 +403,25 @@ TEST_P(WeightTransferEngineE2ETest,
   std::unique_ptr<ControlPipeClient> coordinator =
       CreateControlPipeClient(config);
 
-  // Epoch 1: Start receives on both samplers, then send on trainer, then issue
+  // Epoch 1: Start receives on both samplers, then concurrent sends on trainer
+  // (one per destination sharding plan on the same uuid), then issue
   // concurrent blocking WaitWeightTransfer RPCs before layers are staged.
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, sampler_a_ctrl, /*uuid=*/1, kPlanId,
-      WeightTransferSessionType::kPushReceive,
-      /*timeout_ms=*/15000));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, sampler_b_ctrl, /*uuid=*/1, kPlanId,
-      WeightTransferSessionType::kPushReceive,
-      /*timeout_ms=*/15000));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/1, kPlanId,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, sampler_a_ctrl, /*uuid=*/1,
+                                   kPlanIdA,
+                                   WeightTransferSessionType::kPushReceive,
+                                   /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, sampler_b_ctrl, /*uuid=*/1,
+                                   kPlanIdB,
+                                   WeightTransferSessionType::kPushReceive,
+                                   /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/1,
+                                   kPlanIdA,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/15000, sampler_a_job));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/1,
+                                   kPlanIdB,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/15000, sampler_b_job));
 
   absl::Status wait_send_ep1;
   absl::Status wait_a_ep1;
@@ -454,18 +492,22 @@ TEST_P(WeightTransferEngineE2ETest,
   }
   ABSL_ASSERT_OK(trainer_store->MarkReady());
 
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, sampler_a_ctrl, /*uuid=*/2, kPlanId,
-      WeightTransferSessionType::kPushReceive,
-      /*timeout_ms=*/15000));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, sampler_b_ctrl, /*uuid=*/2, kPlanId,
-      WeightTransferSessionType::kPushReceive,
-      /*timeout_ms=*/15000));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/2, kPlanId,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, sampler_a_ctrl, /*uuid=*/2,
+                                   kPlanIdA,
+                                   WeightTransferSessionType::kPushReceive,
+                                   /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, sampler_b_ctrl, /*uuid=*/2,
+                                   kPlanIdB,
+                                   WeightTransferSessionType::kPushReceive,
+                                   /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/2,
+                                   kPlanIdA,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/15000, sampler_a_job));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/2,
+                                   kPlanIdB,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/15000, sampler_b_job));
 
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/2,
                                   /*timeout_ms=*/15000));
@@ -487,7 +529,7 @@ TEST_P(WeightTransferEngineE2ETest,
   }
 
   // Plans were fetched once on epoch 1 and hit TransferPlanCache on epoch 2.
-  EXPECT_EQ(trainer_plan_fetches.load(), 1);
+  EXPECT_EQ(trainer_plan_fetches.load(), 2);
   EXPECT_EQ(sampler_a_plan_fetches.load(), 1);
   EXPECT_EQ(sampler_b_plan_fetches.load(), 1);
 
@@ -511,7 +553,9 @@ TEST_P(WeightTransferEngineE2ETest,
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator sampler_orchestrator,
       TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
-        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+        return ToFetchPlanResponse(
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler,
@@ -525,11 +569,15 @@ TEST_P(WeightTransferEngineE2ETest,
                        sampler->Start());
 
   const std::string sampler_data = LocalAddress(sampler_ports.data_port);
+  const std::vector<::tpu_sync::proto::JobEntityProto> sampler_job = {
+      MakeSingleHostJob("sampler", sampler_data),
+  };
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator trainer_orchestrator,
-      TestPlanOrchestrator::Create(config, [sampler_data](uint64_t plan_id) {
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
         return ToFetchPlanResponse(
-            *MakeSingleLayerSendPlan(plan_id, sampler_data, 8));
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
@@ -576,10 +624,10 @@ TEST_P(WeightTransferEngineE2ETest,
   const std::vector<uint8_t> payload = MakeBytes(8, 0x30);
   CopyIntoBuffer(*trainer_store, 0, 0, payload);
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/10, /*plan_id=*/1,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/10000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/10,
+                                   /*plan_id=*/1,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/10000, sampler_job));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/10,
                                   /*timeout_ms=*/10000));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, sampler_ctrl, /*uuid=*/10,
@@ -592,10 +640,10 @@ TEST_P(WeightTransferEngineE2ETest,
   trainer_store->Reset(/*uuid=*/20);
   CopyIntoBuffer(*trainer_store, 0, 0, payload);
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/20, /*plan_id=*/1,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/10000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/20,
+                                   /*plan_id=*/1,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/10000, sampler_job));
   const absl::Status wait_err = CallWaitTransfer(
       *coordinator, trainer_ctrl, /*uuid=*/20, /*timeout_ms=*/10000);
   EXPECT_THAT(wait_err, Not(IsOk()));
@@ -616,7 +664,9 @@ TEST_P(WeightTransferEngineE2ETest,
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator sampler_orchestrator,
       TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
-        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+        return ToFetchPlanResponse(
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler,
@@ -630,11 +680,15 @@ TEST_P(WeightTransferEngineE2ETest,
                        sampler->Start());
 
   const std::string sampler_data = LocalAddress(sampler_ports.data_port);
+  const std::vector<::tpu_sync::proto::JobEntityProto> sampler_job = {
+      MakeSingleHostJob("sampler", sampler_data),
+  };
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator trainer_orchestrator,
-      TestPlanOrchestrator::Create(config, [sampler_data](uint64_t plan_id) {
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
         return ToFetchPlanResponse(
-            *MakeSingleLayerSendPlan(plan_id, sampler_data, 8));
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
@@ -727,10 +781,10 @@ TEST_P(WeightTransferEngineE2ETest,
   const std::vector<uint8_t> payload = MakeBytes(8, 0x70);
   CopyIntoBuffer(*trainer_store, 0, 0, payload);
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/40, /*plan_id=*/1,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/10000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/40,
+                                   /*plan_id=*/1,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/10000, sampler_job));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/40,
                                   /*timeout_ms=*/10000));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, sampler_ctrl, /*uuid=*/40,
@@ -753,7 +807,9 @@ TEST_P(WeightTransferEngineE2ETest,
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator sampler_orchestrator,
       TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
-        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+        return ToFetchPlanResponse(
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> sampler,
@@ -768,12 +824,16 @@ TEST_P(WeightTransferEngineE2ETest,
                        sampler->Start());
   const std::string sampler_data = LocalAddress(sampler_ports.data_port);
   const std::string sampler_ctrl = LocalAddress(sampler_ports.control_port);
+  const std::vector<::tpu_sync::proto::JobEntityProto> sampler_job = {
+      MakeSingleHostJob("sampler", sampler_data),
+  };
 
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator trainer_orchestrator,
-      TestPlanOrchestrator::Create(config, [sampler_data](uint64_t plan_id) {
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
         return ToFetchPlanResponse(
-            *MakeSingleLayerSendPlan(plan_id, sampler_data, 8));
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
@@ -818,10 +878,10 @@ TEST_P(WeightTransferEngineE2ETest,
   // Complete the transfer so the first waiter finishes and releases its slot.
   CopyIntoBuffer(*trainer_store, 0, 0, MakeBytes(8, 0x90));
   ABSL_ASSERT_OK(trainer_store->MarkReady(0));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/42, /*plan_id=*/1,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/10000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/42,
+                                   /*plan_id=*/1,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/10000, sampler_job));
   ABSL_EXPECT_OK(CallWaitTransfer(*coordinator, trainer_ctrl, /*uuid=*/42,
                                   /*timeout_ms=*/10000));
   first_waiter.join();
@@ -850,7 +910,8 @@ TEST_P(WeightTransferEngineE2ETest,
       TestPlanOrchestrator trainer_orchestrator,
       TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
         return ToFetchPlanResponse(
-            *MakeSingleLayerSendPlan(plan_id, "127.0.0.1:1", 8));
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
@@ -866,10 +927,13 @@ TEST_P(WeightTransferEngineE2ETest,
 
   std::unique_ptr<ControlPipeClient> coordinator =
       CreateControlPipeClient(config);
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, /*uuid=*/30, /*plan_id=*/1,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/0));
+  const std::vector<::tpu_sync::proto::JobEntityProto> unused_dst_job = {
+      MakeSingleHostJob("unused", "127.0.0.1:1"),
+  };
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, /*uuid=*/30,
+                                   /*plan_id=*/1,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/0, unused_dst_job));
   tsl::Future<> done_future =
       WeightTransferEngineTestPeer::GetTransferDoneFuture(*trainer,
                                                           /*uuid=*/30);
@@ -927,7 +991,9 @@ TEST_P(WeightTransferEngineE2ETest,
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator leaf_orchestrator,
       TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
-        return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+        return ToFetchPlanResponse(
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> leaf,
@@ -943,12 +1009,15 @@ TEST_P(WeightTransferEngineE2ETest,
 
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator relay_orchestrator,
-      TestPlanOrchestrator::Create(config, [leaf_data](uint64_t plan_id) {
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
         if (plan_id == 1) {
-          return ToFetchPlanResponse(*MakeReceivePlan(plan_id, {1}));
+          return ToFetchPlanResponse(
+              plan_id,
+              MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 8));
         }
         return ToFetchPlanResponse(
-            *MakeSingleLayerSendPlan(plan_id, leaf_data, 8));
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> relay,
@@ -964,9 +1033,10 @@ TEST_P(WeightTransferEngineE2ETest,
 
   TF_ASSERT_OK_AND_ASSIGN(
       TestPlanOrchestrator trainer_orchestrator,
-      TestPlanOrchestrator::Create(config, [relay_data](uint64_t plan_id) {
+      TestPlanOrchestrator::Create(config, [](uint64_t plan_id) {
         return ToFetchPlanResponse(
-            *MakeSingleLayerSendPlan(plan_id, relay_data, 8));
+            plan_id,
+            MakeSingleLayerHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 8));
       }));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<WeightTransferEngine> trainer,
@@ -983,6 +1053,13 @@ TEST_P(WeightTransferEngineE2ETest,
   std::unique_ptr<ControlPipeClient> coordinator =
       CreateControlPipeClient(config);
 
+  const std::vector<::tpu_sync::proto::JobEntityProto> leaf_job = {
+      MakeSingleHostJob("leaf", leaf_data),
+  };
+  const std::vector<::tpu_sync::proto::JobEntityProto> relay_job = {
+      MakeSingleHostJob("relay", relay_data),
+  };
+
   // Start leaf receive, relay receive + relay push-send (two sessions on the
   // same uuid=77), and trainer push-send.
   constexpr uint64_t kRelayUuid = 77;
@@ -994,14 +1071,14 @@ TEST_P(WeightTransferEngineE2ETest,
       *coordinator, relay_ctrl, kRelayUuid, /*plan_id=*/1,
       WeightTransferSessionType::kPushReceive,
       /*timeout_ms=*/15000));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, relay_ctrl, kRelayUuid, /*plan_id=*/2,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/15000));
-  ABSL_ASSERT_OK(CallStartTransfer(
-      *coordinator, trainer_ctrl, kRelayUuid, /*plan_id=*/1,
-      WeightTransferSessionType::kPushSend,
-      /*timeout_ms=*/15000));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, relay_ctrl, kRelayUuid,
+                                   /*plan_id=*/2,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/15000, leaf_job));
+  ABSL_ASSERT_OK(CallStartTransfer(*coordinator, trainer_ctrl, kRelayUuid,
+                                   /*plan_id=*/1,
+                                   WeightTransferSessionType::kPushSend,
+                                   /*timeout_ms=*/15000, relay_job));
 
   absl::Status wait_relay;
   std::thread relay_waiter([&]() {

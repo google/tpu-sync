@@ -875,6 +875,38 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "pjrt_host_staging_store",
+    srcs = ["pjrt_host_staging_store.cc"],
+    hdrs = ["pjrt_host_staging_store.h"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":host_staging_store",
+        ":tiling_utils",
+        "//tpu_sync/core:host_memory_allocator",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/core:tpu_utils",
+        "//tpu_sync/proto:transfer_plan_cc_proto",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/types:span",
+        "@xla//xla:shape_util",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/tsl/concurrency:future",
+    ],
+)
+
 cc_test(
     name = "weight_transfer_engine_test",
     srcs = ["weight_transfer_engine_test.cc"],
@@ -900,6 +932,41 @@ cc_test(
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/tsl/concurrency:future",
+        "@xla//xla/tsl/platform:statusor",
+    ],
+)
+
+cc_test(
+    name = "pjrt_host_staging_store_test",
+    srcs = ["pjrt_host_staging_store_test.cc"],
+    copts = [
+        "-fno-strict-aliasing",
+        "-fexceptions",
+    ],
+    features = ["-use_header_modules"],
+    deps = [
+        ":pjrt_host_staging_store",
+        ":tiling_utils",
+        ":weight_transfer_engine",
+        ":weight_transfer_rpc_traits",
+        "//tpu_sync/common/control_pipe",
+        "//tpu_sync/common/control_pipe:control_pipe_types",
+        "//tpu_sync/core:raw_transfer_core",
+        "//tpu_sync/proto:transfer_plan_cc_proto",
+        "//tpu_sync/proto:weight_transfer_service_cc_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla:literal",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla/pjrt:pjrt_client",
+        "@xla//xla/pjrt/plugin/xla_cpu:cpu_client_options",
+        "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
         "@xla//xla/tsl/platform:statusor",
     ],
 )

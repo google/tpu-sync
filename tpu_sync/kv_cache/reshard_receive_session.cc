@@ -51,6 +51,7 @@
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/staging_manager.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
+#include "tpu_sync/kv_cache/transfer_timing_util.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/telemetry/metrics_api.h"
 #include "tpu_sync/telemetry/metrics_backend.h"
@@ -98,6 +99,7 @@ class ReshardReceiveSession final
     absl::MutexLock lock(mu_);
     if (draining_) return false;
     ++in_flight_;
+    receive_.RecordStart(std::chrono::steady_clock::now());
     return true;
   }
   void EndOp() override;
@@ -117,6 +119,8 @@ class ReshardReceiveSession final
   std::chrono::steady_clock::time_point deadline() const override {
     return deadline_;
   }
+
+  std::optional<TransferDetails> Details() const;
 
   // Handles completion of pool |major_dimension_idx| when
   // |minor_dimension_indices| is empty. Block reports carry nothing this
@@ -253,6 +257,10 @@ class ReshardReceiveSession final
   absl::flat_hash_map<size_t, std::vector<int64_t>> pool_dst_block_ids_
       ABSL_GUARDED_BY(mu_);
   StagingLayerManager staging_layer_manager_;
+  std::optional<std::chrono::steady_clock::time_point> completed_at_
+      ABSL_GUARDED_BY(mu_);
+  PhaseWindow receive_ ABSL_GUARDED_BY(mu_);
+  PhaseWindow h2d_ ABSL_GUARDED_BY(mu_);
   std::atomic<bool> cancelled_{false};
 };
 
@@ -683,6 +691,7 @@ void ReshardReceiveSession::FinishLocked(const absl::Status& status,
   staging_layer_manager_.Shutdown();
   if (in_flight_ == 0 && done_promise_) {
     ReleaseStagingLocked();
+    completed_at_ = std::chrono::steady_clock::now();
     settlement->promise = std::move(done_promise_);
     settlement->status = status_;
   }
@@ -756,6 +765,7 @@ void ReshardReceiveSession::EndRecvOpLocked(DoneSettlement* settlement) {
   --in_flight_;
   if (draining_ && in_flight_ == 0 && done_promise_) {
     ReleaseStagingLocked();
+    completed_at_ = std::chrono::steady_clock::now();
     settlement->promise = std::move(done_promise_);
     settlement->status = status_;
   }
@@ -777,6 +787,9 @@ absl::Status ReshardReceiveSession::RecordPoolReceivedLocked(size_t pool_idx) {
         absl::StrCat("pool completed more than once: ", pool_idx));
   }
   started_pool_indices_.insert(pool_idx);
+  const auto now = std::chrono::steady_clock::now();
+  receive_.RecordStart(now);
+  receive_.RecordEnd(now);
   return absl::OkStatus();
 }
 
@@ -882,10 +895,18 @@ void ReshardReceiveSession::ExecuteEligiblePoolH2ds() {
       continue;
     }
     const size_t host_layer_idx = *slot;
+    {
+      absl::MutexLock lock(mu_);
+      h2d_.RecordStart(std::chrono::steady_clock::now());
+    }
     absl::StatusOr<raiden::PjRtCopyFuture> copy_future = base_->H2dPoolBlocks(
         pool_idx, dst_chip_block_ids,
         /*shard_idx=*/std::nullopt, uuid(), host_layer_idx);
     if (!copy_future.ok()) {
+      {
+        absl::MutexLock lock(mu_);
+        h2d_.RecordEnd(std::chrono::steady_clock::now());
+      }
       FinishPoolH2d(pool_idx, copy_future.status());
       staging_layer_manager_.Release(pool_idx);
       EndOp();
@@ -894,6 +915,10 @@ void ReshardReceiveSession::ExecuteEligiblePoolH2ds() {
     raiden::PjRtCopyFuture future = *std::move(copy_future);
     future.OnReady(
         [self = shared_from_this(), pool_idx = pool_idx](auto copy_status) {
+          {
+            absl::MutexLock lock(self->mu_);
+            self->h2d_.RecordEnd(std::chrono::steady_clock::now());
+          }
           if (copy_status.ok()) {
             self->staging_layer_manager_.Release(pool_idx);
             self->FinishPoolH2d(pool_idx, absl::OkStatus());
@@ -942,6 +967,29 @@ void ReshardReceiveSession::FinishPoolH2d(size_t pool_idx,
     RecordTransferDuration(
         DurationMs(session_start_time, std::chrono::steady_clock::now()));
   }
+}
+
+std::optional<TransferDetails> ReshardReceiveSession::Details() const {
+  absl::MutexLock lock(mu_);
+  if (!completed_at_.has_value()) return std::nullopt;
+  TransferDetails details = DetailsFromStatus(status_);
+  const int64_t elapsed_ns = std::max<int64_t>(
+      0, SteadyTimeNs(*completed_at_) - SteadyTimeNs(start_time_));
+  details.completed_ns = SteadyTimeNs(*completed_at_);
+  details.elapsed_ns = elapsed_ns;
+  std::vector<TransferPhaseTiming> phases;
+  AppendPhaseIfStarted("receive", receive_, start_time_, *completed_at_,
+                       elapsed_ns, &phases);
+  AppendPhaseIfStarted("h2d", h2d_, start_time_, *completed_at_, elapsed_ns,
+                       &phases);
+  if (!phases.empty()) details.phases = std::move(phases);
+  return details;
+}
+
+std::optional<TransferDetails> GetReshardReceiveDetails(
+    const TransferSession& session) {
+  const auto* recv = dynamic_cast<const ReshardReceiveSession*>(&session);
+  return recv != nullptr ? recv->Details() : std::nullopt;
 }
 
 }  // namespace tpu_raiden

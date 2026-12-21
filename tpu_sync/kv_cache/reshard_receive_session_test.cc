@@ -722,6 +722,22 @@ TEST(ReshardReceiveSessionTest, FullHostMirrorAddressesPoolsInPlace) {
               ::testing::UnorderedElementsAre(std::pair<size_t, size_t>{0, 0},
                                               std::pair<size_t, size_t>{1, 1}));
   ABSL_EXPECT_OK(session->GetStatus());
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
+  std::optional<TransferDetails> details = GetReshardReceiveDetails(*session);
+  ASSERT_TRUE(details.has_value());
+  ASSERT_TRUE(details->completed_ns.has_value());
+  ASSERT_TRUE(details->elapsed_ns.has_value());
+  EXPECT_GE(*details->elapsed_ns, 0);
+  EXPECT_EQ(details->code, std::nullopt);
+  ASSERT_TRUE(details->phases.has_value());
+  ASSERT_EQ(details->phases->size(), 2u);
+  EXPECT_EQ((*details->phases)[0].name, "receive");
+  EXPECT_EQ((*details->phases)[1].name, "h2d");
+  for (const TransferPhaseTiming& phase : *details->phases) {
+    EXPECT_GE(phase.start_offset_ns, 0);
+    EXPECT_LE(phase.start_offset_ns, phase.end_offset_ns);
+    EXPECT_LE(phase.end_offset_ns, *details->elapsed_ns);
+  }
 }
 
 }  // namespace

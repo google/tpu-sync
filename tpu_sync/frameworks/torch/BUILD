@@ -170,6 +170,48 @@ cc_library(
 )
 
 cc_library(
+    name = "transfer_details_nanobind",
+    hdrs = ["transfer_details_nanobind.h"],
+    copts = [
+        "-fexceptions",
+    ],
+    features = [
+        "-use_header_modules",
+    ],
+    deps = [
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
+        "@nanobind",
+    ],
+)
+
+nanobind_extension(
+    name = "_transfer_details_nanobind_test_ext",
+    testonly = True,
+    srcs = ["transfer_details_nanobind_test_ext.cc"],
+    copts = [
+        "-std=c++20",
+        "-fexceptions",
+    ] + _X86_MARCH_COPTS,
+    features = [
+        "-use_header_modules",
+    ],
+    deps = [
+        ":transfer_details_nanobind",
+        "//tpu_sync/kv_cache:kv_cache_manager_with_transfer",
+        "@nanobind",
+    ],
+)
+
+py_test(
+    name = "transfer_details_nanobind_test",
+    srcs = ["transfer_details_nanobind_test.py"],
+    deps = [
+        ":_transfer_details_nanobind_test_ext",
+        "//tpu_sync/api/torch:kv_cache_manager_host_py",
+    ],
+)
+
+cc_library(
     name = "kv_cache_manager_torch",
     srcs = ["kv_cache_manager.cc"],
     hdrs = ["kv_cache_manager.h"],
@@ -228,6 +270,7 @@ nanobind_extension(
         ":pool_layout_nanobind",
         ":torch_nanobind_utils",
         ":torch_raw_transfer_bindings",
+        ":transfer_details_nanobind",
         ":weight_synchronizer_torch",
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/fault_injection:fault_injection_bindings",

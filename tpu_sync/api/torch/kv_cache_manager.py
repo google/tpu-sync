@@ -73,6 +73,11 @@ class SettledTransfer:
     phase: Execution phase where a failed transfer failed ("await_pull",
       "staging", "d2h", or "push" for a send; "connect", "receive", or "h2d" for
       a receive); None if it succeeded or the phase was not recorded.
+    phases: Mapping from phase name ("staging", "d2h", "push" for pool-reshard
+      sends; "receive", "h2d" for pool-reshard receives) to (start_offset_ns,
+      end_offset_ns) in nanoseconds relative to transfer start (same monotonic
+      clock as completed_ns, clamped to [0, elapsed_ns]); skipped phases are
+      omitted, None if not recorded.
   """
 
   req_id: str
@@ -82,6 +87,7 @@ class SettledTransfer:
   code: Optional[str] = None
   reason: Optional[str] = None
   phase: Optional[str] = None
+  phases: Optional[Dict[str, Tuple[int, int]]] = None
 
 
 @dataclasses.dataclass(frozen=True)

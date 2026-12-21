@@ -2521,6 +2521,11 @@ TEST(PoolReshardCancelDrainTest,
   EXPECT_THAT(polled.failed,
               ::testing::UnorderedElementsAre("pool_reshard_req_8951",
                                               "transfer_recv_draining_err"));
+  ASSERT_TRUE(polled.details.contains("pool_reshard_req_8950"));
+  EXPECT_TRUE(polled.details["pool_reshard_req_8950"].completed_ns.has_value());
+  EXPECT_TRUE(polled.details["pool_reshard_req_8950"].elapsed_ns.has_value());
+  ASSERT_TRUE(polled.details.contains("pool_reshard_req_8951"));
+  EXPECT_TRUE(polled.details["pool_reshard_req_8951"].code.has_value());
 }
 
 TEST(PoolReshardCancelDrainTest, HighBitRootUuidMatchesWindowedSubPlan) {

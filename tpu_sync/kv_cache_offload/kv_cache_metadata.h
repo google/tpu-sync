@@ -33,7 +33,9 @@ namespace kv_cache {
 // with SharedMemoryHeader in tpu_sync/core/host_memory_allocator.h.
 struct alignas(64) KVCacheMetadataHeader {
   uint64_t magic = 0x52414944454E4B4D;  // "RAIDENKM", offset 0, 8 bytes
-  uint32_t version = 1;                 // offset 8, 4 bytes
+  // v2: host staging buffers consolidated into per-device slabs (cold-starts
+  // metadata alongside the incompatible v1 per-layer /dev/shm data segments).
+  uint32_t version = 2;                 // offset 8, 4 bytes
   uint32_t num_blocks = 0;              // offset 12, 4 bytes
   uint32_t entry_size = 0;              // offset 16, 4 bytes
   // Identifies the model whose KV blocks the table describes, mirroring the

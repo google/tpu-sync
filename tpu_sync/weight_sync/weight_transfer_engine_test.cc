@@ -2525,26 +2525,49 @@ TEST(WeightTransferEngineTest, RegisterHostTransferPlanAndV2StartRouting) {
         StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("PLAN_ROLE")));
   }
 
-  // V2 pull_send and pull_receive remain unimplemented.
+  // V2 pull_send and pull_receive validate role mismatch and missing
+  // bundle_controllers entries.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(10);  // PLAN_ROLE_SEND
+    (*req.mutable_pull_receive()->mutable_bundle_controllers())[10] =
+        "127.0.0.1:1";
+    EXPECT_THAT(
+        client->Call(ctrl_addr, req),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("PLAN_ROLE")));
+  }
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest req;
+    req.set_uuid(1);
+    req.set_plan_id(11);  // PLAN_ROLE_RECV
+    (*req.mutable_pull_send()->mutable_bundle_controllers())[10] =
+        "127.0.0.1:1";
+    EXPECT_THAT(
+        client->Call(ctrl_addr, req),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("PLAN_ROLE")));
+  }
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(10);
-    (*req.mutable_pull_send()->mutable_bundle_controllers())[10] =
+    // Missing controller for bundle 10 (only provides bundle 99).
+    (*req.mutable_pull_send()->mutable_bundle_controllers())[99] =
         "127.0.0.1:1";
     EXPECT_THAT(client->Call(ctrl_addr, req),
-                StatusIs(absl::StatusCode::kUnimplemented,
-                         HasSubstr("Pull-mode execution")));
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("bundle_id=10")));
   }
   {
     ::tpu_sync::proto::StartWeightTransferRequest req;
     req.set_uuid(1);
     req.set_plan_id(11);
-    (*req.mutable_pull_receive()->mutable_bundle_controllers())[10] =
+    // Missing controller for bundle 10 (only provides bundle 99).
+    (*req.mutable_pull_receive()->mutable_bundle_controllers())[99] =
         "127.0.0.1:1";
     EXPECT_THAT(client->Call(ctrl_addr, req),
-                StatusIs(absl::StatusCode::kUnimplemented,
-                         HasSubstr("Pull-mode execution")));
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("bundle_id=10")));
   }
 
   // V2 push_receive starts cleanly and requesting a missing bundle fails with
@@ -2588,6 +2611,181 @@ TEST(WeightTransferEngineTest, RegisterHostTransferPlanAndV2StartRouting) {
   EXPECT_THAT(engine->RegisterHostTransferPlan(
                   13, MakeV2TestHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 1)),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST_P(WeightTransferEngineControlPipeTest,
+       DistributedPullTransferPublishesAndPullsAcrossControllers) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> trainer0_store,
+                       HostStagingStore::CreateAllocated({4, 4}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> trainer1_store,
+                       HostStagingStore::CreateAllocated({4, 4}, 1));
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<HostStagingStore> sampler_store,
+                       HostStagingStore::CreateAllocated({4, 4}, 1));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> trainer0,
+      WeightTransferEngine::Create(
+          trainer0_store,
+          WeightTransferEngine::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> trainer1,
+      WeightTransferEngine::Create(
+          trainer1_store,
+          WeightTransferEngine::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferEngine> sampler,
+      WeightTransferEngine::Create(
+          sampler_store,
+          WeightTransferEngine::Options{.control_pipe_config = ctrl_config}));
+
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts t0_ports,
+                       trainer0->Start());
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts t1_ports,
+                       trainer1->Start());
+  TF_ASSERT_OK_AND_ASSIGN(WeightTransferEngine::BoundPorts s_ports,
+                       sampler->Start());
+
+  const std::string t0_ctrl = LocalAddress(t0_ports.control_port);
+  const std::string t1_ctrl = LocalAddress(t1_ports.control_port);
+  const std::string s_ctrl = LocalAddress(s_ports.control_port);
+  const std::string t0_data = LocalAddress(t0_ports.data_port);
+
+  // Two-bundle HostTransferPlan: bundle 10 (tensor 0) uses trainer0 as its
+  // control server; bundle 20 (tensor 1) uses trainer1 as its control server.
+  constexpr uint64_t kSendPlanId = 700;
+  constexpr uint64_t kRecvPlanId = 701;
+  constexpr uint64_t kUuid = 702;
+  auto make_host_plan = [](::tpu_sync::proto::PlanRole role) {
+    ::tpu_sync::proto::HostTransferPlan plan;
+    plan.set_role(role);
+    plan.set_host_id(0);
+    for (const auto& [bundle_id, tensor_idx] :
+         std::vector<std::pair<uint64_t, int32_t>>{{10, 0}, {20, 1}}) {
+      auto* tensor = plan.add_tensors();
+      tensor->set_tensor_index(tensor_idx);
+      tensor->set_staging_format(
+          ::tpu_sync::proto::STAGING_FORMAT_ROW_MAJOR_LOGICAL);
+      auto* op = tensor->add_ops();
+      op->set_src_host(0);
+      op->set_src_local_shard_idx(0);
+      auto* dst = op->add_dst_targets();
+      dst->set_host(0);
+      dst->add_local_shard_indices(0);
+      op->mutable_desc()->set_src_byte_offset(0);
+      op->mutable_desc()->set_dst_byte_offset(0);
+      op->mutable_desc()->set_run_bytes(4);
+      auto* bundle = plan.add_bundles();
+      bundle->set_bundle_id(bundle_id);
+      bundle->add_tensor_indices(tensor_idx);
+    }
+    return plan;
+  };
+  ABSL_ASSERT_OK(trainer0->RegisterHostTransferPlan(
+      kSendPlanId, make_host_plan(::tpu_sync::proto::PLAN_ROLE_SEND)));
+  ABSL_ASSERT_OK(sampler->RegisterHostTransferPlan(
+      kRecvPlanId, make_host_plan(::tpu_sync::proto::PLAN_ROLE_RECV)));
+
+  CopyIntoBuffer(*trainer0_store, 0, 0, std::vector<uint8_t>{1, 2, 3, 4});
+  CopyIntoBuffer(*trainer0_store, 1, 0, std::vector<uint8_t>{5, 6, 7, 8});
+
+  std::unique_ptr<ControlPipeClient> client =
+      CreateControlPipeClient(ctrl_config);
+
+  // Malformed controller endpoints (URI schemes, whitespace, missing/invalid
+  // ports) are rejected fail-closed.
+  for (const std::string& bad_endpoint :
+       {"unix:///tmp/sock", "dns:///example.com:80", "127.0.0.1", "127.0.0.1:0",
+        "127.0.0.1:99999", "127.0.0.1:8080\nforged"}) {
+    ::tpu_sync::proto::StartWeightTransferRequest bad_req;
+    bad_req.set_uuid(kUuid);
+    bad_req.set_plan_id(kSendPlanId);
+    (*bad_req.mutable_pull_send()->mutable_bundle_controllers())[10] =
+        bad_endpoint;
+    EXPECT_THAT(client->Call(t0_ctrl, bad_req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Missing bundle_controllers entry for bundle 20 is rejected fail-closed.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest incomplete_req;
+    incomplete_req.set_uuid(kUuid);
+    incomplete_req.set_plan_id(kSendPlanId);
+    incomplete_req.set_timeout_ms(10000);
+    (*incomplete_req.mutable_pull_send()->mutable_bundle_controllers())[10] =
+        t0_ctrl;
+    EXPECT_THAT(client->Call(t0_ctrl, incomplete_req),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+
+  // Start pull_send on trainer0 before D2H finishes: bundles are eagerly
+  // seeded in their respective controllers immediately upon StartTransfer
+  // returning, while PullChunks waits on HostStagingStore readiness.
+  ::tpu_sync::proto::StartWeightTransferRequest send_req;
+  send_req.set_uuid(kUuid);
+  send_req.set_plan_id(kSendPlanId);
+  send_req.set_timeout_ms(10000);
+  (*send_req.mutable_pull_send()->mutable_bundle_controllers())[10] = t0_ctrl;
+  (*send_req.mutable_pull_send()->mutable_bundle_controllers())[20] = t1_ctrl;
+  ABSL_ASSERT_OK(client->Call(t0_ctrl, send_req));
+
+  auto get_peers =
+      [&](const std::string& ctrl_addr,
+          uint64_t bundle_id) -> absl::StatusOr<std::vector<std::string>> {
+    ::tpu_sync::proto::GetAvailablePeersRequest peers_req;
+    peers_req.set_uuid(kUuid);
+    peers_req.set_bundle_id(bundle_id);
+    ABSL_ASSIGN_OR_RETURN(::tpu_sync::proto::GetAvailablePeersResponse resp,
+                          client->Call(ctrl_addr, peers_req));
+    return std::vector<std::string>(resp.peer_endpoints().begin(),
+                                    resp.peer_endpoints().end());
+  };
+  EXPECT_THAT(get_peers(t0_ctrl, 10), IsOkAndHolds(ElementsAre(t0_data)));
+  EXPECT_THAT(get_peers(t1_ctrl, 20), IsOkAndHolds(ElementsAre(t0_data)));
+
+  // Start pull_receive on sampler using the same distributed
+  // bundle_controllers, then mark trainer staging ready (simulating D2H).
+  ::tpu_sync::proto::StartWeightTransferRequest recv_req;
+  recv_req.set_uuid(kUuid);
+  recv_req.set_plan_id(kRecvPlanId);
+  recv_req.set_timeout_ms(10000);
+  (*recv_req.mutable_pull_receive()->mutable_bundle_controllers())[10] =
+      t0_ctrl;
+  (*recv_req.mutable_pull_receive()->mutable_bundle_controllers())[20] =
+      t1_ctrl;
+  ABSL_ASSERT_OK(client->Call(s_ctrl, recv_req));
+  ABSL_ASSERT_OK(trainer0_store->MarkReady());
+
+  ::tpu_sync::proto::WaitWeightTransferRequest wait_req;
+  wait_req.set_uuid(kUuid);
+  wait_req.set_timeout_ms(10000);
+  ABSL_ASSERT_OK(client->Call(s_ctrl, wait_req));
+  ABSL_ASSERT_OK(client->Call(t0_ctrl, wait_req));
+
+  EXPECT_THAT(sampler_store->GetBuffer(0, 0),
+              IsOkAndHolds(ElementsAre(1, 2, 3, 4)));
+  EXPECT_THAT(sampler_store->GetBuffer(1, 0),
+              IsOkAndHolds(ElementsAre(5, 6, 7, 8)));
+
+  // Negative src_host in pull_receive.src_host_bundle_controllers is rejected
+  // fail-closed by StartWeightTransferRequest validation.
+  {
+    ::tpu_sync::proto::StartWeightTransferRequest bad_recv;
+    bad_recv.set_uuid(kUuid + 1);
+    bad_recv.set_plan_id(kRecvPlanId);
+    auto* entry =
+        bad_recv.mutable_pull_receive()->add_src_host_bundle_controllers();
+    entry->set_src_host(-1);
+    (*entry->mutable_bundle_controllers())[10] = t0_ctrl;
+    EXPECT_THAT(
+        client->Call(s_ctrl, bad_recv),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("src_host")));
+  }
+
+  sampler->Shutdown();
+  trainer1->Shutdown();
+  trainer0->Shutdown();
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -1573,6 +1573,208 @@ TEST_P(WeightTransferManagerControlPipeTest,
   manager->Shutdown();
 }
 
+TEST_P(WeightTransferManagerControlPipeTest,
+       StartTransferV2LogicalPlanPullArmsSendersBeforeReceivers) {
+  const ControlPipeConfig ctrl_config = MakeControlConfig(GetParam());
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<WeightTransferManager> manager,
+      WeightTransferManager::Create(
+          WeightTransferManager::Options{.control_pipe_config = ctrl_config}));
+  TF_ASSERT_OK_AND_ASSIGN(int port, manager->Start());
+  EXPECT_THAT(port, Gt(0));
+
+  std::atomic<int> armed_senders{0};
+  std::atomic<bool> recv_before_all_senders{false};
+
+  auto send_handler =
+      [&](const ::tpu_sync::proto::StartWeightTransferRequest& req)
+      -> absl::Status {
+    if (!req.has_pull_send()) {
+      return absl::InvalidArgumentError("expected pull_send");
+    }
+    armed_senders.fetch_add(1, std::memory_order_acq_rel);
+    return absl::OkStatus();
+  };
+  auto recv_handler =
+      [&](const ::tpu_sync::proto::StartWeightTransferRequest& req)
+      -> absl::Status {
+    if (!req.has_pull_receive()) {
+      return absl::InvalidArgumentError("expected pull_receive");
+    }
+    if (armed_senders.load(std::memory_order_acquire) < 2) {
+      recv_before_all_senders.store(true, std::memory_order_release);
+    }
+    return absl::OkStatus();
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w0,
+                       MockWorkerServer::Create(ctrl_config, send_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> src_w1,
+                       MockWorkerServer::Create(ctrl_config, send_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w0,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst0_w1,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w0,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<MockWorkerServer> dst1_w1,
+                       MockWorkerServer::Create(ctrl_config, recv_handler));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_job,
+      JobEntity::Create(
+          "trainer-0",
+          {
+              JobEntity::Worker{.control_endpoint = src_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = src_w1->endpoint()},
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_0,
+      JobEntity::Create(
+          "sampler-0",
+          {
+              JobEntity::Worker{.control_endpoint = dst0_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = dst0_w1->endpoint()},
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_job_1,
+      JobEntity::Create(
+          "sampler-1",
+          {
+              JobEntity::Worker{.control_endpoint = dst1_w0->endpoint()},
+              JobEntity::Worker{.control_endpoint = dst1_w1->endpoint()},
+          }));
+
+  auto make_bundled_plan = [](::tpu_sync::proto::PlanRole role, int32_t host_id,
+                              uint64_t bundle_id, int32_t tensor_index) {
+    ::tpu_sync::proto::HostTransferPlan plan =
+        MakeV2ManagerPlan(role, host_id, tensor_index);
+    auto* bundle = plan.add_bundles();
+    bundle->set_bundle_id(bundle_id);
+    bundle->add_tensor_indices(tensor_index);
+    return plan;
+  };
+
+  constexpr uint64_t kPlanId = 600;
+  constexpr uint64_t kUuid = 88;
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      kPlanId,
+      {
+          make_bundled_plan(::tpu_sync::proto::PLAN_ROLE_SEND, 0,
+                            /*bundle_id=*/10, /*tensor_index=*/0),
+          make_bundled_plan(::tpu_sync::proto::PLAN_ROLE_SEND, 1,
+                            /*bundle_id=*/20, /*tensor_index=*/1),
+      },
+      {
+          make_bundled_plan(::tpu_sync::proto::PLAN_ROLE_RECV, 0,
+                            /*bundle_id=*/10, /*tensor_index=*/0),
+          make_bundled_plan(::tpu_sync::proto::PLAN_ROLE_RECV, 1,
+                            /*bundle_id=*/20, /*tensor_index=*/1),
+      }));
+
+  ABSL_ASSERT_OK(manager
+                     ->StartTransfer(src_job, {dst_job_0, dst_job_1}, kUuid,
+                                     kPlanId, absl::Seconds(10),
+                                     WeightTransferManager::TransferMode::kPull)
+                     .Await());
+  EXPECT_FALSE(recv_before_all_senders.load(std::memory_order_acquire));
+
+  const std::vector<const MockWorkerServer*> src_workers = {src_w0.get(),
+                                                            src_w1.get()};
+  for (size_t h = 0; h < src_workers.size(); ++h) {
+    const auto reqs = src_workers[h]->requests();
+    ASSERT_EQ(reqs.size(), 1);
+    ASSERT_TRUE(reqs[0].has_pull_send());
+    EXPECT_EQ(reqs[0].pull_send().expected_pull_count(), 2u);
+    EXPECT_THAT(
+        reqs[0].pull_send().bundle_controllers(),
+        UnorderedElementsAre(::testing::Pair(10, src_workers[h]->endpoint()),
+                             ::testing::Pair(20, src_workers[h]->endpoint())));
+  }
+  for (const MockWorkerServer* dst_worker :
+       {dst0_w0.get(), dst0_w1.get(), dst1_w0.get(), dst1_w1.get()}) {
+    const auto reqs = dst_worker->requests();
+    ASSERT_EQ(reqs.size(), 1);
+    ASSERT_TRUE(reqs[0].has_pull_receive());
+    ASSERT_EQ(reqs[0].pull_receive().src_host_bundle_controllers_size(), 2);
+    EXPECT_EQ(reqs[0].pull_receive().src_host_bundle_controllers(0).src_host(),
+              0);
+    EXPECT_THAT(reqs[0]
+                    .pull_receive()
+                    .src_host_bundle_controllers(0)
+                    .bundle_controllers(),
+                UnorderedElementsAre(::testing::Pair(10, src_w0->endpoint()),
+                                     ::testing::Pair(20, src_w0->endpoint())));
+    EXPECT_EQ(reqs[0].pull_receive().src_host_bundle_controllers(1).src_host(),
+              1);
+    EXPECT_THAT(reqs[0]
+                    .pull_receive()
+                    .src_host_bundle_controllers(1)
+                    .bundle_controllers(),
+                UnorderedElementsAre(::testing::Pair(10, src_w1->endpoint()),
+                                     ::testing::Pair(20, src_w1->endpoint())));
+  }
+
+  // Sender failure in pull mode aborts before dispatching pull_receive.
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> src_fail,
+      MockWorkerServer::Create(
+          ctrl_config,
+          [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+            return absl::UnavailableError("sender failed to arm pull");
+          }));
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<MockWorkerServer> dst_unused,
+      MockWorkerServer::Create(
+          ctrl_config,
+          [](const ::tpu_sync::proto::StartWeightTransferRequest&) {
+            return absl::OkStatus();
+          }));
+  constexpr uint64_t kSinglePlanId = 601;
+  ABSL_ASSERT_OK(manager->RegisterTransferPlan(
+      kSinglePlanId,
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0)},
+      {MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_RECV, 0, 0)}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity src_fail_job,
+      JobEntity::Create(
+          "trainer-pull-fail",
+          {JobEntity::Worker{.control_endpoint = src_fail->endpoint()}}));
+  TF_ASSERT_OK_AND_ASSIGN(
+      JobEntity dst_unused_job,
+      JobEntity::Create(
+          "sampler-pull-unused",
+          {JobEntity::Worker{.control_endpoint = dst_unused->endpoint()}}));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_fail_job, {dst_unused_job}, kUuid + 1,
+                                  kSinglePlanId, absl::Seconds(5),
+                                  WeightTransferManager::TransferMode::kPull)
+                  .Await(),
+              StatusIs(absl::StatusCode::kUnavailable,
+                       HasSubstr(src_fail->endpoint())));
+  EXPECT_THAT(dst_unused->requests(), IsEmpty());
+
+  // Single-host plan registration is rejected for both push and pull modes.
+  ABSL_ASSERT_OK(manager->RegisterHostTransferPlan(
+      602, MakeV2ManagerPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 0, 0)));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_fail_job, {dst_unused_job}, kUuid + 2,
+                                  602, absl::Seconds(5),
+                                  WeightTransferManager::TransferMode::kPush)
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("logical host transfer plan")));
+  EXPECT_THAT(manager
+                  ->StartTransfer(src_fail_job, {dst_unused_job}, kUuid + 3,
+                                  602, absl::Seconds(5),
+                                  WeightTransferManager::TransferMode::kPull)
+                  .Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("logical host transfer plan")));
+
+  manager->Shutdown();
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Backends, WeightTransferManagerControlPipeTest,
     ::testing::Values(ControlPipeBackendType::kGrpc,

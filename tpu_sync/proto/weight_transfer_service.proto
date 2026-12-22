@@ -94,10 +94,22 @@ message PullSendConfig {
   // to one control server; different bundles may share the same control server.
   // Every bundle in the transfer plan must have an entry.
   map<uint64, string> bundle_controllers = 2;
+  // Expected number of destination jobs pulling each batch for V2
+  // HostTransferPlan pull-send sessions (0 defaults to 1).
+  uint32 expected_pull_count = 3;
 }
 
 // Mode-specific config for push-receive execution on a destination worker host.
 message PushReceiveConfig {}
+
+// Per-source-host bundle controller endpoints for multi-host pull-receive.
+message SrcHostBundleControllers {
+  // Source host index (in [0, num_src_hosts)).
+  int32 src_host = 1;
+  // Per-bundle registry host control endpoints ("host:port") serving |src_host|
+  // shard sets.
+  map<uint64, string> bundle_controllers = 2;
+}
 
 // Mode-specific config for pull-receive execution on a destination worker host.
 message PullReceiveConfig {
@@ -105,8 +117,14 @@ message PullReceiveConfig {
   reserved "controller_address";
   // Per-bundle registry host control endpoints ("host:port"). Each bundle maps
   // to one control server; different bundles may share the same control server.
-  // Every bundle in the transfer plan must have an entry.
+  // Used for single-source-host transfers or as fallback when
+  // |src_host_bundle_controllers| does not specify an entry for
+  // (bundle_id, src_host).
   map<uint64, string> bundle_controllers = 2;
+  // Optional per-source-host bundle controller mappings so distinct source-host
+  // shard sets can use separate control servers without passing src_host on
+  // PublishBundles/GetAvailablePeers RPCs.
+  repeated SrcHostBundleControllers src_host_bundle_controllers = 3;
 }
 
 // Coordinator -> Trainer/Sampler: starts a weight transfer on the host engine.

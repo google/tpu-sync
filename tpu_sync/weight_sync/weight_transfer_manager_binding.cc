@@ -90,6 +90,22 @@ std::shared_ptr<GrpcCredentialFactory> ParseCredentialFactory(
   return *factory_ptr;
 }
 
+absl::StatusOr<WeightTransferManager::TransferMode> ParseTransferMode(
+    const std::optional<std::string>& mode) {
+  if (!mode.has_value() || *mode == "auto") {
+    return WeightTransferManager::TransferMode::kAuto;
+  }
+  if (*mode == "push") {
+    return WeightTransferManager::TransferMode::kPush;
+  }
+  if (*mode == "pull") {
+    return WeightTransferManager::TransferMode::kPull;
+  }
+  return absl::InvalidArgumentError(
+      absl::StrCat("Unknown transfer mode '", *mode,
+                   "'; expected one of 'auto', 'push', or 'pull'"));
+}
+
 absl::StatusOr<WeightTransferManager::Options> BuildOptions(
     int control_port, const std::optional<std::string>& control_backend,
     std::string control_host,
@@ -276,16 +292,19 @@ NB_MODULE(_weight_transfer_manager, m) {
           "start_transfer",
           [](WeightTransferManager& self, nb::handle src_obj,
              nb::handle dsts_obj, uint64_t uuid, uint64_t plan_id,
-             double timeout_s) {
+             double timeout_s, std::optional<std::string> mode) {
             JobEntity src = ParseJobEntity(src_obj);
             std::vector<JobEntity> dsts = ParseJobEntities(dsts_obj);
             absl::Duration timeout = ValueOrThrow(ParseTimeout(timeout_s));
+            WeightTransferManager::TransferMode transfer_mode =
+                ValueOrThrow(ParseTransferMode(mode));
             nb::gil_scoped_release release;
-            ThrowIfError(
-                self.StartTransfer(src, dsts, uuid, plan_id, timeout).Await());
+            ThrowIfError(self.StartTransfer(src, dsts, uuid, plan_id, timeout,
+                                            transfer_mode)
+                             .Await());
           },
           nb::arg("src"), nb::arg("dsts"), nb::arg("uuid"), nb::arg("plan_id"),
-          nb::arg("timeout_s"))
+          nb::arg("timeout_s"), nb::arg("mode") = nb::none())
       .def(
           "wait_transfer",
           [](WeightTransferManager& self, nb::handle dsts_obj, uint64_t uuid,

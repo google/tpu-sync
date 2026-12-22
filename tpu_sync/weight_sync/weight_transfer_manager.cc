@@ -28,6 +28,7 @@
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -249,6 +250,54 @@ ValidateAndBuildPushDstJobs(uint64_t plan_id, const JobEntity& src,
   return dst_job_protos;
 }
 
+absl::Status ValidateV2PullJobs(uint64_t plan_id, const JobEntity& src,
+                                absl::Span<const JobEntity> dsts,
+                                size_t expected_src_workers,
+                                size_t expected_dst_workers) {
+  if (src.workers().size() != expected_src_workers) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "StartTransfer plan_id=", plan_id, " expects ", expected_src_workers,
+        " source worker(s), got ", src.workers().size()));
+  }
+  absl::flat_hash_set<absl::string_view> seen_job_ids;
+  seen_job_ids.reserve(dsts.size());
+  for (const JobEntity& dst : dsts) {
+    if (!seen_job_ids.insert(dst.job_id()).second) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartTransfer dsts contains duplicate job_id '", dst.job_id(), "'"));
+    }
+    if (dst.workers().size() != expected_dst_workers) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartTransfer plan_id=", plan_id, " expects ", expected_dst_workers,
+          " destination worker(s) for dst job '", dst.job_id(), "', got ",
+          dst.workers().size()));
+    }
+  }
+  return absl::OkStatus();
+}
+
+std::vector<uint64_t> ExtractLogicalHostPlanBundleIds(
+    absl::Span<const ::tpu_sync::proto::HostTransferPlan> send_plans,
+    absl::Span<const ::tpu_sync::proto::HostTransferPlan> recv_plans) {
+  std::vector<uint64_t> bundle_ids;
+  auto collect = [&](absl::Span<const ::tpu_sync::proto::HostTransferPlan> ps) {
+    for (const ::tpu_sync::proto::HostTransferPlan& plan : ps) {
+      for (const ::tpu_sync::proto::TransferBundle& bundle : plan.bundles()) {
+        bundle_ids.push_back(bundle.bundle_id());
+      }
+    }
+  };
+  collect(send_plans);
+  collect(recv_plans);
+  if (bundle_ids.empty()) {
+    bundle_ids.push_back(0);
+    return bundle_ids;
+  }
+  std::sort(bundle_ids.begin(), bundle_ids.end());
+  bundle_ids.erase(std::unique(bundle_ids.begin(), bundle_ids.end()),
+                   bundle_ids.end());
+  return bundle_ids;
+}
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<WeightTransferManager>>
@@ -352,6 +401,7 @@ absl::Status WeightTransferManager::RegisterTransferPlan(
   LogicalHostTransferPlan entry;
   entry.send_plan_ids.reserve(send_plans.size());
   entry.recv_plan_ids.reserve(recv_plans.size());
+  entry.bundle_ids = ExtractLogicalHostPlanBundleIds(send_plans, recv_plans);
   for (::tpu_sync::proto::HostTransferPlan& send_plan : send_plans) {
     const uint64_t internal_id = AllocateInternalPlanIdLocked(plan_id);
     ABSL_RETURN_IF_ERROR(
@@ -373,7 +423,7 @@ absl::Status WeightTransferManager::RegisterTransferPlan(
 
 tsl::Future<void> WeightTransferManager::StartTransfer(
     const JobEntity& src, absl::Span<const JobEntity> dsts, uint64_t uuid,
-    uint64_t plan_id, absl::Duration timeout) {
+    uint64_t plan_id, absl::Duration timeout, TransferMode mode) {
   if (absl::Status valid =
           ValidateTransferArgs("StartTransfer", dsts, uuid, timeout);
       !valid.ok()) {
@@ -419,6 +469,125 @@ tsl::Future<void> WeightTransferManager::StartTransfer(
     }
     return tsl::Future<void>(absl::NotFoundError(
         absl::StrCat("Transfer plan ", plan_id, " is not registered")));
+  }
+
+  if (mode == TransferMode::kPull) {
+    if (absl::Status valid = ValidateV2PullJobs(
+            plan_id, src, dsts, logical_plan->send_plan_ids.size(),
+            logical_plan->recv_plan_ids.size());
+        !valid.ok()) {
+      return tsl::Future<void>(std::move(valid));
+    }
+    if (dsts.size() > std::numeric_limits<uint32_t>::max()) {
+      return tsl::Future<void>(absl::InvalidArgumentError(
+          "StartTransfer destination job count exceeds uint32_t"));
+    }
+
+    // Each source worker acts as the bundle controller for its own shard set so
+    // WeightBundleRegistry and peer-discovery RPCs stay keyed purely by
+    // bundle_id without cross-host collisions.
+    std::vector<std::string> src_controllers;
+    src_controllers.reserve(src.workers().size());
+    for (const JobEntity::Worker& worker : src.workers()) {
+      src_controllers.push_back(worker.control_endpoint);
+    }
+    const std::vector<uint64_t> bundle_ids = logical_plan->bundle_ids;
+    LOG(INFO) << "WeightTransferManager::StartTransfer (v2 pull, uuid=" << uuid
+              << ", plan_id=" << plan_id << "): assigned " << bundle_ids.size()
+              << " bundle(s) across " << src_controllers.size()
+              << " source-host controller(s)";
+
+    // Phase 1: arm all source workers concurrently with PULL_SEND so pull-send
+    // sessions are registered and bundles are published before receivers begin
+    // querying peers or pulling chunks.
+    std::vector<tsl::Future<void>> send_futures;
+    send_futures.reserve(src.workers().size());
+    for (size_t h = 0; h < src.workers().size(); ++h) {
+      ::tpu_sync::proto::StartWeightTransferRequest send_req;
+      send_req.set_uuid(uuid);
+      send_req.set_plan_id(logical_plan->send_plan_ids[h]);
+      auto* pull_send = send_req.mutable_pull_send();
+      pull_send->set_expected_pull_count(static_cast<uint32_t>(dsts.size()));
+      for (uint64_t bundle_id : bundle_ids) {
+        (*pull_send->mutable_bundle_controllers())[bundle_id] =
+            src_controllers[h];
+      }
+      EnqueueWorkerRequest(dispatcher_, client,
+                           src.workers()[h].control_endpoint,
+                           std::move(send_req), "StartTransfer (PULL_SEND)",
+                           uuid, deadline, send_futures);
+    }
+
+    struct RecvWorkerTarget {
+      std::string control_endpoint;
+      uint64_t recv_plan_id = 0;
+    };
+    std::vector<RecvWorkerTarget> recv_targets;
+    recv_targets.reserve(dsts.size() * logical_plan->recv_plan_ids.size());
+    for (const JobEntity& dst : dsts) {
+      for (size_t h = 0; h < dst.workers().size(); ++h) {
+        recv_targets.push_back(RecvWorkerTarget{
+            .control_endpoint = dst.workers()[h].control_endpoint,
+            .recv_plan_id = logical_plan->recv_plan_ids[h],
+        });
+      }
+    }
+
+    // Phase 2: once every source worker is armed and published, dispatch
+    // PULL_RECEIVE concurrently to all destination workers across |dsts|.
+    auto [out_promise, out_future] = tsl::MakePromise<>();
+    tsl::JoinFutures(send_futures)
+        .OnReady([this, client, recv_targets = std::move(recv_targets),
+                  src_controllers = std::move(src_controllers),
+                  bundle_ids = std::move(bundle_ids), uuid, deadline,
+                  out_promise = std::move(out_promise)](
+                     absl::Status send_status) mutable {
+          if (!send_status.ok()) {
+            out_promise.Set(std::move(send_status));
+            return;
+          }
+          {
+            absl::MutexLock lock(mu_);
+            if (stopped_) {
+              out_promise.Set(absl::FailedPreconditionError(
+                  "WeightTransferManager has been shut down"));
+              return;
+            }
+          }
+          std::vector<tsl::Future<void>> recv_futures;
+          recv_futures.reserve(recv_targets.size());
+          for (const RecvWorkerTarget& target : recv_targets) {
+            ::tpu_sync::proto::StartWeightTransferRequest recv_req;
+            recv_req.set_uuid(uuid);
+            recv_req.set_plan_id(target.recv_plan_id);
+            auto* pull_receive = recv_req.mutable_pull_receive();
+            if (src_controllers.size() == 1) {
+              for (uint64_t bundle_id : bundle_ids) {
+                (*pull_receive->mutable_bundle_controllers())[bundle_id] =
+                    src_controllers[0];
+              }
+            } else {
+              for (size_t h = 0; h < src_controllers.size(); ++h) {
+                auto* entry = pull_receive->add_src_host_bundle_controllers();
+                entry->set_src_host(static_cast<int32_t>(h));
+                for (uint64_t bundle_id : bundle_ids) {
+                  (*entry->mutable_bundle_controllers())[bundle_id] =
+                      src_controllers[h];
+                }
+              }
+            }
+            EnqueueWorkerRequest(dispatcher_, client, target.control_endpoint,
+                                 std::move(recv_req),
+                                 "StartTransfer (PULL_RECEIVE)", uuid, deadline,
+                                 recv_futures);
+          }
+          tsl::JoinFutures(recv_futures)
+              .OnReady([out_promise = std::move(out_promise)](
+                           absl::Status recv_status) mutable {
+                out_promise.Set(std::move(recv_status));
+              });
+        });
+    return out_future;
   }
 
   absl::StatusOr<std::vector<::tpu_sync::proto::JobEntityProto>>

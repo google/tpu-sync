@@ -526,17 +526,27 @@ TEST(WeightTransferSessionManagerTest,
   auto send_plan =
       MakeSingleTensorHostPlan(::tpu_sync::proto::PLAN_ROLE_SEND, 4);
 
-  // Pull modes on HostTransferPlan are not yet implemented.
+  // Pull receive without control_pipe and pull send with bundle_controllers
+  // but without control_pipe fail validation without leaking session slots.
   EXPECT_THAT(manager.CreateSession(
                   /*session_id=*/1, WeightTransferSessionType::kPullReceive,
                   /*uuid=*/401, recv_plan, /*bundle_ids=*/{},
                   /*dst_jobs=*/{}),
-              StatusIs(absl::StatusCode::kUnimplemented));
+              StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(manager.CreateSession(
                   /*session_id=*/1, WeightTransferSessionType::kPullSend,
-                  /*uuid=*/401, send_plan, /*bundle_ids=*/{},
+                  /*uuid=*/401, send_plan, /*bundle_ids=*/{}, /*dst_jobs=*/{},
+                  WeightTransferSessionOptions{
+                      .bundle_controllers = {{0, "127.0.0.1:9000"}},
+                      .publish_peer_endpoint = "127.0.0.1:9001",
+                  }),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  // Mismatched role for pull send rejected.
+  EXPECT_THAT(manager.CreateSession(
+                  /*session_id=*/1, WeightTransferSessionType::kPullSend,
+                  /*uuid=*/401, recv_plan, /*bundle_ids=*/{},
                   /*dst_jobs=*/{}),
-              StatusIs(absl::StatusCode::kUnimplemented));
+              StatusIs(absl::StatusCode::kInvalidArgument));
   // Null HostTransferPlan rejected.
   EXPECT_THAT(manager.CreateSession(/*session_id=*/1,
                                     WeightTransferSessionType::kPushReceive,

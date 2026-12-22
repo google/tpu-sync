@@ -2512,6 +2512,116 @@ TEST(TilingReferenceLargeTest, ParallelPathMatchesReference) {
                             xla::BF16, {2100, 2049}, {0, 1},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
+  // Permuted 3D layouts crossing the 8 MB parallelization threshold:
+  // k_cont == 0 (minor-contiguous, e.g. MoE wo), k_cont == 1 (permuted
+  // col-major), and k_cont == 2 (outer-contiguous, e.g. MoE wi_0/wi_1).
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::BF16, {64, 116, 1024}, {2, 0, 1},
+                            {xla::Tile({8, 128}), xla::Tile({2, 1})}),
+                        /*cross_check_xla=*/false);
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::BF16, {65, 115, 1025}, {2, 0, 1},
+                            {xla::Tile({8, 128}), xla::Tile({2, 1})}),
+                        /*cross_check_xla=*/false);
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::BF16, {65, 1025, 115}, {0, 2, 1},
+                            {xla::Tile({8, 128}), xla::Tile({2, 1})}),
+                        /*cross_check_xla=*/false);
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::BF16, {64, 1024, 116}, {1, 0, 2},
+                            {xla::Tile({8, 128}), xla::Tile({2, 1})}),
+                        /*cross_check_xla=*/false);
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::BF16, {65, 1025, 115}, {1, 0, 2},
+                            {xla::Tile({8, 128}), xla::Tile({2, 1})}),
+                        /*cross_check_xla=*/false);
+  // Outer-contiguous with fewer tiles than worker chunks (splits along L).
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::BF16, {9, 130, 4100}, {1, 0, 2},
+                            {xla::Tile({8, 128}), xla::Tile({2, 1})}),
+                        /*cross_check_xla=*/false);
+  // Permuted 4D S8 with padding (k_cont == 0, matching {3, 1, 2, 0}).
+  CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+                            xla::S8, {8, 1025, 2, 513}, {3, 1, 2, 0},
+                            {xla::Tile({32, 128}), xla::Tile({4, 1})}),
+                        /*cross_check_xla=*/false);
+}
+
+TEST(TilingReferenceTest, All3DPermutationsAnd4DPermutedMatchReference) {
+  struct Spec {
+    xla::PrimitiveType type;
+    std::vector<xla::Tile> tiles;
+  };
+  const std::vector<Spec> specs = {
+      {xla::S8, {xla::Tile({32, 128}), xla::Tile({4, 1})}},
+      {xla::S8, {xla::Tile({8, 128})}},
+      {xla::BF16, {xla::Tile({8, 128}), xla::Tile({2, 1})}},
+      {xla::BF16, {xla::Tile({8, 128})}},
+      {xla::F32, {xla::Tile({8, 128})}},
+      {xla::F64, {xla::Tile({8, 128})}},
+      // tile_W > 128 exercises multi-chunk staging along tile_W.
+      {xla::BF16, {xla::Tile({8, 256}), xla::Tile({2, 1})}},
+  };
+  const std::vector<std::vector<int64_t>> shapes_3d = {
+      {8, 128, 32},
+      {9, 131, 35},
+      {3, 100, 7},
+      {5, 1, 260},
+  };
+  for (const Spec& spec : specs) {
+    for (const auto& dims : shapes_3d) {
+      std::vector<int64_t> perm = {0, 1, 2};
+      do {
+        CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+            spec.type, dims, perm, spec.tiles));
+      } while (std::next_permutation(perm.begin(), perm.end()));
+    }
+  }
+
+  // 4D permutations covering k_cont = 0, 1, 2, 3 with padding.
+  const std::vector<std::vector<int64_t>> perms_4d = {
+      {3, 1, 2, 0},
+      {1, 3, 2, 0},
+      {1, 0, 3, 2},
+      {1, 0, 2, 3},
+  };
+  for (const auto& perm : perms_4d) {
+    CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+        xla::BF16, {3, 10, 5, 35}, perm,
+        {xla::Tile({8, 128}), xla::Tile({2, 1})}));
+    CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
+        xla::S8, {3, 17, 5, 33}, perm,
+        {xla::Tile({32, 128}), xla::Tile({4, 1})}));
+  }
+
+  // Public standard predicates must stay unchanged for non-standard 3D orders.
+  const xla::Shape wi = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::BF16, {64, 7168, 116}, {1, 0, 2},
+      {xla::Tile({8, 128}), xla::Tile({2, 1})});
+  const xla::Shape wo = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::BF16, {64, 116, 7168}, {2, 0, 1},
+      {xla::Tile({8, 128}), xla::Tile({2, 1})});
+  EXPECT_FALSE(IsStandardRowMajorTiled(wi, wi.layout()));
+  EXPECT_FALSE(IsStandardColMajorTiled(wi, wi.layout()));
+  EXPECT_FALSE(IsStandardRowMajorTiled(wo, wo.layout()));
+  EXPECT_FALSE(IsStandardColMajorTiled(wo, wo.layout()));
+}
+
+TEST(TilingReferenceTest, PermutedZeroSizedDimsSucceed) {
+  const std::vector<std::vector<int64_t>> shapes = {
+      {0, 16, 128}, {16, 0, 128}, {16, 128, 0}, {0, 0, 0}};
+  for (const auto& dims : shapes) {
+    std::vector<int64_t> perm = {0, 1, 2};
+    do {
+      const xla::Shape shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+          xla::BF16, dims, perm, {xla::Tile({8, 128}), xla::Tile({2, 1})});
+      uint8_t src = 0;
+      uint8_t dst = 0;
+      ABSL_EXPECT_OK(TileBuffer(&src, &dst, shape, shape.layout()));
+      ABSL_EXPECT_OK(DetileBuffer(&src, &dst, shape, shape.layout()));
+      ABSL_EXPECT_OK(TileBufferInPlace(&dst, 0, shape, shape.layout()));
+    } while (std::next_permutation(perm.begin(), perm.end()));
+  }
 }
 
 xla::Shape MakePacked4BitShape(xla::PrimitiveType type,

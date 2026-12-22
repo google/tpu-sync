@@ -17,6 +17,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -534,7 +535,8 @@ void CopyTilePackedWithPadding(const uint8_t* src_batch_ptr,
                                uint8_t* dst_tile_ptr, int64_t tile_row,
                                int64_t tile_col, int64_t tile_H, int64_t tile_W,
                                int64_t H, int64_t W, int64_t itemsize,
-                               int64_t tile_size_bytes) {
+                               int64_t tile_size_bytes,
+                               int64_t src_row_stride_elems) {
   int64_t logical_col_start = tile_col * tile_W;
   int64_t valid_elements = std::min(tile_W, W - logical_col_start);
   if (valid_elements <= 0) {
@@ -554,7 +556,8 @@ void CopyTilePackedWithPadding(const uint8_t* src_batch_ptr,
         continue;
       }
       const uint8_t* src_row_ptr =
-          src_batch_ptr + (logical_row * W + logical_col_start) * itemsize;
+          src_batch_ptr +
+          (logical_row * src_row_stride_elems + logical_col_start) * itemsize;
 
       CopyRowWithPaddingHighway(src_row_ptr, dst_row_ptr, valid_bytes,
                                 total_row_bytes);
@@ -578,12 +581,14 @@ void CopyTilePackedWithPadding(const uint8_t* src_batch_ptr,
       const uint16_t* src0 =
           (r0 < H) ? reinterpret_cast<const uint16_t*>(
                          src_batch_ptr +
-                         (r0 * W + logical_col_start) * sizeof(uint16_t))
+                         (r0 * src_row_stride_elems + logical_col_start) *
+                             sizeof(uint16_t))
                    : nullptr;
       const uint16_t* src1 =
           (r1 < H) ? reinterpret_cast<const uint16_t*>(
                          src_batch_ptr +
-                         (r1 * W + logical_col_start) * sizeof(uint16_t))
+                         (r1 * src_row_stride_elems + logical_col_start) *
+                             sizeof(uint16_t))
                    : nullptr;
 
       for (int64_t c = 0; c < tile_W; ++c) {
@@ -612,7 +617,8 @@ void CopyTilePackedWithPadding(const uint8_t* src_batch_ptr,
       const uint8_t* src[4];
       for (int p = 0; p < 4; ++p) {
         src[p] = (r0 + p < H)
-                     ? (src_batch_ptr + ((r0 + p) * W + logical_col_start))
+                     ? (src_batch_ptr + ((r0 + p) * src_row_stride_elems +
+                                         logical_col_start))
                      : nullptr;
       }
 
@@ -718,7 +724,8 @@ void DetileSingleTilePackedWithPadding(const uint8_t* src_tile_ptr,
                                        uint8_t* dst_batch_ptr, int64_t tile_row,
                                        int64_t tile_col, int64_t tile_H,
                                        int64_t tile_W, int64_t H, int64_t W,
-                                       int64_t itemsize) {
+                                       int64_t itemsize,
+                                       int64_t dst_row_stride_elems) {
   int64_t logical_col_start = tile_col * tile_W;
   int64_t valid_elements = std::min(tile_W, W - logical_col_start);
   if (valid_elements <= 0) {
@@ -735,7 +742,8 @@ void DetileSingleTilePackedWithPadding(const uint8_t* src_tile_ptr,
         continue;
       }
       uint8_t* dst_row_ptr =
-          dst_batch_ptr + (logical_row * W + logical_col_start) * itemsize;
+          dst_batch_ptr +
+          (logical_row * dst_row_stride_elems + logical_col_start) * itemsize;
       const uint8_t* src_row_ptr = src_tile_ptr + r * total_row_bytes;
 
       DetileRowWithPaddingHighway(src_row_ptr, dst_row_ptr, valid_bytes);
@@ -750,16 +758,18 @@ void DetileSingleTilePackedWithPadding(const uint8_t* src_tile_ptr,
       if (r0 >= H && r1 >= H) {
         continue;
       }
-      uint16_t* dst0 = (r0 < H)
-                           ? reinterpret_cast<uint16_t*>(
-                                 dst_batch_ptr + (r0 * W + logical_col_start) *
-                                                     sizeof(uint16_t))
-                           : nullptr;
-      uint16_t* dst1 = (r1 < H)
-                           ? reinterpret_cast<uint16_t*>(
-                                 dst_batch_ptr + (r1 * W + logical_col_start) *
-                                                     sizeof(uint16_t))
-                           : nullptr;
+      uint16_t* dst0 =
+          (r0 < H) ? reinterpret_cast<uint16_t*>(
+                         dst_batch_ptr +
+                         (r0 * dst_row_stride_elems + logical_col_start) *
+                             sizeof(uint16_t))
+                   : nullptr;
+      uint16_t* dst1 =
+          (r1 < H) ? reinterpret_cast<uint16_t*>(
+                         dst_batch_ptr +
+                         (r1 * dst_row_stride_elems + logical_col_start) *
+                             sizeof(uint16_t))
+                   : nullptr;
       const uint16_t* src_group = reinterpret_cast<const uint16_t*>(
           src_tile_ptr + g * group_stride_bytes);
 
@@ -780,7 +790,8 @@ void DetileSingleTilePackedWithPadding(const uint8_t* src_tile_ptr,
       uint8_t* dst[4];
       for (int p = 0; p < 4; ++p) {
         dst[p] = (r0 + p < H)
-                     ? (dst_batch_ptr + ((r0 + p) * W + logical_col_start))
+                     ? (dst_batch_ptr + ((r0 + p) * dst_row_stride_elems +
+                                         logical_col_start))
                      : nullptr;
       }
       const uint8_t* src_group = src_tile_ptr + g * group_stride_bytes;
@@ -1029,7 +1040,7 @@ absl::Status TileBufferNDOptimized(
                 } else {
                   CopyTilePackedWithPadding<kPackingFactor>(
                       src_batch_ptr, dst_tile_ptr, tile_row, tile_col, tile_H,
-                      tile_W, H, W, itemsize, tile_size_bytes);
+                      tile_W, H, W, itemsize, tile_size_bytes, W);
                 }
               }
             }
@@ -1066,7 +1077,7 @@ absl::Status TileBufferNDOptimized(
               } else {
                 CopyTilePackedWithPadding<kPackingFactor>(
                     src_batch_ptr, dst_tile_ptr, tile_row, tile_col, tile_H,
-                    tile_W, H, W, itemsize, tile_size_bytes);
+                    tile_W, H, W, itemsize, tile_size_bytes, W);
               }
             }
           }
@@ -1180,7 +1191,7 @@ absl::Status DetileBufferNDOptimized(
                 } else {
                   DetileSingleTilePackedWithPadding<kPackingFactor>(
                       src_tile_ptr, dst_batch_ptr, tile_row, tile_col, tile_H,
-                      tile_W, H, W, itemsize);
+                      tile_W, H, W, itemsize, W);
                 }
               }
             }
@@ -1218,7 +1229,7 @@ absl::Status DetileBufferNDOptimized(
               } else {
                 DetileSingleTilePackedWithPadding<kPackingFactor>(
                     src_tile_ptr, dst_batch_ptr, tile_row, tile_col, tile_H,
-                    tile_W, H, W, itemsize);
+                    tile_W, H, W, itemsize, W);
               }
             }
           }
@@ -1491,7 +1502,8 @@ void CopyTileColMajorWithPadding(const uint8_t* src_batch_ptr,
                                  int64_t tile_col, int64_t tile_H,
                                  int64_t tile_W, int64_t H, int64_t W,
                                  int64_t itemsize, int64_t packing_factor,
-                                 int64_t tile_size_bytes) {
+                                 int64_t tile_size_bytes,
+                                 int64_t src_col_stride_elems) {
   ZeroRowHighway(dst_tile_ptr, static_cast<size_t>(tile_size_bytes));
   const int64_t logical_row_start = tile_row * tile_H;
   const int64_t logical_col_start = tile_col * tile_W;
@@ -1504,7 +1516,8 @@ void CopyTileColMajorWithPadding(const uint8_t* src_batch_ptr,
   for (int64_t c = 0; c < valid_W; ++c) {
     const uint8_t* src_col =
         src_batch_ptr +
-        ((logical_col_start + c) * H + logical_row_start) * itemsize;
+        ((logical_col_start + c) * src_col_stride_elems + logical_row_start) *
+            itemsize;
     for (int64_t r = 0; r < valid_H; ++r) {
       int64_t g = r / packing_factor;
       int64_t p = r % packing_factor;
@@ -1679,7 +1692,8 @@ void DetileSingleTileColMajorWithPadding(const uint8_t* src_tile_ptr,
                                          int64_t tile_row, int64_t tile_col,
                                          int64_t tile_H, int64_t tile_W,
                                          int64_t H, int64_t W, int64_t itemsize,
-                                         int64_t packing_factor) {
+                                         int64_t packing_factor,
+                                         int64_t dst_col_stride_elems) {
   const int64_t logical_row_start = tile_row * tile_H;
   const int64_t logical_col_start = tile_col * tile_W;
   const int64_t valid_H = std::clamp<int64_t>(H - logical_row_start, 0, tile_H);
@@ -1691,7 +1705,8 @@ void DetileSingleTileColMajorWithPadding(const uint8_t* src_tile_ptr,
   for (int64_t c = 0; c < valid_W; ++c) {
     uint8_t* dst_col =
         dst_batch_ptr +
-        ((logical_col_start + c) * H + logical_row_start) * itemsize;
+        ((logical_col_start + c) * dst_col_stride_elems + logical_row_start) *
+            itemsize;
     for (int64_t r = 0; r < valid_H; ++r) {
       int64_t g = r / packing_factor;
       int64_t p = r % packing_factor;
@@ -1766,7 +1781,7 @@ absl::Status TileBufferColMajorOptimized(
         } else {
           CopyTileColMajorWithPadding(src_batch_ptr, dst_tile_ptr, tile_row,
                                       tile_col, tile_H, tile_W, H, W, itemsize,
-                                      packing_factor, tile_size_bytes);
+                                      packing_factor, tile_size_bytes, H);
         }
       }
     }
@@ -1848,7 +1863,7 @@ absl::Status DetileBufferColMajorOptimized(
         } else {
           DetileSingleTileColMajorWithPadding(
               src_tile_ptr, dst_batch_ptr, tile_row, tile_col, tile_H, tile_W,
-              H, W, itemsize, packing_factor);
+              H, W, itemsize, packing_factor, H);
         }
       }
     }
@@ -1866,6 +1881,644 @@ absl::Status DetileBufferColMajorOptimized(
   }
 
   return absl::OkStatus();
+}
+
+// General fast path for arbitrary valid `minor_to_major` permutations with 2D
+// (or packed 2D `(tile_H, tile_W)(P, 1)`) tiling on byte-addressable tensors.
+// Let `k_cont` be the position of the contiguous logical dimension `R - 1` in
+// `minor_to_major`:
+//   - `k_cont == 0`: tile columns are stride-1 in the linear buffer (e.g.
+//     `{2, 0, 1}`, `{3, 1, 2, 0}`); reuses the packed row-major kernels with
+//     strided row offsets.
+//   - `k_cont == 1`: tile rows are stride-1 in the linear buffer (e.g.
+//     `{0, 2, 1}`); reuses the column-major kernels with strided column offsets.
+//   - `k_cont >= 2`: an outer batch dimension is stride-1 in the linear buffer
+//     (e.g. `{1, 0, 2}`, `{0, 1, 2}`); stages blocks across that dimension in an
+//     L1-resident buffer and transposes with SIMD so neither buffer suffers
+//     scalar element-at-a-time cache-line amplification.
+struct Permuted2DPlan {
+  RowMajorTileGeometry geom;
+  int k_cont = -1;
+  int64_t col_stride = 1;
+  int64_t row_stride = 1;
+  int64_t contiguous_dim = 1;
+  int64_t tiled_l_stride_bytes = 0;
+  int64_t outer_batch = 1;
+  std::vector<int64_t> outer_dims;
+  std::vector<int64_t> outer_linear_byte_strides;
+  std::vector<int64_t> outer_tiled_byte_strides;
+};
+
+std::optional<Permuted2DPlan> TryBuildPermuted2DPlan(
+    const xla::Shape& shape, const xla::Layout& layout) {
+  if (layout.element_size_in_bits() != 0 && layout.element_size_in_bits() < 8) {
+    return std::nullopt;
+  }
+  const int R = shape.dimensions().size();
+  if (R < 2 || layout.minor_to_major().size() != R) {
+    return std::nullopt;
+  }
+  for (int d = 0; d < R; ++d) {
+    if (shape.dimensions(d) < 0) return std::nullopt;
+  }
+
+  std::vector<uint8_t> seen(R, 0);
+  int k_cont = -1;
+  for (int i = 0; i < R; ++i) {
+    const int64_t dim = layout.minor_to_major(i);
+    if (dim < 0 || dim >= R || seen[dim]) return std::nullopt;
+    seen[dim] = 1;
+    if (dim == R - 1) k_cont = i;
+  }
+  if (k_cont < 0) return std::nullopt;
+
+  if (layout.tiles().empty() || layout.tiles().size() > 2) {
+    return std::nullopt;
+  }
+  for (const auto& t : layout.tiles()) {
+    if (t.dimensions().size() != 2) return std::nullopt;
+    for (int64_t d : t.dimensions()) {
+      if (d <= 0) return std::nullopt;
+    }
+  }
+
+  const int64_t itemsize =
+      xla::ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
+  if (itemsize <= 0) return std::nullopt;
+
+  if (layout.tiles().size() == 2) {
+    const int64_t tile_H = layout.tiles(0).dimension(0);
+    const int64_t P = layout.tiles(1).dimension(0);
+    const int64_t sub_W = layout.tiles(1).dimension(1);
+    if (sub_W != 1 || tile_H % P != 0) return std::nullopt;
+    if (k_cont == 1) {
+      if (P != 2 && P != 4) return std::nullopt;
+    } else if (!((P == 2 && itemsize == 2) || (P == 4 && itemsize == 1))) {
+      return std::nullopt;
+    }
+  }
+
+  if (k_cont >= 2 && itemsize != 1 && itemsize != 2 && itemsize != 4 &&
+      itemsize != 8) {
+    return std::nullopt;
+  }
+
+  Permuted2DPlan plan;
+  plan.geom = ComputeRowMajorTileGeometry(shape, layout);
+  plan.k_cont = k_cont;
+  plan.contiguous_dim = shape.dimensions(R - 1);
+
+  std::vector<int64_t> logical_strides(R, 1);
+  for (int d = R - 2; d >= 0; --d) {
+    logical_strides[d] = logical_strides[d + 1] * shape.dimensions(d + 1);
+  }
+  plan.col_stride = logical_strides[layout.minor_to_major(0)];
+  plan.row_stride = logical_strides[layout.minor_to_major(1)];
+
+  plan.outer_dims.reserve(R - 2);
+  plan.outer_linear_byte_strides.reserve(R - 2);
+  plan.outer_tiled_byte_strides.reserve(R - 2);
+  int64_t tiled_stride_bytes = plan.geom.tiled_matrix_size_bytes;
+  for (int i = 2; i < R; ++i) {
+    const int64_t dim_idx = layout.minor_to_major(i);
+    const int64_t dim_size = shape.dimensions(dim_idx);
+    if (k_cont >= 2 && i == k_cont) {
+      plan.tiled_l_stride_bytes = tiled_stride_bytes;
+    } else {
+      plan.outer_dims.push_back(dim_size);
+      plan.outer_linear_byte_strides.push_back(logical_strides[dim_idx] *
+                                               itemsize);
+      plan.outer_tiled_byte_strides.push_back(tiled_stride_bytes);
+      plan.outer_batch *= dim_size;
+    }
+    tiled_stride_bytes *= dim_size;
+  }
+  return plan;
+}
+
+inline int64_t OffsetBytes(int64_t index, absl::Span<const int64_t> dims,
+                           absl::Span<const int64_t> byte_strides) {
+  int64_t rem = index;
+  int64_t offset = 0;
+  for (size_t i = 0; i < dims.size(); ++i) {
+    const int64_t coord = rem % dims[i];
+    rem /= dims[i];
+    offset += coord * byte_strides[i];
+  }
+  return offset;
+}
+
+template <typename T>
+struct TypeTag {
+  using type = T;
+};
+
+#if HWY_TARGET != HWY_SCALAR && !HWY_HAVE_SCALABLE
+// Transposes a 16x16 matrix of uint8_t (16 rows of 16 bytes -> 16 cols of 16
+// bytes) using unaligned loads and stores.
+inline void Transpose16x16U8(const uint8_t* src, int64_t src_stride,
+                             uint8_t* dst, int64_t dst_stride) {
+  const hn::FixedTag<uint8_t, 16> du8;
+  const hn::FixedTag<uint16_t, 8> du16;
+  const hn::FixedTag<uint32_t, 4> du32;
+  const hn::FixedTag<uint64_t, 2> du64;
+
+  std::array<hn::Vec<decltype(du8)>, 16> r;
+  for (int i = 0; i < 16; ++i) {
+    r[i] = hn::LoadU(du8, src + i * src_stride);
+  }
+  std::array<hn::Vec<decltype(du8)>, 16> a;
+  for (int i = 0; i < 8; ++i) {
+    a[2 * i] = hn::InterleaveLower(du8, r[2 * i], r[2 * i + 1]);
+    a[2 * i + 1] = hn::InterleaveUpper(du8, r[2 * i], r[2 * i + 1]);
+  }
+  std::array<hn::Vec<decltype(du16)>, 16> b;
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      const auto lo = hn::BitCast(du16, a[4 * i + j]);
+      const auto hi = hn::BitCast(du16, a[4 * i + j + 2]);
+      b[4 * i + 2 * j] = hn::InterleaveLower(du16, lo, hi);
+      b[4 * i + 2 * j + 1] = hn::InterleaveUpper(du16, lo, hi);
+    }
+  }
+  std::array<hn::Vec<decltype(du32)>, 16> c;
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      const auto lo = hn::BitCast(du32, b[8 * i + j]);
+      const auto hi = hn::BitCast(du32, b[8 * i + j + 4]);
+      c[8 * i + 2 * j] = hn::InterleaveLower(du32, lo, hi);
+      c[8 * i + 2 * j + 1] = hn::InterleaveUpper(du32, lo, hi);
+    }
+  }
+  for (int j = 0; j < 8; ++j) {
+    const auto lo = hn::BitCast(du64, c[j]);
+    const auto hi = hn::BitCast(du64, c[j + 8]);
+    hn::StoreU(hn::BitCast(du8, hn::InterleaveLower(du64, lo, hi)), du8,
+               dst + (2 * j) * dst_stride);
+    hn::StoreU(hn::BitCast(du8, hn::InterleaveUpper(du64, lo, hi)), du8,
+               dst + (2 * j + 1) * dst_stride);
+  }
+}
+#endif  // HWY_TARGET != HWY_SCALAR && !HWY_HAVE_SCALABLE
+
+// Transposes a |rows| x |cols| matrix of |Word| elements from |src| to |dst|.
+// Set |kOuterCols| = true when |dst| is the non-L1-resident buffer so full
+// destination cache lines are written sequentially while |src| stays hot in L1.
+template <typename Word, bool kOuterCols>
+void TransposeBlock(const uint8_t* src, int64_t src_stride, uint8_t* dst,
+                    int64_t dst_stride, int64_t rows, int64_t cols) {
+  constexpr size_t kWordBytes = sizeof(Word);
+#if HWY_TARGET != HWY_SCALAR
+  constexpr int64_t kMicro = (kWordBytes == 2)   ? 8
+                             : (kWordBytes == 4) ? 4
+#if !HWY_HAVE_SCALABLE
+                             : (kWordBytes == 1) ? 16
+#endif
+                                                 : 1;
+#else
+  constexpr int64_t kMicro = 1;
+#endif
+
+  int64_t r_aligned = 0;
+  int64_t c_aligned = 0;
+  if constexpr (kMicro > 1) {
+    r_aligned = (rows / kMicro) * kMicro;
+    c_aligned = (cols / kMicro) * kMicro;
+    auto run_micro = [&](int64_t r, int64_t c) {
+      const uint8_t* s = src + r * src_stride + c * kWordBytes;
+      uint8_t* d = dst + c * dst_stride + r * kWordBytes;
+#if HWY_TARGET != HWY_SCALAR
+      if constexpr (kWordBytes == 2) {
+        Transpose8x8U16(s + 0 * src_stride, s + 1 * src_stride,
+                        s + 2 * src_stride, s + 3 * src_stride,
+                        s + 4 * src_stride, s + 5 * src_stride,
+                        s + 6 * src_stride, s + 7 * src_stride,
+                        d + 0 * dst_stride, d + 1 * dst_stride,
+                        d + 2 * dst_stride, d + 3 * dst_stride,
+                        d + 4 * dst_stride, d + 5 * dst_stride,
+                        d + 6 * dst_stride, d + 7 * dst_stride);
+      } else if constexpr (kWordBytes == 4) {
+        Transpose4x4U32(s + 0 * src_stride, s + 1 * src_stride,
+                        s + 2 * src_stride, s + 3 * src_stride,
+                        d + 0 * dst_stride, d + 1 * dst_stride,
+                        d + 2 * dst_stride, d + 3 * dst_stride);
+      }
+#if !HWY_HAVE_SCALABLE
+      if constexpr (kWordBytes == 1) {
+        Transpose16x16U8(s, src_stride, d, dst_stride);
+      }
+#endif
+#endif
+    };
+
+    if constexpr (kOuterCols) {
+      for (int64_t c = 0; c < c_aligned; c += kMicro) {
+        for (int64_t r = 0; r < r_aligned; r += kMicro) {
+          run_micro(r, c);
+        }
+      }
+    } else {
+      for (int64_t r = 0; r < r_aligned; r += kMicro) {
+        for (int64_t c = 0; c < c_aligned; c += kMicro) {
+          run_micro(r, c);
+        }
+      }
+    }
+  }
+
+  for (int64_t r = 0; r < r_aligned; ++r) {
+    const uint8_t* s = src + r * src_stride;
+    for (int64_t c = c_aligned; c < cols; ++c) {
+      StoreUnaligned<Word>(dst + c * dst_stride + r * kWordBytes,
+                           LoadUnaligned<Word>(s + c * kWordBytes));
+    }
+  }
+  for (int64_t r = r_aligned; r < rows; ++r) {
+    const uint8_t* s = src + r * src_stride;
+    for (int64_t c = 0; c < cols; ++c) {
+      StoreUnaligned<Word>(dst + c * dst_stride + r * kWordBytes,
+                           LoadUnaligned<Word>(s + c * kWordBytes));
+    }
+  }
+}
+
+template <typename F>
+absl::Status DispatchOuterContiguous(int64_t itemsize, int64_t packing_factor,
+                                     F&& f) {
+  // Choose kLBlock so each transposed row covers up to one 64-byte cache line
+  // while keeping the number of concurrent tiled-slice streams <= 32 and the
+  // per-task stack staging buffer (kLBlock * P * 128 * itemsize) <= 16 KiB.
+  if (itemsize == 2 && packing_factor == 2) {
+    return f(TypeTag<uint16_t>{}, std::integral_constant<int64_t, 2>{},
+             std::integral_constant<int64_t, 32>{});
+  }
+  if (itemsize == 2 && packing_factor == 1) {
+    return f(TypeTag<uint16_t>{}, std::integral_constant<int64_t, 1>{},
+             std::integral_constant<int64_t, 32>{});
+  }
+  if (itemsize == 4 && packing_factor == 1) {
+    return f(TypeTag<uint32_t>{}, std::integral_constant<int64_t, 1>{},
+             std::integral_constant<int64_t, 16>{});
+  }
+  if (itemsize == 1 && packing_factor == 4) {
+    return f(TypeTag<uint8_t>{}, std::integral_constant<int64_t, 4>{},
+             std::integral_constant<int64_t, 32>{});
+  }
+  if (itemsize == 1 && packing_factor == 1) {
+    return f(TypeTag<uint8_t>{}, std::integral_constant<int64_t, 1>{},
+             std::integral_constant<int64_t, 32>{});
+  }
+  return f(TypeTag<uint64_t>{}, std::integral_constant<int64_t, 1>{},
+           std::integral_constant<int64_t, 8>{});
+}
+
+constexpr int64_t kOuterContiguousCBlock = 128;
+constexpr size_t kOuterContiguousStageBytes = 16 * 1024;
+
+template <bool kIsTile, typename Word, int64_t kPackingFactor, int64_t kLBlock>
+void ProcessOuterContiguousTileBlock(
+    std::conditional_t<kIsTile, const uint8_t*, uint8_t*> linear_ob,
+    std::conditional_t<kIsTile, uint8_t*, const uint8_t*> tiled_ob,
+    const Permuted2DPlan& plan, int64_t tile_row, int64_t tile_col,
+    int64_t l_start, int64_t l_len, uint8_t* stage) {
+  static_assert(kLBlock * kPackingFactor * kOuterContiguousCBlock *
+                    sizeof(Word) <=
+                kOuterContiguousStageBytes);
+  const RowMajorTileGeometry& g = plan.geom;
+  constexpr int64_t kItemSize = sizeof(Word);
+  constexpr int64_t kCBlock = kOuterContiguousCBlock;
+  constexpr int64_t kStageRowStrideBytes = kPackingFactor * kCBlock * kItemSize;
+  const int64_t num_groups = g.tile_H / kPackingFactor;
+  const int64_t group_stride_bytes = g.tile_W * kPackingFactor * kItemSize;
+  const int64_t tile_offset =
+      (tile_row * g.num_tiles_1 + tile_col) * g.tile_size_bytes;
+  const int64_t col_stride_bytes = plan.col_stride * kItemSize;
+
+  for (int64_t grp = 0; grp < num_groups; ++grp) {
+    const int64_t r0 = tile_row * g.tile_H + grp * kPackingFactor;
+    if (r0 >= g.H) {
+      if constexpr (kIsTile) {
+        const int64_t group_off = tile_offset + grp * group_stride_bytes;
+        for (int64_t dl = 0; dl < l_len; ++dl) {
+          ZeroRowHighway(tiled_ob + (l_start + dl) * plan.tiled_l_stride_bytes +
+                             group_off,
+                         static_cast<size_t>(group_stride_bytes));
+        }
+        continue;
+      } else {
+        break;
+      }
+    }
+    const int64_t valid_p = std::min<int64_t>(kPackingFactor, g.H - r0);
+
+    for (int64_t lc_start = 0; lc_start < g.tile_W; lc_start += kCBlock) {
+      const int64_t c_chunk = std::min<int64_t>(kCBlock, g.tile_W - lc_start);
+      const int64_t c_start = tile_col * g.tile_W + lc_start;
+      const int64_t valid_c = std::clamp<int64_t>(g.W - c_start, 0, c_chunk);
+      const int64_t chunk_off = tile_offset + grp * group_stride_bytes +
+                                lc_start * kPackingFactor * kItemSize;
+
+      if (valid_c == 0) {
+        if constexpr (kIsTile) {
+          const size_t chunk_bytes =
+              static_cast<size_t>(c_chunk * kPackingFactor * kItemSize);
+          for (int64_t dl = 0; dl < l_len; ++dl) {
+            ZeroRowHighway(
+                tiled_ob + (l_start + dl) * plan.tiled_l_stride_bytes +
+                    chunk_off,
+                chunk_bytes);
+          }
+          continue;
+        } else {
+          break;
+        }
+      }
+
+      if constexpr (kIsTile) {
+        for (int64_t p = 0; p < valid_p; ++p) {
+          const uint8_t* src_p =
+              linear_ob + ((r0 + p) * plan.row_stride +
+                           c_start * plan.col_stride + l_start) *
+                              kItemSize;
+          uint8_t* stage_p = stage + p * kCBlock * kItemSize;
+          TransposeBlock<Word, /*kOuterCols=*/false>(
+              src_p, col_stride_bytes, stage_p, kStageRowStrideBytes, valid_c,
+              l_len);
+          if (valid_c < c_chunk) {
+            const size_t pad_bytes =
+                static_cast<size_t>((c_chunk - valid_c) * kItemSize);
+            for (int64_t dl = 0; dl < l_len; ++dl) {
+              ZeroRowHighway(
+                  stage_p + dl * kStageRowStrideBytes + valid_c * kItemSize,
+                  pad_bytes);
+            }
+          }
+        }
+        for (int64_t p = valid_p; p < kPackingFactor; ++p) {
+          uint8_t* stage_p = stage + p * kCBlock * kItemSize;
+          const size_t row_bytes = static_cast<size_t>(c_chunk * kItemSize);
+          for (int64_t dl = 0; dl < l_len; ++dl) {
+            ZeroRowHighway(stage_p + dl * kStageRowStrideBytes, row_bytes);
+          }
+        }
+        for (int64_t dl = 0; dl < l_len; ++dl) {
+          const uint8_t* stage_dl = stage + dl * kStageRowStrideBytes;
+          uint8_t* dst_chunk =
+              tiled_ob + (l_start + dl) * plan.tiled_l_stride_bytes + chunk_off;
+          CopyTilePackedNoPadding<kPackingFactor, 0>(
+              stage_dl, dst_chunk, /*tile_row=*/0, /*tile_col=*/0,
+              /*tile_H=*/kPackingFactor, /*tile_W=*/c_chunk, /*W=*/kCBlock,
+              kItemSize);
+        }
+      } else {
+        for (int64_t dl = 0; dl < l_len; ++dl) {
+          const uint8_t* src_chunk =
+              tiled_ob + (l_start + dl) * plan.tiled_l_stride_bytes + chunk_off;
+          uint8_t* stage_dl = stage + dl * kStageRowStrideBytes;
+          DetileSingleTilePackedNoPadding<kPackingFactor, 0>(
+              src_chunk, stage_dl, /*tile_row=*/0, /*tile_col=*/0,
+              /*tile_H=*/kPackingFactor, /*tile_W=*/c_chunk, /*W=*/kCBlock,
+              kItemSize);
+        }
+        for (int64_t p = 0; p < valid_p; ++p) {
+          const uint8_t* stage_p = stage + p * kCBlock * kItemSize;
+          uint8_t* dst_p = linear_ob + ((r0 + p) * plan.row_stride +
+                                        c_start * plan.col_stride + l_start) *
+                                           kItemSize;
+          TransposeBlock<Word, /*kOuterCols=*/true>(
+              stage_p, kStageRowStrideBytes, dst_p, col_stride_bytes, l_len,
+              valid_c);
+        }
+      }
+    }
+  }
+}
+
+template <bool kIsTile>
+absl::Status RunPermutedOuterContiguous(
+    std::conditional_t<kIsTile, const uint8_t*, uint8_t*> linear,
+    std::conditional_t<kIsTile, uint8_t*, const uint8_t*> tiled,
+    const Permuted2DPlan& plan, std::optional<int> numa_node) {
+  const RowMajorTileGeometry& g = plan.geom;
+  const int64_t L = plan.contiguous_dim;
+  if (plan.outer_batch == 0 || g.num_tiles_0 == 0 || g.num_tiles_1 == 0 ||
+      L == 0) {
+    return absl::OkStatus();
+  }
+  const int64_t total_bytes = plan.outer_batch * L * g.H * g.W * g.itemsize;
+  const int64_t desired_chunks =
+      std::max<int64_t>(1, total_bytes / kParallelizationThresholdBytes);
+  const int64_t num_tiles = g.num_tiles_0 * g.num_tiles_1;
+  const int64_t tile_tasks = plan.outer_batch * num_tiles;
+
+  return DispatchOuterContiguous(
+      g.itemsize, g.packing_factor,
+      [&](auto word_tag, auto packing_tag, auto l_block_tag) {
+        using Word = typename decltype(word_tag)::type;
+        constexpr int64_t kPackingFactor = decltype(packing_tag)::value;
+        constexpr int64_t kLBlock = decltype(l_block_tag)::value;
+        const int64_t num_l_blocks = xla::CeilOfRatio(L, kLBlock);
+
+        auto run_tile = [&](int64_t ob, int64_t tile_idx, uint8_t* stage) {
+          auto* linear_ob =
+              linear +
+              OffsetBytes(ob, plan.outer_dims, plan.outer_linear_byte_strides);
+          auto* tiled_ob =
+              tiled +
+              OffsetBytes(ob, plan.outer_dims, plan.outer_tiled_byte_strides);
+          const int64_t tile_row = tile_idx / g.num_tiles_1;
+          const int64_t tile_col = tile_idx % g.num_tiles_1;
+          for (int64_t lb = 0; lb < num_l_blocks; ++lb) {
+            const int64_t l_start = lb * kLBlock;
+            const int64_t l_len = std::min<int64_t>(kLBlock, L - l_start);
+            ProcessOuterContiguousTileBlock<kIsTile, Word, kPackingFactor,
+                                            kLBlock>(
+                linear_ob, tiled_ob, plan, tile_row, tile_col, l_start, l_len,
+                stage);
+          }
+        };
+
+        if (desired_chunks <= 1 || (tile_tasks <= 1 && num_l_blocks <= 1)) {
+          alignas(64) uint8_t stage[kOuterContiguousStageBytes];
+          for (int64_t ob = 0; ob < plan.outer_batch; ++ob) {
+            for (int64_t tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
+              run_tile(ob, tile_idx, stage);
+            }
+          }
+        } else if (tile_tasks >=
+                   std::min<int64_t>(kMaxChunksPerTensor, desired_chunks)) {
+          ExecuteParallelTasks(tile_tasks, num_tiles, desired_chunks, numa_node,
+                               [&](int64_t ob, int64_t tile_idx) {
+                                 alignas(64)
+                                     uint8_t stage[kOuterContiguousStageBytes];
+                                 run_tile(ob, tile_idx, stage);
+                               });
+        } else {
+          ExecuteParallelTasks(
+              tile_tasks * num_l_blocks, num_l_blocks, desired_chunks,
+              numa_node, [&](int64_t ob_tile, int64_t lb) {
+                alignas(64) uint8_t stage[kOuterContiguousStageBytes];
+                const int64_t ob = ob_tile / num_tiles;
+                const int64_t tile_idx = ob_tile % num_tiles;
+                auto* linear_ob =
+                    linear + OffsetBytes(ob, plan.outer_dims,
+                                         plan.outer_linear_byte_strides);
+                auto* tiled_ob =
+                    tiled + OffsetBytes(ob, plan.outer_dims,
+                                        plan.outer_tiled_byte_strides);
+                const int64_t l_start = lb * kLBlock;
+                const int64_t l_len = std::min<int64_t>(kLBlock, L - l_start);
+                ProcessOuterContiguousTileBlock<kIsTile, Word, kPackingFactor,
+                                                kLBlock>(
+                    linear_ob, tiled_ob, plan, tile_idx / g.num_tiles_1,
+                    tile_idx % g.num_tiles_1, l_start, l_len, stage);
+              });
+        }
+        return absl::OkStatus();
+      });
+}
+
+template <bool kIsTile>
+absl::Status RunPermuted2D(
+    std::conditional_t<kIsTile, const uint8_t*, uint8_t*> linear,
+    std::conditional_t<kIsTile, uint8_t*, const uint8_t*> tiled,
+    const Permuted2DPlan& plan, std::optional<int> numa_node) {
+  if (plan.k_cont >= 2) {
+    return RunPermutedOuterContiguous<kIsTile>(linear, tiled, plan, numa_node);
+  }
+  const RowMajorTileGeometry& g = plan.geom;
+  if (g.batch_size == 0 || g.num_tiles_0 == 0 || g.num_tiles_1 == 0) {
+    return absl::OkStatus();
+  }
+  const int64_t total_bytes = g.batch_size * g.H * g.W * g.itemsize;
+  const int64_t desired_chunks =
+      std::max<int64_t>(1, total_bytes / kParallelizationThresholdBytes);
+
+  if (plan.k_cont == 0) {
+    const int64_t total_tasks = g.batch_size * g.num_tiles_0;
+    const int64_t row_bytes =
+        (g.packing_factor == 1) ? (g.tile_W * g.itemsize) : 0;
+    DispatchByPackingFactor(g.packing_factor, [&](auto kPackingFactorTag) {
+      constexpr int64_t kPackingFactor = decltype(kPackingFactorTag)::value;
+      DispatchByRowBytes(row_bytes, [&](auto kRowBytesTag) {
+        constexpr size_t kRowBytes = decltype(kRowBytesTag)::value;
+        auto run_task = [&](int64_t b, int64_t tile_row) {
+          auto* linear_batch_ptr =
+              linear +
+              OffsetBytes(b, plan.outer_dims, plan.outer_linear_byte_strides);
+          auto* tiled_batch_ptr = tiled + b * g.tiled_matrix_size_bytes;
+          const bool is_row_interior = (tile_row * g.tile_H + g.tile_H <= g.H);
+          for (int64_t tile_col = 0; tile_col < g.num_tiles_1; ++tile_col) {
+            auto* tile_ptr = tiled_batch_ptr +
+                             (tile_row * g.num_tiles_1 + tile_col) *
+                                 g.tile_size_bytes;
+            const bool is_interior =
+                !g.has_padding ||
+                (is_row_interior && (tile_col * g.tile_W + g.tile_W <= g.W));
+            if constexpr (kIsTile) {
+              if (is_interior) {
+                CopyTilePackedNoPadding<kPackingFactor, kRowBytes>(
+                    linear_batch_ptr, tile_ptr, tile_row, tile_col, g.tile_H,
+                    g.tile_W, plan.row_stride, g.itemsize);
+              } else {
+                CopyTilePackedWithPadding<kPackingFactor>(
+                    linear_batch_ptr, tile_ptr, tile_row, tile_col, g.tile_H,
+                    g.tile_W, g.H, g.W, g.itemsize, g.tile_size_bytes,
+                    plan.row_stride);
+              }
+            } else {
+              if (is_interior) {
+                DetileSingleTilePackedNoPadding<kPackingFactor, kRowBytes>(
+                    tile_ptr, linear_batch_ptr, tile_row, tile_col, g.tile_H,
+                    g.tile_W, plan.row_stride, g.itemsize);
+              } else {
+                DetileSingleTilePackedWithPadding<kPackingFactor>(
+                    tile_ptr, linear_batch_ptr, tile_row, tile_col, g.tile_H,
+                    g.tile_W, g.H, g.W, g.itemsize, plan.row_stride);
+              }
+            }
+          }
+        };
+        if (desired_chunks <= 1 || total_tasks <= 1) {
+          for (int64_t b = 0; b < g.batch_size; ++b) {
+            for (int64_t tr = 0; tr < g.num_tiles_0; ++tr) run_task(b, tr);
+          }
+        } else {
+          ExecuteParallelTasks(total_tasks, g.num_tiles_0, desired_chunks,
+                               numa_node, run_task);
+        }
+      });
+    });
+    return absl::OkStatus();
+  }
+
+  // plan.k_cont == 1: permuted column-major (tile rows are stride-1).
+  const int64_t total_tasks = g.batch_size * g.num_tiles_1;
+  auto process_tile_col = [&](int64_t b, int64_t tile_col) {
+    auto* linear_batch_ptr =
+        linear +
+        OffsetBytes(b, plan.outer_dims, plan.outer_linear_byte_strides);
+    auto* tiled_batch_ptr = tiled + b * g.tiled_matrix_size_bytes;
+    const bool is_col_interior = (tile_col * g.tile_W + g.tile_W <= g.W);
+    for (int64_t tile_row = 0; tile_row < g.num_tiles_0; ++tile_row) {
+      auto* tile_ptr = tiled_batch_ptr +
+                       (tile_row * g.num_tiles_1 + tile_col) *
+                           g.tile_size_bytes;
+      const bool is_interior =
+          !g.has_padding ||
+          (is_col_interior && (tile_row * g.tile_H + g.tile_H <= g.H));
+      if constexpr (kIsTile) {
+        if (is_interior) {
+          CopyTileColMajorNoPadding(linear_batch_ptr, tile_ptr, tile_row,
+                                    tile_col, g.tile_H, g.tile_W,
+                                    plan.col_stride, g.itemsize,
+                                    g.packing_factor);
+        } else {
+          CopyTileColMajorWithPadding(linear_batch_ptr, tile_ptr, tile_row,
+                                      tile_col, g.tile_H, g.tile_W, g.H, g.W,
+                                      g.itemsize, g.packing_factor,
+                                      g.tile_size_bytes, plan.col_stride);
+        }
+      } else {
+        if (is_interior) {
+          DetileSingleTileColMajorNoPadding(tile_ptr, linear_batch_ptr,
+                                            tile_row, tile_col, g.tile_H,
+                                            g.tile_W, plan.col_stride,
+                                            g.itemsize, g.packing_factor);
+        } else {
+          DetileSingleTileColMajorWithPadding(tile_ptr, linear_batch_ptr,
+                                              tile_row, tile_col, g.tile_H,
+                                              g.tile_W, g.H, g.W, g.itemsize,
+                                              g.packing_factor,
+                                              plan.col_stride);
+        }
+      }
+    }
+  };
+  if (desired_chunks <= 1 || total_tasks <= 1) {
+    for (int64_t b = 0; b < g.batch_size; ++b) {
+      for (int64_t tc = 0; tc < g.num_tiles_1; ++tc) process_tile_col(b, tc);
+    }
+  } else {
+    ExecuteParallelTasks(total_tasks, g.num_tiles_1, desired_chunks, numa_node,
+                         process_tile_col);
+  }
+  return absl::OkStatus();
+}
+
+absl::Status TileBufferPermuted2D(const uint8_t* src_linear, uint8_t* dst_tiled,
+                                  const Permuted2DPlan& plan,
+                                  std::optional<int> numa_node) {
+  return RunPermuted2D</*kIsTile=*/true>(src_linear, dst_tiled, plan,
+                                         numa_node);
+}
+
+absl::Status DetileBufferPermuted2D(const uint8_t* src_tiled,
+                                    uint8_t* dst_linear,
+                                    const Permuted2DPlan& plan,
+                                    std::optional<int> numa_node) {
+  return RunPermuted2D</*kIsTile=*/false>(dst_linear, src_tiled, plan,
+                                          numa_node);
 }
 
 // In-place tiling of a 1D tensor with an unpacked 1D tile ({0:T(T0)} or
@@ -2046,7 +2699,8 @@ void TileRowMajorBandsInPlace(uint8_t* buffer,
             } else {
               CopyTilePackedWithPadding<kPackingFactor>(
                   band_buf.data(), dst_tile_ptr, /*tile_row=*/0, tile_col,
-                  tile_H, tile_W, valid_band_H, W, itemsize, tile_size_bytes);
+                  tile_H, tile_W, valid_band_H, W, itemsize, tile_size_bytes,
+                  W);
             }
           }
         }
@@ -2606,6 +3260,11 @@ absl::Status DetileBuffer(const uint8_t* src_tiled, uint8_t* dst_linear,
                                      numa_node);
   }
 
+  if (std::optional<Permuted2DPlan> plan =
+          TryBuildPermuted2DPlan(shape, layout)) {
+    return DetileBufferPermuted2D(src_tiled, dst_linear, *plan, numa_node);
+  }
+
   if (IsPacked4Bit(shape, layout)) {
     xla::Shape tiled_shape = shape;
     *tiled_shape.mutable_layout() = layout;
@@ -2692,6 +3351,11 @@ absl::Status TileBuffer(const uint8_t* src_linear, uint8_t* dst_tiled,
   if (IsStandardRowMajor4BitTiled(shape, layout)) {
     return TileBuffer4BitOptimized(src_linear, dst_tiled, shape, layout,
                                    numa_node);
+  }
+
+  if (std::optional<Permuted2DPlan> plan =
+          TryBuildPermuted2DPlan(shape, layout)) {
+    return TileBufferPermuted2D(src_linear, dst_tiled, *plan, numa_node);
   }
 
   if (IsPacked4Bit(shape, layout)) {

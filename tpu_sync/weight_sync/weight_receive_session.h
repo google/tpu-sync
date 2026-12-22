@@ -21,6 +21,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
@@ -44,11 +45,19 @@ struct WeightReceiveSessionOptions {
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
   // Required for pull receive: non-owning |control_pipe| (must outlive the
   // session) whose client queries each bundle's control server via
-  // GetAvailablePeersRequest. Every bundle in the session must have a non-empty
-  // entry in |bundle_controllers|; different bundles may share the same control
-  // server endpoint.
+  // GetAvailablePeersRequest. Every active (bundle_id, src_host) batch must
+  // resolve to a non-empty control server endpoint via
+  // |src_host_bundle_controllers| (if present) or |bundle_controllers|.
+  // Distinct source-host shard sets can use separate control servers via
+  // |src_host_bundle_controllers| so each controller serves all required shards
+  // for its |bundle_id|.
   ControlPipe* control_pipe = nullptr;
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
+  absl::flat_hash_map<std::pair<uint64_t, int32_t>, std::string>
+      src_host_bundle_controllers;
+  // Optional worker concurrency cap for pull-receive sessions (0 uses the
+  // default).
+  int max_concurrency = 0;
 };
 
 // Base class for whole-model weight receive sessions implementing
@@ -60,6 +69,22 @@ class WeightReceiveSession : public ::tpu_raiden::TransferSession {
       uint64_t buffer_id, uint32_t shard_id)>;
   using OnLayerReceivedCallback =
       std::function<absl::Status(uint64_t layer_idx)>;
+
+  // Creates an active pull-based receive session from a V2 |host_plan|
+  // (PLAN_ROLE_RECV), resolving source peers per (controller, bundle_id) via
+  // |options.control_pipe| and |options.src_host_bundle_controllers| /
+  // |options.bundle_controllers|, pulling each distinct
+  // (tensor_index, primary_dst_slot, src_host) batch via |client|
+  // into |host_buffer_provider|, and fanning out completed primary shard
+  // buffers to any secondary local_shard_indices[1..] before invoking
+  // |options.on_layer_received|. |bundle_ids| optionally restricts execution
+  // to a subset of bundles (empty selects all).
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePullReceiveSession(GrpcTransportClient* client, uint64_t uuid,
+                           const ::tpu_sync::proto::HostTransferPlan& host_plan,
+                           absl::Span<const uint64_t> bundle_ids,
+                           HostBufferProvider host_buffer_provider,
+                           WeightReceiveSessionOptions options = {});
 
   // Creates a passive push-based receive session from a V1 StartTransferRequest
   // (used by WeightSynchronizerBase::PrepareVersionedReceive), tracking

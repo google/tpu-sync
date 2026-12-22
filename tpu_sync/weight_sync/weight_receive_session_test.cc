@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -34,15 +35,23 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_server.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
+#include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
+#include "tpu_sync/weight_sync/weight_bundle_registry.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -859,6 +868,617 @@ TEST(WeightReceiveSessionTest,
           }),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("buffer size mismatch")));
+}
+
+class FakePullSourceDelegate final : public GrpcTransportDelegate {
+ public:
+  using BatchKey = std::tuple<uint64_t, uint64_t, uint32_t, uint64_t>;
+
+  struct ChunkEntry {
+    std::vector<uint8_t> data;
+    uint64_t byte_offset = 0;
+  };
+
+  void AddBatch(uint64_t uuid, uint64_t buffer_id, uint32_t shard_id,
+                uint64_t chunk_batch_id, std::vector<ChunkEntry> chunks) {
+    absl::MutexLock lock(mu_);
+    batches_[BatchKey{uuid, buffer_id, shard_id, chunk_batch_id}] =
+        std::move(chunks);
+  }
+
+  std::vector<PullChunksRequest> recorded_requests() const {
+    absl::MutexLock lock(mu_);
+    return recorded_requests_;
+  }
+
+  absl::StatusOr<absl::Span<uint8_t>> GetHostBuffer(
+      uint64_t /*buffer_id*/, uint32_t /*shard_id*/) override {
+    return absl::UnimplementedError("Push not used");
+  }
+
+  absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> GetSession(
+      uint64_t /*uuid*/) const override {
+    return absl::NotFoundError("No active session");
+  }
+
+  absl::Status OnPushChunks(uint64_t /*uuid*/, uint64_t /*buffer_id*/,
+                            uint32_t /*shard_id*/,
+                            uint64_t /*chunk_batch_id*/) override {
+    return absl::UnimplementedError("Push not used");
+  }
+
+  absl::StatusOr<PullChunksResponse> OnPullChunks(
+      const PullChunksRequest& request) override {
+    absl::MutexLock lock(mu_);
+    recorded_requests_.push_back(request);
+    auto it = batches_.find(BatchKey{request.uuid, request.buffer_id,
+                                     request.shard_id, request.chunk_batch_id});
+    if (it == batches_.end()) {
+      return absl::NotFoundError(absl::StrCat(
+          "No batch for uuid=", request.uuid, ", buffer_id=", request.buffer_id,
+          ", shard_id=", request.shard_id,
+          ", chunk_batch_id=", request.chunk_batch_id));
+    }
+    PullChunksResponse resp;
+    resp.chunks.reserve(it->second.size());
+    for (const ChunkEntry& entry : it->second) {
+      resp.chunks.push_back(ScatterChunkSpec{
+          .payload = absl::MakeConstSpan(entry.data),
+          .byte_offset = entry.byte_offset,
+      });
+    }
+    return resp;
+  }
+
+ private:
+  mutable absl::Mutex mu_;
+  absl::flat_hash_map<BatchKey, std::vector<ChunkEntry>> batches_
+      ABSL_GUARDED_BY(mu_);
+  std::vector<PullChunksRequest> recorded_requests_ ABSL_GUARDED_BY(mu_);
+};
+
+TEST(WeightReceiveSessionTest,
+     PullReceiveSessionPullsMultiHostBatchesWithPeerCachingAndLocalFanout) {
+  constexpr uint64_t kUuid = 5001;
+  constexpr int32_t kDstHost = 2;
+
+  // Source host 0 and source host 1 gRPC data servers.
+  FakePullSourceDelegate src0_delegate;
+  src0_delegate.AddBatch(kUuid, /*buffer_id=*/0, /*shard_id=*/0,
+                         /*chunk_batch_id=*/kDstHost,
+                         {{.data = {1, 2, 3, 4}, .byte_offset = 0}});
+  src0_delegate.AddBatch(kUuid, /*buffer_id=*/1, /*shard_id=*/0,
+                         /*chunk_batch_id=*/kDstHost,
+                         {{.data = {10, 20}, .byte_offset = 0},
+                          {.data = {30, 40}, .byte_offset = 2}});
+  src0_delegate.AddBatch(kUuid, /*buffer_id=*/2, /*shard_id=*/0,
+                         /*chunk_batch_id=*/kDstHost,
+                         {{.data = {99, 98}, .byte_offset = 0}});
+  GrpcTransportServer src0_server(&src0_delegate);
+  ASSERT_THAT(src0_server.Start(0), IsOkAndHolds(Gt(0)));
+
+  FakePullSourceDelegate src1_delegate;
+  src1_delegate.AddBatch(kUuid, /*buffer_id=*/0, /*shard_id=*/0,
+                         /*chunk_batch_id=*/kDstHost,
+                         {{.data = {5, 6, 7, 8}, .byte_offset = 4}});
+  GrpcTransportServer src1_server(&src1_delegate);
+  ASSERT_THAT(src1_server.Start(0), IsOkAndHolds(Gt(0)));
+
+  // Two separate ControlPipe bundle controllers (one per source-host shard set)
+  // so neither WeightBundleRegistry nor GetAvailablePeersRequest carries
+  // src_host.
+  WeightBundleRegistry registry0;
+  ASSERT_THAT(registry0.PublishBundles(kUuid, {10, 20}, src0_server.address()),
+              IsOk());
+  WeightBundleRegistry registry1;
+  ASSERT_THAT(registry1.PublishBundles(kUuid, {10}, src1_server.address()),
+              IsOk());
+
+  absl::Mutex rpc_mu;
+  absl::flat_hash_map<std::pair<int, uint64_t>, int> peer_rpc_counts;
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> ctrl0_pipe,
+                       CreateGrpcControlPipe());
+  ctrl0_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [&](const ControlContext&,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            {
+              absl::MutexLock lock(rpc_mu);
+              ++peer_rpc_counts[{0, req.bundle_id()}];
+            }
+            ABSL_ASSIGN_OR_RETURN(
+                std::vector<std::string> peers,
+                registry0.GetAvailablePeers(req.uuid(), req.bundle_id()));
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            for (const std::string& peer : peers) {
+              resp.add_peer_endpoints(peer);
+            }
+            return resp;
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int ctrl0_port, ctrl0_pipe->server()->Start(0));
+  const std::string ctrl0_addr = absl::StrCat("127.0.0.1:", ctrl0_port);
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> ctrl1_pipe,
+                       CreateGrpcControlPipe());
+  ctrl1_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [&](const ControlContext&,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            {
+              absl::MutexLock lock(rpc_mu);
+              ++peer_rpc_counts[{1, req.bundle_id()}];
+            }
+            ABSL_ASSIGN_OR_RETURN(
+                std::vector<std::string> peers,
+                registry1.GetAvailablePeers(req.uuid(), req.bundle_id()));
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            for (const std::string& peer : peers) {
+              resp.add_peer_endpoints(peer);
+            }
+            return resp;
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int ctrl1_port, ctrl1_pipe->server()->Start(0));
+  const std::string ctrl1_addr = absl::StrCat("127.0.0.1:", ctrl1_port);
+
+  // Plan:
+  // - bundle 10: tensor 0 (from src_host=0 AND src_host=1 -> primary slot 0,
+  //   local fanout to secondary slot 2), tensor 1 (from src_host=0 -> slot 0).
+  // - bundle 20: tensor 2 (from src_host=0 -> slot 0).
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(kDstHost);
+  {
+    auto* t0 = plan.add_tensors();
+    t0->set_tensor_index(0);
+    auto* op0 = t0->add_ops();
+    op0->set_src_host(0);
+    op0->set_src_local_shard_idx(0);
+    auto* dt0 = op0->add_dst_targets();
+    dt0->set_host(kDstHost);
+    dt0->add_local_shard_indices(0);
+    dt0->add_local_shard_indices(2);
+    op0->mutable_desc()->set_run_bytes(4);
+
+    auto* op1 = t0->add_ops();
+    op1->set_src_host(1);
+    op1->set_src_local_shard_idx(0);
+    auto* dt1 = op1->add_dst_targets();
+    dt1->set_host(kDstHost);
+    dt1->add_local_shard_indices(0);
+    dt1->add_local_shard_indices(2);
+    op1->mutable_desc()->set_dst_byte_offset(4);
+    op1->mutable_desc()->set_run_bytes(4);
+  }
+  {
+    auto* t1 = plan.add_tensors();
+    t1->set_tensor_index(1);
+    auto* op = t1->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(kDstHost);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(4);
+  }
+  {
+    auto* t2 = plan.add_tensors();
+    t2->set_tensor_index(2);
+    auto* op = t2->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(kDstHost);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(2);
+  }
+  {
+    auto* b10 = plan.add_bundles();
+    b10->set_bundle_id(10);
+    b10->add_tensor_indices(0);
+    b10->add_tensor_indices(1);
+    auto* b20 = plan.add_bundles();
+    b20->set_bundle_id(20);
+    b20->add_tensor_indices(2);
+  }
+
+  std::vector<uint8_t> t0_slot0(8, 0);
+  std::vector<uint8_t> t0_slot2(8, 0);
+  std::vector<uint8_t> t1_slot0(4, 0);
+  std::vector<uint8_t> t2_slot0(2, 0);
+  auto host_buffers =
+      [&](uint64_t buffer_id,
+          uint32_t shard_id) -> absl::StatusOr<absl::Span<uint8_t>> {
+    if (buffer_id == 0 && shard_id == 0) return absl::MakeSpan(t0_slot0);
+    if (buffer_id == 0 && shard_id == 2) return absl::MakeSpan(t0_slot2);
+    if (buffer_id == 1 && shard_id == 0) return absl::MakeSpan(t1_slot0);
+    if (buffer_id == 2 && shard_id == 0) return absl::MakeSpan(t2_slot0);
+    return absl::NotFoundError("unknown buffer/shard");
+  };
+
+  absl::Mutex cb_mu;
+  std::vector<uint64_t> completed_tensors;
+  std::vector<uint8_t> slot2_seen_in_callback;
+
+  GrpcTransportClient client;
+  WeightReceiveSessionOptions options;
+  options.control_pipe = ctrl0_pipe.get();
+  // Bundle 20 uses the bundle_controllers fallback; bundle 10 overrides per
+  // (bundle_id, src_host) via src_host_bundle_controllers.
+  options.bundle_controllers = {{20, ctrl0_addr}};
+  options.src_host_bundle_controllers = {{{10, 0}, ctrl0_addr},
+                                         {{10, 1}, ctrl1_addr}};
+  options.max_concurrency = 4;
+  options.on_layer_received = [&](uint64_t tensor_idx) {
+    absl::MutexLock lock(cb_mu);
+    completed_tensors.push_back(tensor_idx);
+    if (tensor_idx == 0) {
+      slot2_seen_in_callback = t0_slot2;
+    }
+    return absl::OkStatus();
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> session,
+                       WeightReceiveSession::CreatePullReceiveSession(
+                           &client, kUuid, plan, /*bundle_ids=*/{},
+                           host_buffers, std::move(options)));
+  EXPECT_FALSE(session->TryBeginOp());
+  ASSERT_THAT(session->Start(), IsOk());
+  EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
+
+  // Verify delivered data and primary -> secondary local fanout before
+  // on_layer_received ran.
+  EXPECT_THAT(t0_slot0, ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
+  EXPECT_THAT(t0_slot2, ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
+  EXPECT_THAT(t1_slot0, ElementsAre(10, 20, 30, 40));
+  EXPECT_THAT(t2_slot0, ElementsAre(99, 98));
+  {
+    absl::MutexLock lock(cb_mu);
+    EXPECT_THAT(completed_tensors, UnorderedElementsAre(0, 1, 2));
+    EXPECT_THAT(slot2_seen_in_callback, ElementsAre(1, 2, 3, 4, 5, 6, 7, 8));
+  }
+
+  // Single-flight peer cache: bundle 10 had 2 tasks routed to ctrl0 (tensor 0
+  // and tensor 1), yet GetAvailablePeers is invoked only once per
+  // (controller, bundle_id).
+  {
+    absl::MutexLock lock(rpc_mu);
+    EXPECT_EQ(peer_rpc_counts.at({0, 10}), 1);
+    EXPECT_EQ(peer_rpc_counts.at({1, 10}), 1);
+    EXPECT_EQ(peer_rpc_counts.at({0, 20}), 1);
+    EXPECT_EQ(peer_rpc_counts.size(), 3);
+  }
+
+  // Verify chunk_batch_id == kDstHost was sent on every PullChunksRequest.
+  const std::vector<PullChunksRequest> src0_reqs =
+      src0_delegate.recorded_requests();
+  EXPECT_EQ(src0_reqs.size(), 3);
+  for (const PullChunksRequest& req : src0_reqs) {
+    EXPECT_EQ(req.uuid, kUuid);
+    EXPECT_EQ(req.chunk_batch_id, static_cast<uint64_t>(kDstHost));
+  }
+  const std::vector<PullChunksRequest> src1_reqs =
+      src1_delegate.recorded_requests();
+  ASSERT_EQ(src1_reqs.size(), 1);
+  EXPECT_EQ(src1_reqs[0].uuid, kUuid);
+  EXPECT_EQ(src1_reqs[0].buffer_id, 0);
+  EXPECT_EQ(src1_reqs[0].shard_id, 0);
+  EXPECT_EQ(src1_reqs[0].chunk_batch_id, static_cast<uint64_t>(kDstHost));
+
+  ctrl0_pipe->server()->Stop();
+  ctrl1_pipe->server()->Stop();
+  src0_server.Stop();
+  src1_server.Stop();
+}
+
+TEST(WeightReceiveSessionTest,
+     PullReceiveSessionRetriesNotFoundUntilBundlePublished) {
+  constexpr uint64_t kUuid = 5002;
+  constexpr int32_t kDstHost = 1;
+
+  FakePullSourceDelegate src_delegate;
+  src_delegate.AddBatch(kUuid, /*buffer_id=*/0, /*shard_id=*/0,
+                        /*chunk_batch_id=*/kDstHost,
+                        {{.data = {42, 43, 44, 45}, .byte_offset = 0}});
+  GrpcTransportServer src_server(&src_delegate);
+  ASSERT_THAT(src_server.Start(0), IsOkAndHolds(Gt(0)));
+
+  WeightBundleRegistry registry;
+  absl::Mutex rpc_mu;
+  int peer_rpc_calls = 0;
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> control_pipe,
+                       CreateGrpcControlPipe());
+  control_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [&](const ControlContext&,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            {
+              absl::MutexLock lock(rpc_mu);
+              ++peer_rpc_calls;
+            }
+            ABSL_ASSIGN_OR_RETURN(
+                std::vector<std::string> peers,
+                registry.GetAvailablePeers(req.uuid(), req.bundle_id()));
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            for (const std::string& peer : peers) {
+              resp.add_peer_endpoints(peer);
+            }
+            return resp;
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int control_port, control_pipe->server()->Start(0));
+  const std::string controller_addr = absl::StrCat("127.0.0.1:", control_port);
+
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(kDstHost);
+  auto* t0 = plan.add_tensors();
+  t0->set_tensor_index(0);
+  auto* op = t0->add_ops();
+  op->set_src_host(0);
+  op->set_src_local_shard_idx(0);
+  auto* dt = op->add_dst_targets();
+  dt->set_host(kDstHost);
+  dt->add_local_shard_indices(0);
+  op->mutable_desc()->set_run_bytes(4);
+
+  std::vector<uint8_t> dst_buf(4, 0);
+  GrpcTransportClient client;
+  WeightReceiveSessionOptions options;
+  options.control_pipe = control_pipe.get();
+  options.bundle_controllers = {{0, controller_addr}};
+  options.deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> session,
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, kUuid, plan, /*bundle_ids=*/{},
+          [&](uint64_t, uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
+            return absl::MakeSpan(dst_buf);
+          },
+          std::move(options)));
+  ASSERT_THAT(session->Start(), IsOk());
+
+  // Wait for at least one NotFound retry before publishing the bundle.
+  {
+    absl::MutexLock lock(rpc_mu);
+    auto has_retried = [&]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(rpc_mu) {
+      return peer_rpc_calls >= 2;
+    };
+    ASSERT_TRUE(rpc_mu.AwaitWithTimeout(absl::Condition(&has_retried),
+                                        absl::Seconds(5)));
+  }
+  EXPECT_FALSE(session->GetDoneFuture().IsReady());
+
+  ASSERT_THAT(registry.PublishBundles(kUuid, {0}, src_server.address()),
+              IsOk());
+  EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(dst_buf, ElementsAre(42, 43, 44, 45));
+
+  control_pipe->server()->Stop();
+  src_server.Stop();
+}
+
+TEST(WeightReceiveSessionTest, PullReceiveSessionValidationAndEmptyPlan) {
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> control_pipe,
+                       CreateGrpcControlPipe());
+  control_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [](const ControlContext&,
+             const ::tpu_sync::proto::GetAvailablePeersRequest&)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            return absl::NotFoundError("not published");
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int control_port, control_pipe->server()->Start(0));
+  const std::string controller_addr = absl::StrCat("127.0.0.1:", control_port);
+
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(0);
+  auto* t0 = plan.add_tensors();
+  t0->set_tensor_index(0);
+  auto* op = t0->add_ops();
+  op->set_src_host(0);
+  op->set_src_local_shard_idx(0);
+  auto* dt = op->add_dst_targets();
+  dt->set_host(0);
+  dt->add_local_shard_indices(0);
+  op->mutable_desc()->set_run_bytes(4);
+  auto* b10 = plan.add_bundles();
+  b10->set_bundle_id(10);
+  b10->add_tensor_indices(0);
+
+  std::vector<uint8_t> dst_buf(4, 0);
+  auto host_buffers = [&](uint64_t,
+                          uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
+    return absl::MakeSpan(dst_buf);
+  };
+  GrpcTransportClient client;
+
+  auto make_options = [&]() {
+    WeightReceiveSessionOptions opts;
+    opts.control_pipe = control_pipe.get();
+    opts.bundle_controllers = {{10, controller_addr}};
+    return opts;
+  };
+
+  // Empty 0-piece RECV plan completes immediately on Start().
+  ::tpu_sync::proto::HostTransferPlan empty_plan;
+  empty_plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  empty_plan.set_host_id(0);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> empty_session,
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, /*uuid=*/5010, empty_plan, /*bundle_ids=*/{}, host_buffers,
+          make_options()));
+  ASSERT_THAT(empty_session->Start(), IsOk());
+  EXPECT_THAT(empty_session->GetDoneFuture().Await(), IsOk());
+
+  // Validation errors.
+  EXPECT_THAT(
+      WeightReceiveSession::CreatePullReceiveSession(
+          /*client=*/nullptr, 5011, plan, {}, host_buffers, make_options()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("GrpcTransportClient")));
+  EXPECT_THAT(
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, /*uuid=*/0, plan, {}, host_buffers, make_options()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("positive uuid")));
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.control_pipe = nullptr;
+    EXPECT_THAT(
+        WeightReceiveSession::CreatePullReceiveSession(
+            &client, 5011, plan, {}, host_buffers, std::move(opts)),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("ControlPipe")));
+  }
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.bundle_controllers.clear();
+    EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
+                    &client, 5011, plan, {}, host_buffers, std::move(opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("bundle_controllers")));
+  }
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.bundle_controllers = {{10, ""}};
+    EXPECT_THAT(
+        WeightReceiveSession::CreatePullReceiveSession(
+            &client, 5011, plan, {}, host_buffers, std::move(opts)),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-empty")));
+  }
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.bundle_controllers = {{99, controller_addr}};
+    EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
+                    &client, 5011, plan, {}, host_buffers, std::move(opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("bundle_id=10")));
+  }
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.src_host_bundle_controllers = {{{10, -1}, controller_addr}};
+    EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
+                    &client, 5011, plan, {}, host_buffers, std::move(opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("non-negative")));
+  }
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.src_host_bundle_controllers = {{{10, 0}, ""}};
+    EXPECT_THAT(
+        WeightReceiveSession::CreatePullReceiveSession(
+            &client, 5011, plan, {}, host_buffers, std::move(opts)),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-empty")));
+  }
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.max_concurrency = -1;
+    EXPECT_THAT(WeightReceiveSession::CreatePullReceiveSession(
+                    &client, 5011, plan, {}, host_buffers, std::move(opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("max_concurrency")));
+  }
+
+  // Deadline exceeded while retrying NotFound during peer discovery.
+  {
+    WeightReceiveSessionOptions opts = make_options();
+    opts.deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<::tpu_raiden::TransferSession> timeout_session,
+        WeightReceiveSession::CreatePullReceiveSession(
+            &client, 5012, plan, {}, host_buffers, std::move(opts)));
+    ASSERT_THAT(timeout_session->Start(), IsOk());
+    EXPECT_THAT(timeout_session->GetDoneFuture().Await(),
+                StatusIs(absl::StatusCode::kDeadlineExceeded,
+                         HasSubstr("PullReceiveSession")));
+  }
+
+  control_pipe->server()->Stop();
+}
+
+TEST(WeightReceiveSessionTest,
+     PullReceiveSessionFailureDoesNotDuplicateInFlightPeerDiscovery) {
+  constexpr uint64_t kUuid = 5020;
+
+  absl::Mutex rpc_mu;
+  int peer_rpc_calls = 0;
+
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> control_pipe,
+                       CreateGrpcControlPipe());
+  control_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [&](const ControlContext&,
+              const ::tpu_sync::proto::GetAvailablePeersRequest&)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            absl::MutexLock lock(rpc_mu);
+            ++peer_rpc_calls;
+            // Hold briefly so sibling worker threads block on peer_inflight_.
+            auto never = []() { return false; };
+            rpc_mu.AwaitWithTimeout(absl::Condition(&never),
+                                    absl::Milliseconds(30));
+            return absl::PermissionDeniedError("denied");
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int control_port, control_pipe->server()->Start(0));
+  const std::string controller_addr = absl::StrCat("127.0.0.1:", control_port);
+
+  // 4 tensors in the same bundle with concurrency 4 so 3 workers wait on the
+  // single in-flight GetAvailablePeers RPC.
+  ::tpu_sync::proto::HostTransferPlan plan;
+  plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  plan.set_host_id(0);
+  auto* b10 = plan.add_bundles();
+  b10->set_bundle_id(10);
+  for (int t = 0; t < 4; ++t) {
+    auto* tensor = plan.add_tensors();
+    tensor->set_tensor_index(t);
+    auto* op = tensor->add_ops();
+    op->set_src_host(0);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(0);
+    dt->add_local_shard_indices(0);
+    op->mutable_desc()->set_run_bytes(4);
+    b10->add_tensor_indices(t);
+  }
+
+  std::vector<uint8_t> dst_buf(4, 0);
+  GrpcTransportClient client;
+  WeightReceiveSessionOptions options;
+  options.control_pipe = control_pipe.get();
+  options.bundle_controllers = {{10, controller_addr}};
+  options.max_concurrency = 4;
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> session,
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, kUuid, plan, /*bundle_ids=*/{},
+          [&](uint64_t, uint32_t) -> absl::StatusOr<absl::Span<uint8_t>> {
+            return absl::MakeSpan(dst_buf);
+          },
+          std::move(options)));
+  ASSERT_THAT(session->Start(), IsOk());
+  EXPECT_THAT(
+      session->GetDoneFuture().Await(),
+      StatusIs(absl::StatusCode::kPermissionDenied, HasSubstr("denied")));
+
+  {
+    absl::MutexLock lock(rpc_mu);
+    EXPECT_EQ(peer_rpc_calls, 1);
+  }
+
+  control_pipe->server()->Stop();
 }
 
 }  // namespace

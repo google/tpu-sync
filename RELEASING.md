@@ -9,7 +9,7 @@ The base version is single-sourced from `[project].version` in
 
 | Channel | Version format            | Built by                                    | Published to |
 |---------|---------------------------|---------------------------------------------|--------------|
-| nightly | `X.Y.Z.devYYYYMMDDHHMMSS` | `Nightly Wheels` workflow (daily 08:00 UTC) | Artifact Registry |
+| nightly | `X.Y.Z.devYYYYMMDDHHMMSS` | `Nightly Wheels` workflow (daily 08:00 UTC) | PyPI (pre-release) |
 | release | `X.Y.Z`                   | `Release Wheels` workflow (on `vX.Y.Z` tag) | PyPI + GitHub Release |
 
 Two wheels are built per version, one per framework: `tpu_sync_jax` and
@@ -30,19 +30,6 @@ pip install tpu-sync-jax
 pip install --pre torch_tpu \
   --index-url "https://us-python.pkg.dev/ml-oss-artifacts-transient/torch-tpu-virtual-registry/simple/"
 pip install tpu-sync-torch
-```
-
-Nightlies also live in the tpu-sync Artifact Registry (default
-`https://us-python.pkg.dev/cloud-tpu-inference-test/tpu-raiden/`, overridable
-via the `RAIDEN_REGISTRY_URL` repository variable); pip's pre-release rules
-keep the channels apart, since `.dev` versions are only ever selected with
-`--pre`. When installing from the registry, pin the exact version and use
-`--index-url` (not `--extra-index-url`) so pip never consults a second index
-for this package; install the dependencies from PyPI in a separate step:
-
-```bash
-pip install --pre --no-deps "tpu_sync_jax==X.Y.Z.devYYYYMMDDHHMMSS" \
-  --index-url "https://us-python.pkg.dev/cloud-tpu-inference-test/tpu-raiden/simple/"
 ```
 
 > [!WARNING]
@@ -72,12 +59,12 @@ repository if they get in the way.
 
 ### Nightly pre-releases on PyPI
 
-The scheduled `Nightly Wheels` run also publishes its `.dev` wheels to PyPI
+The scheduled `Nightly Wheels` run publishes its `.dev` wheels to PyPI
 through the exit gate (see `.github/workflows/publish_pypi.yml`), so `pip
 install --pre tpu-sync-torch` tracks main. A nightly skips any wheel above the
-PyPI file limit instead of failing; the registry still gets every wheel. PyPI's
-10 GB project quota holds a few months of daily wheels; request more once the
-project exists.
+PyPI file limit instead of failing; the workflow artifacts still keep every
+wheel. PyPI's 10 GB project quota holds a few months of daily wheels; request
+more once the project exists.
 
 ## The PyPI file-size limit
 
@@ -223,11 +210,9 @@ example to check a candidate before a release.
 
 ## Prerequisites (one-time repo setup)
 
-- The GitHub Actions runner service account needs
-  `roles/artifactregistry.writer` on the nightly registry (or set
-  `RAIDEN_REGISTRY_URL` to a registry it can write to), and must be registered
-  with the OSS exit gate as a builder and triggerer for this project, which
-  grants it write access to the staging repository and the manifest folder.
+- The GitHub Actions runner service account must be registered with the OSS
+  exit gate as a builder and triggerer for this project, which grants it write
+  access to the staging repository and the manifest folder.
 - `PYPI_FILE_LIMIT_MB` repository variable: the per-file limit PyPI has
   granted the project, once it differs from the default 100.
 - The `Golden Commit` workflow uses up to four secrets: `BUILDKITE_API_TOKEN`

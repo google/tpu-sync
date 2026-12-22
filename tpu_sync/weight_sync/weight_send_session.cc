@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,22 +32,26 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -58,6 +63,30 @@ constexpr size_t kMaxChunkItemsPerSession = 1'000'000;
 constexpr int kMaxPushSendConcurrency = 64;
 // Default worker concurrency for V2 HostTransferPlan push-send sessions.
 constexpr int kDefaultHostPlanPushConcurrency = 32;
+// Hard upper bound on the PublishBundles seeding phase in Start().
+constexpr absl::Duration kMaxPullSendPublishDuration = absl::Minutes(2);
+
+using BundlesByController = std::map<std::string, std::vector<uint64_t>>;
+
+std::string FormatBundlesByController(const BundlesByController& grouped) {
+  return absl::StrJoin(grouped, ", ", [](std::string* out, const auto& entry) {
+    absl::StrAppend(out, entry.first, "=[", absl::StrJoin(entry.second, ", "),
+                    "]");
+  });
+}
+
+struct WeightChunkBatchKey {
+  uint64_t buffer_id = 0;
+  uint32_t shard_id = 0;
+  uint64_t chunk_batch_id = 0;
+
+  bool operator==(const WeightChunkBatchKey& other) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const WeightChunkBatchKey& k) {
+    return H::combine(std::move(h), k.buffer_id, k.shard_id, k.chunk_batch_id);
+  }
+};
 
 // Validates and streams an arbitrary N-D V2 CopyDescriptor into ChunkSpecs
 // referencing |src_buf| (zero-copy), enforcing |kMaxChunkItemsPerSession|
@@ -258,11 +287,18 @@ absl::Status AppendChunksForCopyDescriptor(
   }
 }
 
-// Selects the TensorTransferPlans in |host_plan| matching |bundle_ids| (or all
-// tensors when |bundle_ids| is empty).
-absl::StatusOr<std::vector<const ::tpu_sync::proto::TensorTransferPlan*>>
-SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
-                          absl::Span<const uint64_t> bundle_ids) {
+struct SelectedHostSendBundle {
+  uint64_t bundle_id = 0;
+  std::vector<const ::tpu_sync::proto::TensorTransferPlan*> tensors;
+};
+
+// Selects the bundles and TensorTransferPlans in |host_plan| matching
+// |bundle_ids| (or all bundles/tensors when |bundle_ids| is empty). When
+// |host_plan.bundles()| is empty and |host_plan.tensors()| is non-empty, all
+// tensors form an implicit bundle with bundle_id == 0.
+absl::StatusOr<std::vector<SelectedHostSendBundle>> SelectHostPlanSendBundles(
+    const ::tpu_sync::proto::HostTransferPlan& host_plan,
+    absl::Span<const uint64_t> bundle_ids) {
   absl::flat_hash_map<int32_t, const ::tpu_sync::proto::TensorTransferPlan*>
       tensor_by_index;
   tensor_by_index.reserve(host_plan.tensors_size());
@@ -279,7 +315,7 @@ SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
     }
   }
 
-  std::vector<const ::tpu_sync::proto::TensorTransferPlan*> selected;
+  std::vector<SelectedHostSendBundle> selected;
   if (host_plan.bundles().empty()) {
     if (!bundle_ids.empty()) {
       absl::flat_hash_set<uint64_t> seen_req;
@@ -289,15 +325,19 @@ SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
               absl::StrCat("Duplicate bundle_id ", bundle_id));
         }
         if (bundle_id != 0 || host_plan.tensors().empty()) {
-          return absl::NotFoundError(
-              absl::StrCat("Bundle ", bundle_id, " not found in HostTransferPlan"));
+          return absl::NotFoundError(absl::StrCat(
+              "Bundle ", bundle_id, " not found in HostTransferPlan"));
         }
       }
     }
-    selected.reserve(host_plan.tensors_size());
-    for (const ::tpu_sync::proto::TensorTransferPlan& tensor :
-         host_plan.tensors()) {
-      selected.push_back(&tensor);
+    if (!host_plan.tensors().empty()) {
+      SelectedHostSendBundle implicit_bundle{.bundle_id = 0};
+      implicit_bundle.tensors.reserve(host_plan.tensors_size());
+      for (const ::tpu_sync::proto::TensorTransferPlan& tensor :
+           host_plan.tensors()) {
+        implicit_bundle.tensors.push_back(&tensor);
+      }
+      selected.push_back(std::move(implicit_bundle));
     }
     return selected;
   }
@@ -336,11 +376,15 @@ SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
   }
 
   auto append_bundle = [&](const ::tpu_sync::proto::TransferBundle& bundle) {
+    SelectedHostSendBundle entry{.bundle_id = bundle.bundle_id()};
+    entry.tensors.reserve(bundle.tensor_indices_size());
     for (int32_t tensor_index : bundle.tensor_indices()) {
-      selected.push_back(tensor_by_index.at(tensor_index));
+      entry.tensors.push_back(tensor_by_index.at(tensor_index));
     }
+    selected.push_back(std::move(entry));
   };
   if (bundle_ids.empty()) {
+    selected.reserve(host_plan.bundles_size());
     for (const ::tpu_sync::proto::TransferBundle& bundle :
          host_plan.bundles()) {
       append_bundle(bundle);
@@ -350,6 +394,7 @@ SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
 
   absl::flat_hash_set<uint64_t> seen_req;
   seen_req.reserve(bundle_ids.size());
+  selected.reserve(bundle_ids.size());
   for (uint64_t bundle_id : bundle_ids) {
     if (!seen_req.insert(bundle_id).second) {
       return absl::InvalidArgumentError(
@@ -365,6 +410,20 @@ SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
   return selected;
 }
 
+// Selects the TensorTransferPlans in |host_plan| matching |bundle_ids| (or all
+// tensors when |bundle_ids| is empty).
+absl::StatusOr<std::vector<const ::tpu_sync::proto::TensorTransferPlan*>>
+SelectHostPlanSendTensors(const ::tpu_sync::proto::HostTransferPlan& host_plan,
+                          absl::Span<const uint64_t> bundle_ids) {
+  ABSL_ASSIGN_OR_RETURN(std::vector<SelectedHostSendBundle> bundles,
+                        SelectHostPlanSendBundles(host_plan, bundle_ids));
+  std::vector<const ::tpu_sync::proto::TensorTransferPlan*> selected;
+  for (const SelectedHostSendBundle& bundle : bundles) {
+    selected.insert(selected.end(), bundle.tensors.begin(),
+                    bundle.tensors.end());
+  }
+  return selected;
+}
 // Active push-send session executing a V2 HostTransferPlan directly over
 // GrpcTransportClient::PushChunks with lazy N-D CopyDescriptor streaming,
 // ready-order per-tensor dispatch, and 1->N replica fanout.
@@ -598,6 +657,248 @@ class HostPlanPushSendSession final
   std::vector<std::thread> workers_ ABSL_GUARDED_BY(workers_mu_);
 };
 
+// Passive pull-send session executing a V2 HostTransferPlan lazily on incoming
+// PullChunks RPCs, keyed by (buffer_id = tensor_index, shard_id = dst_slot,
+// chunk_batch_id = dst_host).
+class PullSendSession final
+    : public WeightSendSession,
+      public std::enable_shared_from_this<PullSendSession> {
+ public:
+  struct OpRef {
+    const ::tpu_sync::proto::CopyDescriptor* desc = nullptr;
+    absl::Span<const uint8_t> src_buf;
+    int32_t src_slot = 0;
+  };
+
+  struct BatchSpec {
+    uint64_t tensor_index = 0;
+    uint32_t dst_slot = 0;
+    int32_t dst_host = 0;
+    std::vector<OpRef> ops;
+  };
+
+  struct ServeEntry {
+    size_t batch_idx = 0;
+    size_t expected_pulls = 1;
+  };
+
+  PullSendSession(
+      uint64_t uuid,
+      std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,
+      std::vector<BatchSpec> batches,
+      absl::flat_hash_map<WeightChunkBatchKey, ServeEntry> entries,
+      size_t total_expected_pulls, ControlPipe* control_pipe,
+      BundlesByController bundles_by_controller,
+      std::string publish_peer_endpoint,
+      std::chrono::steady_clock::time_point publish_deadline,
+      WeightSendSessionOptions options)
+      : WeightSendSession(uuid, options.deadline,
+                          std::move(options.host_buffer_owner),
+                          std::move(options.data_ready_future_provider)),
+        host_plan_(std::move(host_plan)),
+        batches_(std::move(batches)),
+        control_pipe_(control_pipe),
+        bundles_by_controller_(std::move(bundles_by_controller)),
+        publish_peer_endpoint_(std::move(publish_peer_endpoint)),
+        publish_deadline_(publish_deadline),
+        entries_(std::move(entries)),
+        total_remaining_pulls_(total_expected_pulls) {
+    valid_buffer_ids_.reserve(entries_.size());
+    for (const auto& [key, unused] : entries_) {
+      valid_buffer_ids_.insert(key.buffer_id);
+    }
+  }
+
+  ~PullSendSession() override {
+    Finish(absl::CancelledError("PullSendSession destroyed"));
+  }
+
+  tsl::Future<> GetDataReadyFuture(size_t major_dimension_idx) override {
+    // Reject unknown/bogus buffer_ids before invoking the caller's provider so
+    // an unexpected wire request cannot trigger an out-of-bounds lookup or
+    // abort the session; OnPullChunks() will return kNotFound cleanly.
+    if (!valid_buffer_ids_.contains(
+            static_cast<uint64_t>(major_dimension_idx))) {
+      return tsl::Future<>(absl::OkStatus());
+    }
+    return WeightSendSession::GetDataReadyFuture(major_dimension_idx);
+  }
+
+  absl::Status Start() override {
+    ABSL_RETURN_IF_ERROR(MarkStarted(/*allow_already_succeeded=*/true));
+    bool empty = false;
+    {
+      absl::MutexLock lock(entries_mu_);
+      empty = (total_remaining_pulls_ == 0);
+    }
+    if (empty) {
+      Finish(absl::OkStatus());
+      return absl::OkStatus();
+    }
+    if (!TryBeginInternalOp()) {
+      return GetStatus();
+    }
+    absl::Cleanup end_op = [this]() { EndInternalOp(); };
+    LOG(INFO) << "PullSendSession::Start (uuid=" << uuid_
+              << ", src_host=" << host_plan_->host_id()
+              << ", peer=" << publish_peer_endpoint_
+              << "): " << bundles_by_controller_.size()
+              << " bundle controller(s): "
+              << FormatBundlesByController(bundles_by_controller_);
+    const auto max_publish_deadline =
+        std::chrono::steady_clock::now() +
+        absl::ToChronoMilliseconds(kMaxPullSendPublishDuration);
+    const auto effective_publish_deadline =
+        std::min({deadline_, publish_deadline_, max_publish_deadline});
+    for (const auto& [target_controller, bundle_ids] : bundles_by_controller_) {
+      if (IsDraining()) {
+        return GetStatus();
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= effective_publish_deadline) {
+        absl::Status err = absl::DeadlineExceededError(
+            "PullSendSession deadline exceeded before PublishBundles");
+        Finish(err);
+        return err;
+      }
+      const absl::Duration timeout =
+          absl::FromChrono(effective_publish_deadline - now);
+      ::tpu_sync::proto::PublishBundlesRequest pub_req;
+      pub_req.set_uuid(uuid_);
+      for (uint64_t bundle_id : bundle_ids) {
+        pub_req.add_bundle_ids(bundle_id);
+      }
+      pub_req.set_peer_endpoint(publish_peer_endpoint_);
+      absl::Status publish_status =
+          control_pipe_->client()
+              ->Call(target_controller, pub_req, timeout)
+              .status();
+      if (!publish_status.ok()) {
+        Finish(publish_status);
+        return publish_status;
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<PullChunksResponse> OnPullChunks(
+      const PullChunksRequest& request) override {
+    if (request.uuid != uuid_) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("PullSendSession uuid mismatch: expected ", uuid_,
+                       ", got ", request.uuid));
+    }
+    if (!TryBeginInternalOp()) {
+      return absl::FailedPreconditionError(
+          "PullSendSession is draining or done");
+    }
+    absl::Cleanup end_op = [this]() { EndInternalOp(); };
+
+    if (deadline_ != std::chrono::steady_clock::time_point::max() &&
+        std::chrono::steady_clock::now() >= deadline_) {
+      absl::Status err = absl::DeadlineExceededError(
+          "PullSendSession deadline exceeded on PullChunks");
+      Finish(err);
+      return err;
+    }
+
+    tsl::Future<> ready_future =
+        GetDataReadyFuture(static_cast<size_t>(request.buffer_id));
+    if (!ready_future.IsValid()) {
+      absl::Status err = absl::InternalError(
+          absl::StrCat("GetDataReadyFuture returned invalid future for "
+                       "buffer_id=",
+                       request.buffer_id));
+      Finish(err);
+      return err;
+    }
+    absl::Status ready_status = ready_future.Await();
+    if (!ready_status.ok()) {
+      Finish(ready_status);
+      return ready_status;
+    }
+    if (IsDraining()) {
+      return absl::FailedPreconditionError(
+          "PullSendSession is draining or done");
+    }
+
+    const WeightChunkBatchKey key{
+        .buffer_id = request.buffer_id,
+        .shard_id = request.shard_id,
+        .chunk_batch_id = request.chunk_batch_id,
+    };
+    size_t batch_idx = 0;
+    bool all_done = false;
+    {
+      absl::MutexLock lock(entries_mu_);
+      auto it = entries_.find(key);
+      if (it == entries_.end()) {
+        return absl::NotFoundError(absl::StrCat(
+            "No pull entry for buffer_id=", key.buffer_id,
+            ", shard_id=", key.shard_id, ", dst_host=", key.chunk_batch_id));
+      }
+      if (it->second.expected_pulls == 0) {
+        return absl::FailedPreconditionError(absl::StrCat(
+            "Expected pulls already exhausted for buffer_id=", key.buffer_id,
+            ", shard_id=", key.shard_id, ", dst_host=", key.chunk_batch_id));
+      }
+      batch_idx = it->second.batch_idx;
+      --it->second.expected_pulls;
+      if (total_remaining_pulls_ > 0) {
+        --total_remaining_pulls_;
+      }
+      all_done = (total_remaining_pulls_ == 0);
+    }
+
+    const BatchSpec& batch = batches_[batch_idx];
+    PullChunksResponse response;
+    size_t total_chunk_items = 0;
+    for (size_t op_idx = 0; op_idx < batch.ops.size(); ++op_idx) {
+      const OpRef& op = batch.ops[op_idx];
+      const std::string op_ctx = absl::StrCat(
+          "PullSendSession (uuid=", uuid_, ", tensor=", batch.tensor_index,
+          ", src_slot=", op.src_slot, ", dst_host=", batch.dst_host,
+          ", dst_slot=", batch.dst_slot, ", op[", op_idx, "])");
+      absl::Status build_status = AppendChunksForCopyDescriptor(
+          *op.desc, op.src_buf, op_ctx, response.chunks, total_chunk_items);
+      if (!build_status.ok()) {
+        Finish(build_status);
+        return build_status;
+      }
+    }
+
+    // Transfer the in-flight op lease to response.owner so Done() waits until
+    // gRPC finishes writing the zero-copy response payload on the wire.
+    std::shared_ptr<PullSendSession> self = shared_from_this();
+    std::shared_ptr<const void> buffer_owner = host_buffer_owner_;
+    std::move(end_op).Cancel();
+    response.owner = std::shared_ptr<const void>(
+        nullptr, [self = std::move(self),
+                  buffer_owner = std::move(buffer_owner)](const void*) mutable {
+          buffer_owner.reset();
+          self->EndInternalOp();
+        });
+
+    if (all_done) {
+      Finish(absl::OkStatus());
+    }
+    return response;
+  }
+
+ private:
+  const std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan_;
+  const std::vector<BatchSpec> batches_;
+  ControlPipe* const control_pipe_;
+  const BundlesByController bundles_by_controller_;
+  const std::string publish_peer_endpoint_;
+  const std::chrono::steady_clock::time_point publish_deadline_;
+  absl::flat_hash_set<uint64_t> valid_buffer_ids_;
+
+  absl::Mutex entries_mu_;
+  absl::flat_hash_map<WeightChunkBatchKey, ServeEntry> entries_
+      ABSL_GUARDED_BY(entries_mu_);
+  size_t total_remaining_pulls_ ABSL_GUARDED_BY(entries_mu_) = 0;
+};
 }  // namespace
 
 WeightSendSession::WeightSendSession(
@@ -952,4 +1253,151 @@ WeightSendSession::CreatePushSendSession(
       client, uuid, std::move(host_plan), max_concurrency, std::move(batches),
       std::move(tensor_groups), total_work_items, std::move(options));
 }
+
+absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+WeightSendSession::CreatePullSendSession(
+    uint64_t uuid,
+    std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,
+    absl::Span<const uint64_t> bundle_ids,
+    ConstHostBufferProvider host_buffer_provider,
+    WeightSendSessionOptions options) {
+  if (uuid == 0) {
+    return absl::InvalidArgumentError(
+        "PullSendSession requires a positive uuid");
+  }
+  if (!host_buffer_provider) {
+    return absl::InvalidArgumentError(
+        "PullSendSession requires a non-empty ConstHostBufferProvider");
+  }
+  if (host_plan == nullptr) {
+    return absl::InvalidArgumentError(
+        "PullSendSession requires a non-null HostTransferPlan");
+  }
+  if (host_plan->role() != ::tpu_sync::proto::PLAN_ROLE_SEND) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("PullSendSession requires PLAN_ROLE_SEND, got ",
+                     ::tpu_sync::proto::PlanRole_Name(host_plan->role())));
+  }
+  if (host_plan->host_id() < 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "PullSendSession requires host_id >= 0, got ", host_plan->host_id()));
+  }
+
+  ABSL_ASSIGN_OR_RETURN(std::vector<SelectedHostSendBundle> selected_bundles,
+                        SelectHostPlanSendBundles(*host_plan, bundle_ids));
+
+  const size_t pulls_per_batch =
+      options.expected_pull_count > 0 ? options.expected_pull_count : 1;
+
+  std::vector<PullSendSession::BatchSpec> batches;
+  absl::flat_hash_map<WeightChunkBatchKey, PullSendSession::ServeEntry> entries;
+  std::vector<uint64_t> active_bundle_ids;
+  active_bundle_ids.reserve(selected_bundles.size());
+
+  for (const SelectedHostSendBundle& bundle : selected_bundles) {
+    bool bundle_has_ops = false;
+    for (const ::tpu_sync::proto::TensorTransferPlan* tensor : bundle.tensors) {
+      const uint64_t tensor_index =
+          static_cast<uint64_t>(tensor->tensor_index());
+      for (int op_idx = 0; op_idx < tensor->ops_size(); ++op_idx) {
+        const ::tpu_sync::proto::CopyOp& op = tensor->ops(op_idx);
+        if (op.src_host() != host_plan->host_id()) {
+          continue;
+        }
+        if (op.src_local_shard_idx() < 0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "PullSendSession tensor=", tensor_index, " op[", op_idx,
+              "] src_local_shard_idx must be non-negative, got ",
+              op.src_local_shard_idx()));
+        }
+        if (op.dst_targets().empty()) {
+          return absl::InvalidArgumentError(
+              absl::StrCat("PullSendSession tensor=", tensor_index, " op[",
+                           op_idx, "] dst_targets must not be empty"));
+        }
+        ABSL_ASSIGN_OR_RETURN(
+            absl::Span<const uint8_t> src_buf,
+            host_buffer_provider(
+                tensor_index, static_cast<uint32_t>(op.src_local_shard_idx())));
+        for (int t = 0; t < op.dst_targets_size(); ++t) {
+          const ::tpu_sync::proto::DstTarget& target = op.dst_targets(t);
+          if (target.host() < 0 || target.local_shard_indices().empty() ||
+              target.local_shard_indices(0) < 0) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "PullSendSession tensor=", tensor_index, " op[", op_idx,
+                "] dst_targets[", t, "] has invalid host/local_shard_indices"));
+          }
+          const uint32_t dst_slot =
+              static_cast<uint32_t>(target.local_shard_indices(0));
+          const WeightChunkBatchKey key{
+              .buffer_id = tensor_index,
+              .shard_id = dst_slot,
+              .chunk_batch_id = static_cast<uint64_t>(target.host()),
+          };
+          auto [it, inserted] =
+              entries.emplace(key, PullSendSession::ServeEntry{
+                                       .batch_idx = batches.size(),
+                                       .expected_pulls = pulls_per_batch,
+                                   });
+          if (inserted) {
+            batches.push_back(PullSendSession::BatchSpec{
+                .tensor_index = tensor_index,
+                .dst_slot = dst_slot,
+                .dst_host = target.host(),
+            });
+          }
+          batches[it->second.batch_idx].ops.push_back(PullSendSession::OpRef{
+              .desc = &op.desc(),
+              .src_buf = src_buf,
+              .src_slot = op.src_local_shard_idx(),
+          });
+          bundle_has_ops = true;
+        }
+      }
+    }
+    if (bundle_has_ops) {
+      active_bundle_ids.push_back(bundle.bundle_id);
+    }
+  }
+
+  BundlesByController bundles_by_controller;
+  if (!options.bundle_controllers.empty() && !active_bundle_ids.empty()) {
+    if (options.control_pipe == nullptr ||
+        options.control_pipe->client() == nullptr) {
+      return absl::InvalidArgumentError(
+          "PullSendSession requires a non-null control_pipe with a client "
+          "when bundle controllers are configured");
+    }
+    if (options.publish_peer_endpoint.empty()) {
+      return absl::InvalidArgumentError(
+          "PullSendSession requires a non-empty publish_peer_endpoint when "
+          "bundle controllers are configured");
+    }
+    for (uint64_t bundle_id : active_bundle_ids) {
+      auto it = options.bundle_controllers.find(bundle_id);
+      if (it == options.bundle_controllers.end() || it->second.empty()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "PullSendSession has no bundle_controllers entry for bundle_id=",
+            bundle_id));
+      }
+      bundles_by_controller[it->second].push_back(bundle_id);
+    }
+  }
+
+  if (batches.size() > std::numeric_limits<size_t>::max() / pulls_per_batch) {
+    return absl::InvalidArgumentError(
+        "PullSendSession total expected pulls overflows size_t");
+  }
+  const size_t total_expected = batches.size() * pulls_per_batch;
+
+  ControlPipe* const control_pipe = options.control_pipe;
+  std::string publish_peer_endpoint = std::move(options.publish_peer_endpoint);
+  const std::chrono::steady_clock::time_point publish_deadline =
+      options.publish_deadline;
+  return std::make_shared<PullSendSession>(
+      uuid, std::move(host_plan), std::move(batches), std::move(entries),
+      total_expected, control_pipe, std::move(bundles_by_controller),
+      std::move(publish_peer_endpoint), publish_deadline, std::move(options));
+}
+
 }  // namespace tpu_raiden::weight_sync

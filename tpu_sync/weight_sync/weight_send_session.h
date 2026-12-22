@@ -53,6 +53,9 @@ struct WeightSendSessionOptions {
   // Optional worker concurrency cap for V2 HostTransferPlan push-send sessions
   // (0 uses the default).
   int max_concurrency = 0;
+  // Expected number of destination jobs pulling each batch for pull-send
+  // sessions (0 defaults to 1).
+  uint32_t expected_pull_count = 0;
   // Optional pull-send publishing configuration: non-owning |control_pipe|
   // (must outlive the session) whose client publishes |publish_peer_endpoint|
   // via PublishBundlesRequest in Start(). When |bundle_controllers| is
@@ -88,6 +91,19 @@ class WeightSendSession : public ::tpu_raiden::TransferSession {
       std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,
       absl::Span<const uint64_t> bundle_ids,
       absl::Span<const ::tpu_sync::proto::JobEntityProto> dst_jobs,
+      ConstHostBufferProvider host_buffer_provider,
+      WeightSendSessionOptions options = {});
+
+  // Creates a passive pull-based send session from a V2 |host_plan|
+  // (PLAN_ROLE_SEND), serving incoming PullChunks RPCs lazily from source host
+  // buffers via |host_buffer_provider|. CopyOps whose
+  // src_host != host_plan->host_id() are dropped. |bundle_ids| optionally
+  // restricts execution to a subset of bundles (empty selects all).
+  static absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>>
+  CreatePullSendSession(
+      uint64_t uuid,
+      std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,
+      absl::Span<const uint64_t> bundle_ids,
       ConstHostBufferProvider host_buffer_provider,
       WeightSendSessionOptions options = {});
 

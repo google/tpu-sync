@@ -37,13 +37,19 @@
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/statusor.h"  // IWYU pragma: keep
+#include "tpu_sync/common/control_pipe/control_dispatcher.h"
+#include "tpu_sync/common/control_pipe/control_pipe.h"
+#include "tpu_sync/common/control_pipe/control_pipe_server.h"
+#include "tpu_sync/common/control_pipe/control_pipe_types.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/transport/transfer_session.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_client.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_service.h"
 #include "tpu_sync/weight_sync/lib/grpc_transport_types.h"
+#include "tpu_sync/weight_sync/weight_bundle_registry.h"
 #include "tpu_sync/weight_sync/weight_receive_session.h"
+#include "tpu_sync/weight_sync/weight_transfer_rpc_traits.h"
 
 namespace tpu_raiden::weight_sync {
 namespace {
@@ -1174,6 +1180,319 @@ TEST(WeightSendSessionTest,
   }
 
   server.Stop();
+}
+
+TEST(WeightSendSessionTest,
+     PullSendSessionPublishesAndServesMultiReplicaPairedPullReceive) {
+  constexpr uint64_t kUuid = 6001;
+  constexpr int32_t kSrcHost = 1;
+  constexpr int32_t kDstHost = 2;
+
+  WeightBundleRegistry registry;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> control_pipe,
+                       CreateGrpcControlPipe());
+  control_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::PublishBundlesRequest>(
+          [&](const ControlContext&,
+              const ::tpu_sync::proto::PublishBundlesRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::PublishBundlesResponse> {
+            ABSL_RETURN_IF_ERROR(registry.PublishBundles(
+                req.uuid(), req.bundle_ids(), req.peer_endpoint()));
+            return ::tpu_sync::proto::PublishBundlesResponse{};
+          });
+  control_pipe->server()
+      ->dispatcher()
+      .RegisterHandler<::tpu_sync::proto::GetAvailablePeersRequest>(
+          [&](const ControlContext&,
+              const ::tpu_sync::proto::GetAvailablePeersRequest& req)
+              -> absl::StatusOr<::tpu_sync::proto::GetAvailablePeersResponse> {
+            ABSL_ASSIGN_OR_RETURN(
+                std::vector<std::string> peers,
+                registry.GetAvailablePeers(req.uuid(), req.bundle_id()));
+            ::tpu_sync::proto::GetAvailablePeersResponse resp;
+            for (const std::string& peer : peers) {
+              resp.add_peer_endpoints(peer);
+            }
+            return resp;
+          });
+  TF_ASSERT_OK_AND_ASSIGN(int control_port, control_pipe->server()->Start(0));
+  const std::string controller_addr = absl::StrCat("127.0.0.1:", control_port);
+
+  TestSendTransportRouter src_router;
+  GrpcTransportServer src_server(&src_router);
+  ASSERT_THAT(src_server.Start(0), IsOkAndHolds(Gt(0)));
+
+  // Source tensor 0: 8 bytes laid out as 2 rows of 4 bytes; strided gather
+  // takes bytes [0,1] and [4,5] -> dst [0..3].
+  // Also include a remote op (src_host=0) that PullSendSession must drop.
+  std::vector<uint8_t> src_t0 = {10, 11, 99, 99, 20, 21, 99, 99};
+  auto send_plan = std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+  send_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  send_plan->set_host_id(kSrcHost);
+  {
+    auto* t0 = send_plan->add_tensors();
+    t0->set_tensor_index(0);
+    auto* local_op = t0->add_ops();
+    local_op->set_src_host(kSrcHost);
+    local_op->set_src_local_shard_idx(0);
+    auto* dt = local_op->add_dst_targets();
+    dt->set_host(kDstHost);
+    dt->add_local_shard_indices(0);
+    dt->add_local_shard_indices(1);
+    auto* desc = local_op->mutable_desc();
+    desc->set_src_byte_offset(0);
+    desc->set_dst_byte_offset(0);
+    desc->set_run_bytes(2);
+    auto* loop = desc->add_loops();
+    loop->set_count(2);
+    loop->set_src_stride_bytes(4);
+    loop->set_dst_stride_bytes(2);
+
+    auto* remote_op = t0->add_ops();
+    remote_op->set_src_host(0);  // Must be ignored by src_host=1.
+    remote_op->set_src_local_shard_idx(99);
+    auto* rdt = remote_op->add_dst_targets();
+    rdt->set_host(kDstHost);
+    rdt->add_local_shard_indices(0);
+    remote_op->mutable_desc()->set_run_bytes(4);
+  }
+  {
+    auto* b10 = send_plan->add_bundles();
+    b10->set_bundle_id(10);
+    b10->add_tensor_indices(0);
+  }
+
+  auto [ready_promise, ready_future] = tsl::MakePromise<>();
+  WeightSendSessionOptions send_opts;
+  send_opts.expected_pull_count = 2;  // Two destination replicas.
+  send_opts.control_pipe = control_pipe.get();
+  send_opts.bundle_controllers = {{10, controller_addr}};
+  send_opts.publish_peer_endpoint = src_server.address();
+  send_opts.data_ready_future_provider =
+      [ready_future = ready_future](size_t /*major_dim*/) {
+        return ready_future;
+      };
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> send_session,
+      WeightSendSession::CreatePullSendSession(
+          kUuid, send_plan, /*bundle_ids=*/{},
+          [&](uint64_t buffer_id,
+              uint32_t shard_id) -> absl::StatusOr<absl::Span<const uint8_t>> {
+            if (buffer_id == 0 && shard_id == 0) {
+              return absl::MakeConstSpan(src_t0);
+            }
+            return absl::FailedPreconditionError("unexpected buffer lookup");
+          },
+          std::move(send_opts)));
+  src_router.RegisterSession(kUuid, send_session);
+  ASSERT_THAT(send_session->Start(), IsOk());
+
+  // Verify PublishBundlesRequest registered bundle 10.
+  EXPECT_THAT(registry.GetAvailablePeers(kUuid, /*bundle_id=*/10),
+              IsOkAndHolds(ElementsAre(src_server.address())));
+
+  // Build matching RECV plan for kDstHost.
+  ::tpu_sync::proto::HostTransferPlan recv_plan;
+  recv_plan.set_role(::tpu_sync::proto::PLAN_ROLE_RECV);
+  recv_plan.set_host_id(kDstHost);
+  {
+    auto* t0 = recv_plan.add_tensors();
+    t0->set_tensor_index(0);
+    auto* op = t0->add_ops();
+    op->set_src_host(kSrcHost);
+    op->set_src_local_shard_idx(0);
+    auto* dt = op->add_dst_targets();
+    dt->set_host(kDstHost);
+    dt->add_local_shard_indices(0);
+    dt->add_local_shard_indices(1);
+    op->mutable_desc()->set_run_bytes(4);
+  }
+  {
+    auto* b10 = recv_plan.add_bundles();
+    b10->set_bundle_id(10);
+    b10->add_tensor_indices(0);
+  }
+
+  // Replica 0 pulls while D2H is still pending; resolving ready_promise
+  // unblocks it, but PullSendSession remains active until replica 1 pulls.
+  GrpcTransportClient client;
+  std::vector<uint8_t> r0_slot0(4, 0);
+  std::vector<uint8_t> r0_slot1(4, 0);
+  WeightReceiveSessionOptions recv0_opts;
+  recv0_opts.control_pipe = control_pipe.get();
+  recv0_opts.bundle_controllers = {{10, controller_addr}};
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> recv0,
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, kUuid, recv_plan, /*bundle_ids=*/{},
+          [&](uint64_t buffer_id,
+              uint32_t shard_id) -> absl::StatusOr<absl::Span<uint8_t>> {
+            if (buffer_id == 0 && shard_id == 0)
+              return absl::MakeSpan(r0_slot0);
+            if (buffer_id == 0 && shard_id == 1)
+              return absl::MakeSpan(r0_slot1);
+            return absl::NotFoundError("unknown");
+          },
+          std::move(recv0_opts)));
+  ASSERT_THAT(recv0->Start(), IsOk());
+
+  // Release D2H readiness; replica 0 completes while send_session still waits
+  // for replica 1.
+  ready_promise.Set(absl::OkStatus());
+  EXPECT_THAT(recv0->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(r0_slot0, ElementsAre(10, 11, 20, 21));
+  EXPECT_THAT(r0_slot1, ElementsAre(10, 11, 20, 21));
+  EXPECT_FALSE(send_session->GetDoneFuture().IsReady());
+
+  // Replica 1 pulls and completes PullSendSession.
+  std::vector<uint8_t> r1_slot0(4, 0);
+  std::vector<uint8_t> r1_slot1(4, 0);
+  WeightReceiveSessionOptions recv1_opts;
+  recv1_opts.control_pipe = control_pipe.get();
+  recv1_opts.bundle_controllers = {{10, controller_addr}};
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> recv1,
+      WeightReceiveSession::CreatePullReceiveSession(
+          &client, kUuid, recv_plan, /*bundle_ids=*/{},
+          [&](uint64_t buffer_id,
+              uint32_t shard_id) -> absl::StatusOr<absl::Span<uint8_t>> {
+            if (buffer_id == 0 && shard_id == 0)
+              return absl::MakeSpan(r1_slot0);
+            if (buffer_id == 0 && shard_id == 1)
+              return absl::MakeSpan(r1_slot1);
+            return absl::NotFoundError("unknown");
+          },
+          std::move(recv1_opts)));
+  ASSERT_THAT(recv1->Start(), IsOk());
+  EXPECT_THAT(recv1->GetDoneFuture().Await(), IsOk());
+  EXPECT_THAT(r1_slot0, ElementsAre(10, 11, 20, 21));
+  EXPECT_THAT(r1_slot1, ElementsAre(10, 11, 20, 21));
+  EXPECT_THAT(send_session->GetDoneFuture().Await(), IsOk());
+
+  control_pipe->server()->Stop();
+  src_server.Stop();
+}
+
+TEST(WeightSendSessionTest, PullSendSessionValidationAndEdgeCases) {
+  std::vector<uint8_t> src0 = {1, 2, 3, 4};
+  auto provider = [&](uint64_t,
+                      uint32_t) -> absl::StatusOr<absl::Span<const uint8_t>> {
+    return absl::MakeConstSpan(src0);
+  };
+  auto plan = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_SEND,
+                                   /*tensor_index=*/0, /*run_bytes=*/4,
+                                   /*bundle_id=*/10);
+
+  EXPECT_THAT(
+      WeightSendSession::CreatePullSendSession(
+          /*uuid=*/0, plan, {}, provider),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("positive uuid")));
+  EXPECT_THAT(WeightSendSession::CreatePullSendSession(
+                  6100, plan, {}, /*host_buffer_provider=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("ConstHostBufferProvider")));
+  EXPECT_THAT(WeightSendSession::CreatePullSendSession(
+                  6100, /*host_plan=*/nullptr, {}, provider),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("HostTransferPlan")));
+
+  auto recv_role = MakeSingleTensorPlan(::tpu_sync::proto::PLAN_ROLE_RECV);
+  EXPECT_THAT(
+      WeightSendSession::CreatePullSendSession(6100, recv_role, {}, provider),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("PLAN_ROLE_SEND")));
+
+  {
+    WeightSendSessionOptions opts;
+    opts.bundle_controllers = {{10, "127.0.0.1:1234"}};
+    opts.publish_peer_endpoint = "127.0.0.1:5678";
+    EXPECT_THAT(WeightSendSession::CreatePullSendSession(
+                    6100, plan, {}, provider, std::move(opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("control_pipe")));
+  }
+  {
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<ControlPipe> control_pipe,
+                         CreateGrpcControlPipe());
+    WeightSendSessionOptions opts;
+    opts.control_pipe = control_pipe.get();
+    opts.bundle_controllers = {{10, "127.0.0.1:1234"}};
+    EXPECT_THAT(WeightSendSession::CreatePullSendSession(
+                    6100, plan, {}, provider, std::move(opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("publish_peer_endpoint")));
+
+    WeightSendSessionOptions missing_bundle_opts;
+    missing_bundle_opts.control_pipe = control_pipe.get();
+    missing_bundle_opts.bundle_controllers = {{99, "127.0.0.1:1234"}};
+    missing_bundle_opts.publish_peer_endpoint = "127.0.0.1:5678";
+    EXPECT_THAT(WeightSendSession::CreatePullSendSession(
+                    6100, plan, {}, provider, std::move(missing_bundle_opts)),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("bundle_id=10")));
+  }
+
+  // Unknown buffer_id returns NotFound without invoking
+  // data_ready_future_provider.
+  bool provider_called_for_unknown = false;
+  WeightSendSessionOptions opts;
+  opts.data_ready_future_provider = [&](size_t major_dim) {
+    if (major_dim != 0) {
+      provider_called_for_unknown = true;
+    }
+    return tsl::Future<>(absl::OkStatus());
+  };
+  TF_ASSERT_OK_AND_ASSIGN(std::shared_ptr<::tpu_raiden::TransferSession> session,
+                       WeightSendSession::CreatePullSendSession(
+                           6101, plan, {}, provider, std::move(opts)));
+  ASSERT_THAT(session->Start(), IsOk());
+  auto pull_session = std::dynamic_pointer_cast<WeightSendSession>(session);
+  ASSERT_NE(pull_session, nullptr);
+  EXPECT_THAT(
+      pull_session->OnPullChunks(PullChunksRequest{
+          .uuid = 6101, .buffer_id = 999, .shard_id = 0, .chunk_batch_id = 0}),
+      StatusIs(absl::StatusCode::kNotFound));
+  EXPECT_FALSE(provider_called_for_unknown);
+  session->Finish(absl::OkStatus());
+  EXPECT_THAT(session->GetDoneFuture().Await(), IsOk());
+
+  // Empty / remote-only plan completes immediately on Start().
+  auto remote_only_plan =
+      std::make_shared<::tpu_sync::proto::HostTransferPlan>();
+  remote_only_plan->set_role(::tpu_sync::proto::PLAN_ROLE_SEND);
+  remote_only_plan->set_host_id(0);
+  auto* op = remote_only_plan->add_tensors()->add_ops();
+  op->set_src_host(1);
+  op->set_src_local_shard_idx(0);
+  auto* dt = op->add_dst_targets();
+  dt->set_host(0);
+  dt->add_local_shard_indices(0);
+  op->mutable_desc()->set_run_bytes(4);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<::tpu_raiden::TransferSession> empty_session,
+      WeightSendSession::CreatePullSendSession(
+          6102, remote_only_plan, {}, [](uint64_t, uint32_t) {
+            return absl::FailedPreconditionError("must not read remote shard");
+          }));
+  ASSERT_THAT(empty_session->Start(), IsOk());
+  EXPECT_THAT(empty_session->GetDoneFuture().Await(), IsOk());
+
+  // Destroying an unfinished PullSendSession resolves GetDoneFuture() with
+  // CancelledError rather than leaving the promise unset.
+  tsl::Future<> abandoned_done;
+  {
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::shared_ptr<::tpu_raiden::TransferSession> abandoned_session,
+        WeightSendSession::CreatePullSendSession(6103, plan, {}, provider));
+    ASSERT_THAT(abandoned_session->Start(), IsOk());
+    abandoned_done = abandoned_session->GetDoneFuture();
+    EXPECT_FALSE(abandoned_done.IsReady());
+  }
+  EXPECT_THAT(abandoned_done.Await(),
+              StatusIs(absl::StatusCode::kCancelled,
+                       HasSubstr("PullSendSession destroyed")));
 }
 
 }  // namespace

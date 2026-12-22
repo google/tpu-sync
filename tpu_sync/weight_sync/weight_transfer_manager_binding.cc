@@ -32,6 +32,7 @@
 #include <nanobind/stl/unique_ptr.h>  // IWYU pragma: keep
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/control_pipe/control_pipe_types.h"
+#include "tpu_sync/platform/grpc_credential_factory.h"
 #include "tpu_sync/proto/transfer_plan.pb.h"
 #include "tpu_sync/proto/weight_transfer_service.pb.h"
 #include "tpu_sync/weight_sync/job_entity.h"
@@ -65,12 +66,38 @@ absl::StatusOr<absl::Duration> ParseTimeout(double timeout_s) {
   return absl::Seconds(timeout_s);
 }
 
+constexpr const char* kGrpcCredentialFactoryCapsuleName =
+    "tpu_raiden.GrpcCredentialFactory";
+
+std::shared_ptr<GrpcCredentialFactory> ParseCredentialFactory(
+    nb::handle credential_factory_obj) {
+  if (credential_factory_obj.is_none()) {
+    return nullptr;
+  }
+  if (!PyCapsule_IsValid(credential_factory_obj.ptr(),
+                         kGrpcCredentialFactoryCapsuleName)) {
+    throw nb::type_error(
+        "credential_factory must be None or a PyCapsule named "
+        "'tpu_raiden.GrpcCredentialFactory'");
+  }
+  auto* factory_ptr =
+      static_cast<std::shared_ptr<GrpcCredentialFactory>*>(PyCapsule_GetPointer(
+          credential_factory_obj.ptr(), kGrpcCredentialFactoryCapsuleName));
+  if (factory_ptr == nullptr || *factory_ptr == nullptr) {
+    throw nb::value_error(
+        "credential_factory capsule contains a null GrpcCredentialFactory");
+  }
+  return *factory_ptr;
+}
+
 absl::StatusOr<WeightTransferManager::Options> BuildOptions(
     int control_port, const std::optional<std::string>& control_backend,
-    std::string control_host) {
+    std::string control_host,
+    std::shared_ptr<GrpcCredentialFactory> credential_factory) {
   WeightTransferManager::Options options;
   options.control_host = std::move(control_host);
   options.control_port = control_port;
+  options.credential_factory = std::move(credential_factory);
   if (control_backend.has_value()) {
     std::optional<ControlPipeBackendType> backend =
         ParseControlPipeBackendType(*control_backend);
@@ -189,15 +216,20 @@ NB_MODULE(_weight_transfer_manager, m) {
   nb::class_<WeightTransferManager>(m, "WeightTransferManager")
       .def(nb::new_([](int control_port,
                        std::optional<std::string> control_backend,
-                       std::string control_host) {
+                       std::string control_host,
+                       nb::object credential_factory) {
+             std::shared_ptr<GrpcCredentialFactory> parsed_credentials =
+                 ParseCredentialFactory(credential_factory);
              WeightTransferManager::Options options = ValueOrThrow(BuildOptions(
-                 control_port, control_backend, std::move(control_host)));
+                 control_port, control_backend, std::move(control_host),
+                 std::move(parsed_credentials)));
              nb::gil_scoped_release release;
              return ValueOrThrow(
                  WeightTransferManager::Create(std::move(options)));
            }),
            nb::arg("control_port") = 0, nb::arg("control_backend") = nb::none(),
-           nb::arg("control_host") = "127.0.0.1")
+           nb::arg("control_host") = "127.0.0.1",
+           nb::arg("credential_factory") = nb::none())
       .def(
           "start",
           [](WeightTransferManager& self) {

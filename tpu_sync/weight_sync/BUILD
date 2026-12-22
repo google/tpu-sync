@@ -995,6 +995,7 @@ nanobind_extension(
         ":job_entity",
         ":weight_transfer_manager",
         "//tpu_sync/common/control_pipe:control_pipe_types",
+        "//tpu_sync/platform:grpc_credential_factory",
         "//tpu_sync/proto:transfer_plan_cc_proto",
         "//tpu_sync/proto:weight_transfer_service_cc_proto",
         "@com_google_absl//absl/status",

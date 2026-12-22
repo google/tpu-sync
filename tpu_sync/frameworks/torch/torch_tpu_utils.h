@@ -41,13 +41,23 @@ struct UnpackedTensor {
   size_t logical_physical_size = 0;
 };
 
-// How UnpackTorchTensor treats a tensor whose shape folds two or more leading
-// dimensions of its base storage buffer into its first dimension, such as
-// `x.reshape(E * F, D).clone()`, which torch_tpu backs with x's [E, F, D]
-// buffer. The unpacked buffer keeps the base buffer's shape, so consumers that
-// address it in units of its leading dimension must reject such tensors.
+// How UnpackTorchTensor treats a tensor whose leading dimension differs from
+// its base storage buffer's (outside of rank-1 raw byte storage), such as a
+// folded view (`x.reshape(E * F, D).clone()`, which torch_tpu backs with x's
+// [E, F, D] buffer) or a rank-2 byte-row view. Consumers that address the
+// unpacked buffer in units of the base buffer's leading dimension must reject
+// such tensors.
 enum class FoldedViews {
   kReject,
+  // Accepts a rank-2 view with any other leading dimension as rows of bytes
+  // (e.g. [B * 8, n] over a [B * 25, 128, 8, 128] KV cache, keeping each
+  // page's leading bytes), if the device keeps the base buffer's dimension-0
+  // slices contiguous and unpadded: view row r is device bytes
+  // [r * row_bytes, (r + 1) * row_bytes) of the buffer, in device order, not
+  // the view's element order. Used by KVCacheManager, which addresses buffers
+  // by `logical_slice_byte_size` and copies bytes as they are. Higher-rank
+  // folded views (e.g. [2, 8, 8, 128] viewed as [16, 8, 128]) remain rejected.
+  kAcceptRank2ByteRows,
   // Accepts the tensor if its base buffer keeps every element at the device
   // byte offset where a buffer of the tensor's shape would, which suffices for
   // consumers that copy whole buffers.

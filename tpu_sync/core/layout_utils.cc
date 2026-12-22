@@ -162,4 +162,79 @@ absl::Status CheckFoldedDeviceLayout(const xla::Shape& buffer_shape,
   return absl::OkStatus();
 }
 
+absl::Status CheckContiguousLeadingSlicesDeviceLayout(
+    const xla::Shape& buffer_shape) {
+  const absl::Span<const int64_t> dims = buffer_shape.dimensions();
+  if (dims.size() < 2) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "the buffer of shape ", DimsToString(dims), " has fewer than 2 dims"));
+  }
+  if (!buffer_shape.has_layout()) {
+    return absl::InvalidArgumentError("the buffer has no device layout");
+  }
+  const xla::Layout& layout = buffer_shape.layout();
+  if (layout.minor_to_major().size() != dims.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("device layout ", layout.ToString(), " does not lay out ",
+                     DimsToString(dims)));
+  }
+  if (layout.minor_to_major().back() != 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("device layout ", layout.ToString(),
+                     " does not keep dimension 0 major"));
+  }
+  if (!layout.split_configs().empty()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("device layout ", layout.ToString(),
+                     " splits the buffer across memories"));
+  }
+  if (layout.dynamic_shape_metadata_prefix_bytes() != 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("device layout ", layout.ToString(),
+                     " carries a dynamic shape metadata prefix"));
+  }
+  if (layout.has_physical_shape()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("device layout ", layout.ToString(),
+                     " uses a separate physical shape"));
+  }
+  const absl::Span<const xla::Tile> tiles = layout.tiles();
+  if (tiles.empty()) {
+    return absl::OkStatus();
+  }
+  for (const xla::Tile& t : tiles) {
+    if (t.dimensions().empty()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "device layout ", layout.ToString(), " has an empty tile"));
+    }
+    for (const int64_t tile_dim : t.dimensions()) {
+      if (tile_dim <= 0) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("device layout ", layout.ToString(),
+                         " has a tile dimension without a fixed size"));
+      }
+    }
+  }
+  // The first tile covers the minor-most dimensions. One that reaches
+  // dimension 0 with more than one index interleaves the slices.
+  const absl::Span<const int64_t> tile = tiles[0].dimensions();
+  if (tile.size() > dims.size() ||
+      (tile.size() == dims.size() && tile[0] != 1)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("device layout ", layout.ToString(),
+                     " has tiles spanning several indices of dimension 0, "
+                     "which interleave its slices"));
+  }
+  // Later tiles subdivide the first; one with more dimensions reaches into the
+  // grid of tiles.
+  for (const xla::Tile& later : tiles.subspan(1)) {
+    if (later.dimensions().size() > tile.size()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("device layout ", layout.ToString(),
+                       " interleaves elements of different tiles"));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace tpu_raiden

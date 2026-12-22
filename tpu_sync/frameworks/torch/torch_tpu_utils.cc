@@ -118,36 +118,44 @@ UnpackedTensor UnpackTorchTensor(const at::Tensor& tensor,
 
   // The base buffer is the storage and may carry different logical dimensions
   // than the tensor's view. Raw transfer slices it by the tensor's logical
-  // major (block) dimension while DMAing the base storage buffer. Accept either
-  // a matching base major dimension, vLLM's raw rank-1 byte storage exposed
-  // as a full rank-2 block-major view: (num_blocks, bytes_per_block), or, where
-  // `folded_views` allows it, a view that folds the buffer's leading dimensions
-  // into its own. The last includes clones: torch_tpu backs
-  // `x.reshape(E * F, D).clone()` with x's [E, F, D] buffer.
+  // major (block) dimension while DMAing the base storage buffer. Accept a
+  // matching base major dimension, vLLM's raw rank-1 byte storage exposed as a
+  // full rank-2 block-major view (num_blocks, bytes_per_block), a rank-2 view
+  // of byte rows of any other leading dimension when `folded_views ==
+  // FoldedViews::kAcceptRank2ByteRows` and the device keeps the buffer's
+  // dimension-0 slices contiguous and unpadded (view row r is then device
+  // bytes [r * row_bytes, (r + 1) * row_bytes) of the buffer), or, where
+  // `folded_views == FoldedViews::kAcceptIfLayoutMatches`, a view that folds
+  // the buffer's leading dimensions into its own. The last includes clones:
+  // torch_tpu backs `x.reshape(E * F, D).clone()` with x's [E, F, D] buffer.
   const absl::Span<const int64_t> base_dims = base_ref.dimensions();
   if (base_dims.empty()) {
     throw std::invalid_argument("Tensor base storage buffer has no dimensions");
   }
   std::vector<int64_t> tensor_dims = TensorDimensions(tensor);
-  const bool base_major_matches = base_dims[0] == tensor.size(0);
+  const int64_t base_major = base_dims[0];
+  const bool base_major_matches = base_major == tensor.size(0);
   const bool is_rank1_raw_storage_block_view =
       base_dims.size() == 1 && tensor.dim() == 2;
-  const bool folds_leading_dims = !base_major_matches &&
-                                  !is_rank1_raw_storage_block_view &&
-                                  FoldsLeadingDims(base_dims, tensor_dims);
-  if (folds_leading_dims && folded_views == FoldedViews::kReject) {
+  const bool is_rank2_byte_row_view =
+      folded_views == FoldedViews::kAcceptRank2ByteRows &&
+      !base_major_matches && base_dims.size() >= 2 && tensor.dim() == 2;
+  const bool folds_leading_dims =
+      !base_major_matches && !is_rank1_raw_storage_block_view &&
+      !is_rank2_byte_row_view && FoldsLeadingDims(base_dims, tensor_dims);
+  if (folds_leading_dims &&
+      folded_views != FoldedViews::kAcceptIfLayoutMatches) {
     throw std::invalid_argument(absl::StrCat(
         "Tensor's leading (block) dimension does not match its base storage "
         "buffer: the tensor's shape ",
         DimsToString(tensor_dims), " folds leading dimensions of the buffer's ",
         DimsToString(base_dims),
-        ". Raw transfer and KVCacheManager address the buffer in units of its "
-        "own leading dimension, so they reject such tensors; "
-        "WeightSynchronizer accepts them if the buffer's device layout "
-        "matches."));
+        ". Raw transfer rejects folded views, and KVCacheManager rejects "
+        "higher-rank folded views; WeightSynchronizer accepts them if the "
+        "buffer's device layout matches."));
   }
   if (!base_major_matches && !is_rank1_raw_storage_block_view &&
-      !folds_leading_dims) {
+      !is_rank2_byte_row_view && !folds_leading_dims) {
     throw std::invalid_argument(absl::StrCat(
         "Tensor's leading (block) dimension does not match its base storage "
         "buffer; raw transfer requires a layout-preserving full view of the "
@@ -169,6 +177,12 @@ UnpackedTensor UnpackTorchTensor(const at::Tensor& tensor,
   const size_t logical_physical_size = static_cast<size_t>(tensor.nbytes());
   const size_t logical_slice_byte_size =
       logical_physical_size / static_cast<size_t>(tensor.size(0));
+  if (is_rank2_byte_row_view && logical_slice_byte_size == 0) {
+    throw std::invalid_argument(absl::StrCat(
+        "Tensor of shape ", DimsToString(tensor_dims),
+        " cannot read its base storage buffer as byte rows because each row "
+        "has 0 bytes."));
+  }
 
   // Materialize deferred tensor so AwaitBuffer() won't hang. No-op if already
   // materialized. This should never return a separate buffer otherwise
@@ -182,6 +196,38 @@ UnpackedTensor UnpackTorchTensor(const at::Tensor& tensor,
   if (!status_or_buf.ok()) {
     throw std::runtime_error(absl::StrCat(
         "Failed to fetch PjRtBuffer from TPU reference: ", status_or_buf.status().message()));
+  }
+  if (is_rank2_byte_row_view) {
+    // Byte row r is device bytes [r * row_bytes, (r + 1) * row_bytes) of the
+    // buffer. Each dimension-0 slice stays at its contiguous byte range (so
+    // leading bytes of each page or slice group stay intact in device order)
+    // only if the device keeps the slices contiguous and unpadded. Inside a
+    // slice the bytes keep the device's order, not the view's element order.
+    const xla::PjRtBuffer& buffer = *status_or_buf.value();
+    absl::Status status =
+        CheckContiguousLeadingSlicesDeviceLayout(buffer.on_device_shape());
+    if (status.ok()) {
+      absl::StatusOr<size_t> device_size = buffer.GetOnDeviceSizeInBytes();
+      if (!device_size.ok()) {
+        throw std::runtime_error(
+            absl::StrCat("Failed to get the on-device size of the base "
+                         "storage buffer: ",
+                         device_size.status().message()));
+      }
+      if (*device_size != logical_physical_size) {
+        status = absl::InvalidArgumentError(
+            absl::StrCat("it occupies ", *device_size, " device bytes for ",
+                         logical_physical_size, " bytes of elements"));
+      }
+    }
+    if (!status.ok()) {
+      throw std::invalid_argument(absl::StrCat(
+          "Tensor of shape ", DimsToString(tensor_dims),
+          " reads its base storage buffer of shape ", DimsToString(base_dims),
+          " as byte rows, which requires a device layout that keeps the "
+          "buffer's dimension-0 slices contiguous and unpadded, but ",
+          status.message()));
+    }
   }
   if (folds_leading_dims) {
     if (absl::Status status =

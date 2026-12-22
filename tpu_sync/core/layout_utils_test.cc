@@ -210,5 +210,115 @@ TEST(CheckFoldedDeviceLayoutTest, RejectsTilesInterleavingTheTileGrid) {
                HasSubstr("interleaves elements of different tiles")));
 }
 
+TEST(CheckContiguousLeadingSlicesDeviceLayoutTest, AcceptsTilesInsideSlices) {
+  // TPU tiles the two minor dimensions of rank-3+ KV caches; each block stays
+  // contiguous.
+  ABSL_EXPECT_OK(CheckContiguousLeadingSlicesDeviceLayout(
+      ParseShape("f32[4,8,256]{2,1,0:T(8,128)}")));
+  ABSL_EXPECT_OK(CheckContiguousLeadingSlicesDeviceLayout(
+      ParseShape("f32[4,8,256]{1,2,0:T(8,128)}")));
+  ABSL_EXPECT_OK(CheckContiguousLeadingSlicesDeviceLayout(
+      ParseShape("bf16[100,128,8,128]{3,2,1,0:T(16,128)(2,1)}")));
+  ABSL_EXPECT_OK(
+      CheckContiguousLeadingSlicesDeviceLayout(ParseShape("f32[4,2048]{1,0}")));
+  ABSL_EXPECT_OK(CheckContiguousLeadingSlicesDeviceLayout(
+      ParseShape("f32[4,2048]{1,0:T(128)}")));
+  ABSL_EXPECT_OK(CheckContiguousLeadingSlicesDeviceLayout(
+      ParseShape("f32[4,2048]{1,0:T(1,128)}")));
+}
+
+TEST(CheckContiguousLeadingSlicesDeviceLayoutTest,
+     RejectsTilesSpanningSeveralSlices) {
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(
+                  ParseShape("f32[4,2048]{1,0:T(8,128)}")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("interleave its slices")));
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(
+                  ParseShape("bf16[8,2048]{1,0:T(8,128)(2,1)}")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("interleave its slices")));
+}
+
+TEST(CheckContiguousLeadingSlicesDeviceLayoutTest,
+     RejectsTilesReachingTheGrid) {
+  const xla::Layout layout({2, 1, 0},
+                           {xla::Tile({8, 128}), xla::Tile({2, 8, 128})});
+  xla::Shape buffer = xla::ShapeUtil::MakeShape(xla::F32, {4, 8, 256});
+  *buffer.mutable_layout() = layout;
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(buffer),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("interleaves elements of different tiles")));
+}
+
+TEST(CheckContiguousLeadingSlicesDeviceLayoutTest,
+     RejectsTilesWithoutFixedSizes) {
+  xla::Shape combined = xla::ShapeUtil::MakeShape(xla::F32, {4, 1, 1, 128});
+  *combined.mutable_layout() = xla::Layout(
+      {3, 2, 1, 0},
+      {xla::Tile({1, xla::Tile::kCombineDimension, xla::Tile::kCombineDimension,
+                  128}),
+       xla::Tile({2, 1, 1, 128})});
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(combined),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a tile dimension without a fixed size")));
+
+  xla::Shape matched = xla::ShapeUtil::MakeShape(xla::F32, {4, 8, 256});
+  *matched.mutable_layout() =
+      xla::Layout({2, 1, 0}, {xla::Tile({xla::Tile::kMatchDimension, 128})});
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(matched),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a tile dimension without a fixed size")));
+
+  xla::Shape empty_tile = xla::ShapeUtil::MakeShape(xla::F32, {4, 8, 256});
+  *empty_tile.mutable_layout() = xla::Layout({2, 1, 0}, {xla::Tile()});
+  EXPECT_THAT(
+      CheckContiguousLeadingSlicesDeviceLayout(empty_tile),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("empty tile")));
+}
+
+TEST(CheckContiguousLeadingSlicesDeviceLayoutTest,
+     RejectsNonContiguousLayoutFeatures) {
+  xla::Shape split = ParseShape("f32[4,8,256]{2,1,0:T(8,128)}");
+  split.mutable_layout()->add_split_configs(xla::SplitConfig(1, {4}));
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(split),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("splits the buffer across memories")));
+
+  xla::Shape prefixed = ParseShape("f32[4,8,256]{2,1,0:T(8,128)}");
+  prefixed.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(16);
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(prefixed),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dynamic shape metadata prefix")));
+
+  xla::Shape physical = ParseShape("f32[4,256]{1,0}");
+  *physical.mutable_layout()->mutable_physical_shape() =
+      xla::ShapeUtil::MakeShape(xla::F32, {4, 256});
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(physical),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("separate physical shape")));
+}
+
+TEST(CheckContiguousLeadingSlicesDeviceLayoutTest, RejectsOtherRanksAndOrders) {
+  EXPECT_THAT(
+      CheckContiguousLeadingSlicesDeviceLayout(ParseShape("f32[256]{0}")),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("fewer than 2 dims")));
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(
+                  ParseShape("f32[4,8,256]{2,0,1:T(8,128)}")),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not keep dimension 0 major")));
+  xla::Shape wrong_rank_layout =
+      xla::ShapeUtil::MakeShape(xla::F32, {4, 8, 256});
+  *wrong_rank_layout.mutable_layout() = xla::Layout({1, 0});
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(wrong_rank_layout),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not lay out [4, 8, 256]")));
+  xla::Shape buffer = ParseShape("f32[4,256]{1,0}");
+  buffer.clear_layout();
+  EXPECT_THAT(CheckContiguousLeadingSlicesDeviceLayout(buffer),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("no device layout")));
+}
+
 }  // namespace
 }  // namespace tpu_raiden

@@ -45,6 +45,16 @@ absl::Status CheckFoldedDeviceLayout(const xla::Shape& buffer_shape,
                                      absl::Span<const int64_t> folded_dims,
                                      const xla::Layout& folded_layout);
 
+// Returns OK if a buffer of shape `buffer_shape` (rank 2 or more) keeps each
+// slice along dimension 0 contiguous on the device, slice after slice: the
+// layout puts dimension 0 outermost, and no tile spans more than one index of
+// it (TPU's 2D tiles do on a rank-2 buffer, not on rank-3 and up). Elements
+// inside a slice may be tiled. Padding is not checked here: compare the
+// buffer's on-device size with its logical size. `buffer_shape` must carry the
+// buffer's device layout. Otherwise returns an InvalidArgumentError.
+absl::Status CheckContiguousLeadingSlicesDeviceLayout(
+    const xla::Shape& buffer_shape);
+
 }  // namespace tpu_raiden
 
 #endif  // THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_CORE_LAYOUT_UTILS_H_

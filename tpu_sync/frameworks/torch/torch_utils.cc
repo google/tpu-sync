@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "ATen/core/TensorBody.h"
+#include "xla/shape.h"
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/frameworks/torch/torch_tpu_utils.h"
 
@@ -46,6 +47,11 @@ UnpackedTensors UnpackTorchTensors(
   size_t num_shards = device_tensors[0].size();
   out.buffers.reserve(num_layers);
   bool logical_metadata_mismatch = false;
+  bool missing_logical_metadata = false;
+  // Whether some tensor reads its base buffer as rows of another leading
+  // dimension (FoldedViews::kAcceptRank2ByteRows), so only its logical
+  // metadata gives the row size.
+  bool byte_rows = false;
 
   for (size_t l = 0; l < num_layers; ++l) {
     if (device_tensors[l].size() != num_shards) {
@@ -59,9 +65,18 @@ UnpackedTensors UnpackTorchTensors(
       UnpackedTensor unpacked = UnpackTorchTensor(
           device_tensors[l][sh], unsafe_skip_buffer_lock, folded_views);
 
-      if (!logical_metadata_mismatch && unpacked.logical_slice_byte_size > 0 &&
-          unpacked.logical_physical_size > 0 &&
-          !unpacked.logical_dimensions.empty()) {
+      const xla::Shape& base_shape = unpacked.buffer.shape;
+      if (folded_views == FoldedViews::kAcceptRank2ByteRows &&
+          !unpacked.logical_dimensions.empty() &&
+          base_shape.dimensions().size() >= 2 &&
+          base_shape.dimensions(0) != unpacked.logical_dimensions[0]) {
+        byte_rows = true;
+      }
+      if (unpacked.logical_slice_byte_size == 0 ||
+          unpacked.logical_physical_size == 0 ||
+          unpacked.logical_dimensions.empty()) {
+        missing_logical_metadata = true;
+      } else if (!logical_metadata_mismatch) {
         if (!out.has_logical_metadata) {
           out.logical_dimensions = unpacked.logical_dimensions;
           out.logical_slice_byte_size = unpacked.logical_slice_byte_size;
@@ -84,6 +99,13 @@ UnpackedTensors UnpackTorchTensors(
       }
     }
     out.buffers.push_back(std::move(shard_buffers));
+  }
+  if (byte_rows && (logical_metadata_mismatch || missing_logical_metadata)) {
+    // Without shared logical metadata, consumers size rows by the base
+    // buffers' leading dimension, which a byte-row view does not use.
+    throw std::invalid_argument(
+        "Tensors that read their base storage buffers as rows of another "
+        "leading dimension must all have the same shape, dtype and size");
   }
   return out;
 }

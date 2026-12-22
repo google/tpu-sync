@@ -276,6 +276,208 @@ class KVCacheManagerTorchTest(parameterized.TestCase):
           parallelism=1,
       )
 
+  def _byte_row_managers(self, src_view, dst_view):
+    managers = [
+        _kv_cache_manager.KVCacheManager(
+            [[view]],
+            local_port=0,
+            host_blocks_to_allocate=view.shape[0],
+            parallelism=1,
+        )
+        for view in (src_view, dst_view)
+    ]
+    return (
+        managers[0],
+        managers[1],
+        managers[1].get_local_endpoints()[0]["endpoint"],
+    )
+
+  def _move_rows(self, src_view, dst_view, src_row, dst_row, num_rows):
+    ws_source, ws_dest, peer_dest = self._byte_row_managers(src_view, dst_view)
+    ws_source.D2h(
+        src_offsets_major_dim=[src_row],
+        dst_offsets_major_dim=[0],
+        copy_sizes_major_dim=[num_rows],
+    ).Await()
+    write_ids, write_future = ws_source.H2hWrite(
+        peer_dest, src_block_ids=list(range(num_rows))
+    )
+    write_future.Await()
+    ws_dest.H2d(
+        src_offsets_major_dim=[write_ids[0]],
+        dst_offsets_major_dim=[dst_row],
+        copy_sizes_major_dim=[num_rows],
+    ).Await()
+
+  @parameterized.named_parameters(
+      # [4 * 2, 1024]: two byte rows per block, like a page's leading bytes.
+      dict(
+          testcase_name="finer_rows",
+          shape=(4, 8, 256),
+          dtype=torch.float32,
+          view_rows=8,
+          src_row=2,
+          dst_row=6,
+          num_rows=2,
+          src_blocks=slice(1, 2),
+          dst_blocks=slice(3, 4),
+      ),
+      # [4 // 2, 4096]: one byte row per two blocks.
+      dict(
+          testcase_name="coarser_rows",
+          shape=(4, 8, 256),
+          dtype=torch.float32,
+          view_rows=2,
+          src_row=1,
+          dst_row=0,
+          num_rows=1,
+          src_blocks=slice(2, 4),
+          dst_blocks=slice(0, 2),
+      ),
+      # A bf16 TPU KV cache region [L, S, Kx2 / packing, packing, H], as
+      # vllm-torchtpu's host tier registers its compressed-key rows.
+      dict(
+          testcase_name="kv_cache_region",
+          shape=(4, 128, 4, 2, 128),
+          dtype=torch.bfloat16,
+          view_rows=8,
+          src_row=2,
+          dst_row=6,
+          num_rows=2,
+          src_blocks=slice(1, 2),
+          dst_blocks=slice(3, 4),
+      ),
+  )
+  def test_byte_row_view_moves_whole_blocks(
+      self,
+      shape,
+      dtype,
+      view_rows,
+      src_row,
+      dst_row,
+      num_rows,
+      src_blocks,
+      dst_blocks,
+  ):
+    """Moves byte rows of a buffer whose blocks TPU tiles inside.
+
+    TPU tiles the minor dimensions, so each block is contiguous on the device
+    and byte rows map onto whole blocks, though not onto the view's element
+    order. The test compares blocks, not view rows.
+    """
+    numel = int(np.prod(shape))
+    src_base = (
+        (torch.arange(numel, dtype=torch.float32) % 251)
+        .to(dtype)
+        .reshape(shape)
+        .to(self.device)
+    )
+    dst_base = torch.zeros(shape, dtype=dtype, device=self.device)
+    row_elems = numel // view_rows
+    self._move_rows(
+        src_base.view(view_rows, row_elems),
+        dst_base.view(view_rows, row_elems),
+        src_row,
+        dst_row,
+        num_rows,
+    )
+
+    actual = dst_base.float().cpu().numpy()
+    expected = src_base.float().cpu().numpy()
+    np.testing.assert_array_equal(actual[dst_blocks], expected[src_blocks])
+    untouched = np.ones(shape[0], dtype=bool)
+    untouched[dst_blocks] = False
+    np.testing.assert_array_equal(
+        actual[untouched], np.zeros_like(expected[untouched])
+    )
+
+  def test_byte_row_view_moves_partial_page_leading_slices(self):
+    """Moves leading byte rows when view_rows and base dim 0 are coprime.
+
+    Models tiered host KV offloading registering [B * 8, n] over a [B * 25, ...]
+    region: moving the leading 3 byte rows of page 1 (3 * 25 / 8 = 9.375 base
+    slices) copies slices 25..33 intact into slices 0..8 without touching
+    slices 10..49.
+    """
+    shape = (2 * 25, 8, 256)
+    numel = int(np.prod(shape))
+    src_base = (
+        (torch.arange(numel, dtype=torch.float32) % 251)
+        .reshape(shape)
+        .to(self.device)
+    )
+    dst_base = torch.zeros(shape, dtype=torch.float32, device=self.device)
+    view_rows = 2 * 8
+    row_elems = numel // view_rows
+    self._move_rows(
+        src_base.view(view_rows, row_elems),
+        dst_base.view(view_rows, row_elems),
+        src_row=8,
+        dst_row=0,
+        num_rows=3,
+    )
+
+    actual = dst_base.cpu().numpy()
+    expected = src_base.cpu().numpy()
+    np.testing.assert_array_equal(actual[0:9], expected[25:34])
+    np.testing.assert_array_equal(actual[10:], np.zeros_like(expected[10:]))
+
+  def test_rejects_byte_row_view_of_rank2_tiled_buffer(self):
+    """Rejects byte rows of a rank-2 buffer whose 2D tiles span several rows.
+
+    A default (4, 2048) f32 TPU buffer interleaves its rows across (8, 128)
+    tiles, so a byte row would mix several of them.
+    """
+    base = torch.zeros(4, 2048, dtype=torch.float32, device=self.device)
+    with self.assertRaisesRegex(Exception, "interleave its slices"):
+      _kv_cache_manager.KVCacheManager(
+          [[base.view(8, 1024)]],
+          local_port=0,
+          host_blocks_to_allocate=8,
+          parallelism=1,
+      )
+
+  def test_rejects_byte_row_view_of_buffer_with_split_blocks(self):
+    """Rejects byte rows of a [4, 5, 256] buffer.
+
+    TPU either pads each block's 5 rows to a tile of 8 or, as it does today,
+    lays the buffer out with another dimension outermost; either way a byte
+    row is not one block's bytes.
+    """
+    base = torch.zeros(4, 5, 256, dtype=torch.float32, device=self.device)
+    with self.assertRaisesRegex(Exception, "slices contiguous and unpadded"):
+      _kv_cache_manager.KVCacheManager(
+          [[base.view(20, 256)]],
+          local_port=0,
+          host_blocks_to_allocate=20,
+          parallelism=1,
+      )
+
+  def test_rejects_byte_row_view_of_padded_buffer(self):
+    """Rejects byte rows of a buffer whose minor dimension TPU pads."""
+    base = torch.zeros(8, 8, 200, dtype=torch.float32, device=self.device)
+    with self.assertRaisesRegex(Exception, "device bytes for"):
+      _kv_cache_manager.KVCacheManager(
+          [[base.view(16, 800)]],
+          local_port=0,
+          host_blocks_to_allocate=16,
+          parallelism=1,
+      )
+
+  def test_rejects_heterogeneous_layers_with_byte_row_view(self):
+    """Rejects byte-row views when layers do not share the same metadata."""
+    layer0 = torch.zeros(4, 8, 256, dtype=torch.float32, device=self.device)
+    layer1 = torch.zeros(4, 8, 128, dtype=torch.float32, device=self.device)
+    with self.assertRaisesRegex(
+        Exception, "must all have the same shape, dtype and size"
+    ):
+      _kv_cache_manager.KVCacheManager(
+          [[layer0.view(8, 1024)], [layer1.view(8, 512)]],
+          local_port=0,
+          host_blocks_to_allocate=8,
+          parallelism=1,
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

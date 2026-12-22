@@ -74,10 +74,11 @@ TorchKVCacheManager::UnpackedLayers TorchKVCacheManager::UnpackLayers(
   // Retain the owning TensorBufferHandles: they pin the base storage buffers
   // backing the tensors, so they must outlive every D2h/H2d the manager
   // dispatches.
-  // Rejects folded views: the manager addresses buffers in units of their
-  // leading dimension.
-  UnpackedTensors u = UnpackTorchTensors(
-      device_tensors, unsafe_skip_buffer_lock, FoldedViews::kReject);
+  // Accept rank-2 byte-row views of buffers whose dimension-0 slices are
+  // contiguous on the device, while still rejecting higher-rank folded views.
+  UnpackedTensors u =
+      UnpackTorchTensors(device_tensors, unsafe_skip_buffer_lock,
+                         FoldedViews::kAcceptRank2ByteRows);
   UnpackedLayers unpacked;
   unpacked.buffers = std::move(u.buffers);
   unpacked.refs = std::move(u.refs);

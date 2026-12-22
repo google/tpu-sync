@@ -23,7 +23,7 @@
 #include "csrc/api/tensor_buffer.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "tpu_sync/core/raw_transfer_core.h"
-#include "tpu_sync/frameworks/torch/torch_tpu_utils.h"
+#include "tpu_sync/frameworks/torch/torch_tpu_utils.h"  // IWYU pragma: export
 
 namespace tpu_raiden {
 namespace torch {

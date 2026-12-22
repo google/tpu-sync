@@ -317,23 +317,40 @@ TEST_F(KVCacheManagerTorchTest, MapSharedMemoryValidation) {
     EXPECT_FALSE(manager.is_shared_memory_mapped());
   }
 
-  // A two-slice page passes validation, so the call gets as far as DmaMap,
-  // which the CPU client does not implement.
+  // A two-slice page passes validation, so the call gets as far as
+  // PjRtClientDmaMap, which rejects non-C-API clients without virtual dispatch.
   const absl::Status two_slice_status =
       manager.MapSharedMemory(reinterpret_cast<uintptr_t>(aligned_ptr),
                               page_size, /*page_nbytes=*/8192);
   EXPECT_EQ(two_slice_status.code(), absl::StatusCode::kUnimplemented)
       << two_slice_status;
-  EXPECT_TRUE(absl::StrContains(two_slice_status.message(), "DmaMap"))
+  EXPECT_TRUE(absl::StrContains(two_slice_status.message(),
+                                "DMA mapping requires a PJRT C-API client"))
       << two_slice_status;
   EXPECT_FALSE(manager.is_shared_memory_mapped());
 
-  // Calling MapSharedMemory delegates to client->DmaMap, which fails with
-  // Unimplemented on CPU PJRT client, leaving mapping state unmapped.
-  absl::Status status = manager.MapSharedMemory(
+  // MapSharedMemory delegates to raiden::PjRtClientDmaMap, which fails with
+  // Unimplemented on the CPU PJRT client, leaving mapping state unmapped.
+  const absl::Status status = manager.MapSharedMemory(
       reinterpret_cast<uintptr_t>(aligned_ptr), page_size);
-  EXPECT_FALSE(status.ok());
+  EXPECT_EQ(status.code(), absl::StatusCode::kUnimplemented) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(),
+                                "DMA mapping requires a PJRT C-API client"))
+      << status;
   EXPECT_FALSE(manager.is_shared_memory_mapped());
+
+  // UnmapSharedMemory likewise delegates to raiden::PjRtClientDmaUnmap,
+  // returning Unimplemented on a non-C-API client and keeping the mapping set.
+  manager.SetSharedMemoryMappedForTest(
+      reinterpret_cast<uintptr_t>(aligned_ptr), page_size);
+  const absl::Status unmap_status = manager.UnmapSharedMemory();
+  EXPECT_EQ(unmap_status.code(), absl::StatusCode::kUnimplemented)
+      << unmap_status;
+  EXPECT_TRUE(absl::StrContains(unmap_status.message(),
+                                "DMA unmapping requires a PJRT C-API client"))
+      << unmap_status;
+  EXPECT_TRUE(manager.is_shared_memory_mapped());
+  manager.ResetSharedMemoryMappedForTest();
 
   free(aligned_ptr);
 }

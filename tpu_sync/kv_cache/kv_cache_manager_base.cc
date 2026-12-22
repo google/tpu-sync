@@ -71,6 +71,7 @@
 #include "tpu_sync/core/raw_transfer_core.h"
 #include "tpu_sync/core/staging_arena.h"
 #include "tpu_sync/core/tpu_utils.h"
+#include "tpu_sync/core/xla_compat.h"
 #include "tpu_sync/kv_cache/host_meminfo.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
@@ -4009,7 +4010,8 @@ absl::Status KVCacheManagerBase::MapSharedMemory(
     external_mapping_phase_ = MappingPhase::kUnmapped;
   };
 
-  const absl::Status status = client->DmaMap(mapped_address, pool_size_bytes);
+  const absl::Status status =
+      raiden::PjRtClientDmaMap(client, mapped_address, pool_size_bytes);
   if (!status.ok()) {
     reset_mapping_reservation();
     return status;
@@ -4071,7 +4073,7 @@ absl::Status KVCacheManagerBase::UnmapSharedMemory() {
   xla::PjRtClient* client = GetPjRtClient();
   absl::Status status = absl::OkStatus();
   if (client != nullptr) {
-    status = client->DmaUnmap(mapped_address);
+    status = raiden::PjRtClientDmaUnmap(client, mapped_address);
   } else {
     status = absl::InternalError("PJRT client disappeared before DmaUnmap");
   }

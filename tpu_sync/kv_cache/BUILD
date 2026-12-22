@@ -227,6 +227,7 @@ cc_library(
         "//tpu_sync/core:raw_transfer_core",
         "//tpu_sync/core:staging_arena",
         "//tpu_sync/core:tpu_utils",
+        "//tpu_sync/core:xla_compat",
         "//tpu_sync/core:xla_raw_transfer_headers",
         "//tpu_sync/kv_cache_offload:kv_backend_factory",
         "//tpu_sync/kv_cache_offload:kv_cache_store_backend_factory",

@@ -204,12 +204,6 @@ WeightTransferSessionManager::CreateSession(
     return absl::InvalidArgumentError(
         "CreateSession requires a non-null HostTransferPlan");
   }
-  if (type == WeightTransferSessionType::kPullSend ||
-      type == WeightTransferSessionType::kPullReceive) {
-    // TODO(raiden-eng): Support V2 HostTransferPlan pull-mode execution.
-    return absl::UnimplementedError(
-        "Pull-mode execution of V2 HostTransferPlan is not implemented yet");
-  }
 
   return CreateAndRegisterSession(
       session_id, type, uuid,
@@ -233,10 +227,32 @@ WeightTransferSessionManager::CreateSession(
                     .on_layer_received = std::move(options.on_layer_received),
                 });
           case WeightTransferSessionType::kPullSend:
+            return WeightSendSession::CreatePullSendSession(
+                uuid, std::move(host_plan), bundle_ids,
+                MakeConstHostBufferProvider(host_buffer_provider_),
+                WeightSendSessionOptions{
+                    .deadline = options.deadline,
+                    .host_buffer_owner = std::move(options.host_buffer_owner),
+                    .data_ready_future_provider =
+                        std::move(options.data_ready_future_provider),
+                    .expected_pull_count = options.expected_pull_count,
+                    .control_pipe = control_pipe_,
+                    .bundle_controllers = std::move(options.bundle_controllers),
+                    .publish_peer_endpoint =
+                        std::move(options.publish_peer_endpoint),
+                    .publish_deadline = options.publish_deadline,
+                });
           case WeightTransferSessionType::kPullReceive:
-            return absl::UnimplementedError(
-                "Pull-mode execution of V2 HostTransferPlan is not implemented "
-                "yet");
+            return WeightReceiveSession::CreatePullReceiveSession(
+                client_, uuid, *host_plan, bundle_ids, host_buffer_provider_,
+                WeightReceiveSessionOptions{
+                    .deadline = options.deadline,
+                    .on_layer_received = std::move(options.on_layer_received),
+                    .control_pipe = control_pipe_,
+                    .bundle_controllers = std::move(options.bundle_controllers),
+                    .src_host_bundle_controllers =
+                        std::move(options.src_host_bundle_controllers),
+                });
         }
         return nullptr;
       });

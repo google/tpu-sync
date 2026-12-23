@@ -42,6 +42,7 @@
 #include "absl/synchronization/mutex.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "absl/types/optional.h"
 #include "absl/types/span.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tpu_sync/common/cancel_scope.h"
@@ -279,8 +280,56 @@ absl::Status ValidateStartRequest(
         req.pull_send().bundle_controllers(), "pull_send"));
   }
   if (req.has_pull_receive()) {
-    ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
-        req.pull_receive().bundle_controllers(), "pull_receive"));
+    const ::tpu_sync::proto::PullReceiveConfig& pull_receive =
+        req.pull_receive();
+    if (pull_receive.bundle_controllers().empty() &&
+        pull_receive.src_host_bundle_controllers().empty()) {
+      return absl::InvalidArgumentError(
+          "StartWeightTransferRequest pull_receive must set "
+          "bundle_controllers or src_host_bundle_controllers");
+    }
+    if (!pull_receive.bundle_controllers().empty()) {
+      ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
+          pull_receive.bundle_controllers(), "pull_receive"));
+    }
+    if (pull_receive.src_host_bundle_controllers_size() >
+        kMaxBundleIdsPerRequest) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "StartWeightTransferRequest pull_receive.src_host_bundle_controllers "
+          "count exceeds ",
+          kMaxBundleIdsPerRequest));
+    }
+    absl::flat_hash_set<int32_t> seen_src_hosts;
+    seen_src_hosts.reserve(pull_receive.src_host_bundle_controllers_size());
+    size_t total_src_host_entries = 0;
+    for (int i = 0; i < pull_receive.src_host_bundle_controllers_size(); ++i) {
+      const ::tpu_sync::proto::SrcHostBundleControllers& entry =
+          pull_receive.src_host_bundle_controllers(i);
+      if (entry.src_host() < 0) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartWeightTransferRequest pull_receive."
+            "src_host_bundle_controllers[",
+            i, "].src_host must be non-negative, got ", entry.src_host()));
+      }
+      if (!seen_src_hosts.insert(entry.src_host()).second) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "StartWeightTransferRequest pull_receive."
+            "src_host_bundle_controllers contains duplicate src_host=",
+            entry.src_host()));
+      }
+      ABSL_RETURN_IF_ERROR(validate_bundle_controllers(
+          entry.bundle_controllers(),
+          absl::StrCat("pull_receive.src_host_bundle_controllers[", i, "]")));
+      if (entry.bundle_controllers().size() >
+          static_cast<size_t>(kMaxBundleIdsPerRequest) -
+              total_src_host_entries) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("StartWeightTransferRequest pull_receive."
+                         "src_host_bundle_controllers total entries exceed ",
+                         kMaxBundleIdsPerRequest));
+      }
+      total_src_host_entries += entry.bundle_controllers().size();
+    }
   }
   if (req.has_push_send()) {
     const ::tpu_sync::proto::PushSendConfig& push_send = req.push_send();
@@ -837,6 +886,12 @@ absl::Status WeightTransferEngine::StageWeights(uint64_t uuid) {
       return absl::FailedPreconditionError(
           "Cannot stage weights while a weight transfer session is active");
     }
+    if (bundle_registry_ != nullptr) {
+      if (const absl::optional<uint64_t> prev_uuid = bundle_registry_->uuid();
+          prev_uuid.has_value() && *prev_uuid != uuid) {
+        bundle_registry_->Clear();
+      }
+    }
     staging_state_.BeginWrite(*host_staging_, uuid);
   }
 
@@ -894,12 +949,6 @@ absl::Status WeightTransferEngine::StartTransfer(
         " does not match StartWeightTransferRequest transfer_config ",
         TransferConfigLabel(request), " for plan_id=", request.plan_id()));
   }
-  if (session_type == WeightTransferSessionType::kPullSend ||
-      session_type == WeightTransferSessionType::kPullReceive) {
-    // TODO(raiden-eng): Support V2 HostTransferPlan pull-mode execution.
-    return absl::UnimplementedError(
-        "Pull-mode execution of V2 HostTransferPlan is not implemented yet");
-  }
 
   absl::ReleasableMutexLock lock(mu_);
   if (state_ == State::kStopped) {
@@ -937,6 +986,14 @@ absl::Status WeightTransferEngine::StartTransfer(
       session_options.bundle_controllers.insert(
           request.pull_receive().bundle_controllers().begin(),
           request.pull_receive().bundle_controllers().end());
+      for (const ::tpu_sync::proto::SrcHostBundleControllers& entry :
+           request.pull_receive().src_host_bundle_controllers()) {
+        for (const auto& [bundle_id, endpoint] : entry.bundle_controllers()) {
+          session_options
+              .src_host_bundle_controllers[{bundle_id, entry.src_host()}] =
+              endpoint;
+        }
+      }
     }
   } else {
     session_options.host_buffer_owner = host_staging_;
@@ -951,6 +1008,8 @@ absl::Status WeightTransferEngine::StartTransfer(
       session_options.publish_peer_endpoint = publish_peer_endpoint;
       session_options.publish_deadline =
           ComputePublishDeadline(deadline, rpc_deadline);
+      session_options.expected_pull_count =
+          request.pull_send().expected_pull_count();
     }
   }
 
@@ -984,6 +1043,13 @@ absl::Status WeightTransferEngine::StartTransfer(
     }
     receive_staging_generation = staging_state_.BeginReceive(
         *host_staging_, request.uuid(), session->GetDoneFuture());
+  }
+
+  if (bundle_registry_ != nullptr) {
+    if (const absl::optional<uint64_t> prev_uuid = bundle_registry_->uuid();
+        prev_uuid.has_value() && *prev_uuid != request.uuid()) {
+      bundle_registry_->Clear();
+    }
   }
 
   std::function<void(::tpu_raiden::TransferSession&)> before_session_start;

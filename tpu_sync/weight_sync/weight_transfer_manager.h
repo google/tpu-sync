@@ -48,6 +48,16 @@ namespace tpu_raiden::weight_sync {
 // Callers must not invoke methods concurrently with Shutdown() or destruction.
 class WeightTransferManager {
  public:
+  // Transport mode for StartTransfer().
+  enum class TransferMode {
+    // Defaults to push mode.
+    kAuto,
+    // Push mode.
+    kPush,
+    // Pull mode.
+    kPull,
+  };
+
   struct Options {
     // Hostname or IP advertised by |controller_address()|
     // ("<control_host>:<bound_port>").
@@ -105,10 +115,18 @@ class WeightTransferManager {
   // from |src| to destination jobs in |dsts| (using |timeout|, or the client's
   // default timeout when ZeroDuration).
   //
-  // Dispatches in push mode: arms all destination workers in parallel with
-  // push_receive (using each host's internal receive plan ID), and only once
-  // every receiver succeeds dispatches push_send (with serialized |dsts| and
-  // each host's internal send plan ID) in parallel to all source workers.
+  //   - When |mode| is kAuto or kPush, dispatches in push mode: arms all
+  //     destination workers in parallel with push_receive (using each host's
+  //     internal receive plan ID), and only once every receiver succeeds
+  //     dispatches push_send (with serialized |dsts| and each host's internal
+  //     send plan ID) in parallel to all source workers.
+  //   - When |mode| is kPull, dispatches in pull mode: assigns each source
+  //     worker's own `control_endpoint` as the bundle controller for its shard
+  //     set, arms all source workers in parallel with pull_send (setting
+  //     expected_pull_count to `dsts.size()`), and once every sender succeeds
+  //     dispatches pull_receive (with per-source-host bundle controllers when
+  //     `src.workers().size() > 1`) in parallel to all destination workers
+  //     across |dsts|.
   //
   // Returns NotFoundError if |plan_id| is not registered, or
   // InvalidArgumentError if |plan_id| was registered only as a single host
@@ -116,7 +134,8 @@ class WeightTransferManager {
   tsl::Future<void> StartTransfer(const JobEntity& src,
                                   absl::Span<const JobEntity> dsts,
                                   uint64_t uuid, uint64_t plan_id,
-                                  absl::Duration timeout);
+                                  absl::Duration timeout,
+                                  TransferMode mode = TransferMode::kAuto);
 
   // Waits for transfer |uuid| to complete across all workers in |dsts|
   // (using |timeout|, or the client's default timeout when ZeroDuration).
@@ -141,6 +160,9 @@ class WeightTransferManager {
   struct LogicalHostTransferPlan {
     std::vector<uint64_t> send_plan_ids;
     std::vector<uint64_t> recv_plan_ids;
+    // Sorted unique bundle IDs across all send/recv host plans (defaults to {0}
+    // when plans omit explicit bundles).
+    std::vector<uint64_t> bundle_ids;
   };
 
   uint64_t AllocateInternalPlanIdLocked(uint64_t reserved_logical_id)

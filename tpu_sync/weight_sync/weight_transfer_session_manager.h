@@ -22,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
@@ -64,13 +65,18 @@ struct WeightTransferSessionOptions {
   // Receive-only (kPushReceive, kPullReceive).
   std::function<absl::Status(uint64_t layer_idx)> on_layer_received = nullptr;
   // Pull-mode (kPullSend, kPullReceive): per-bundle control server endpoints
-  // queried/published via the manager's ControlPipe, plus (for kPullSend) the
-  // local data-plane endpoint ("host:port") published via
-  // PublishBundlesRequest.
+  // queried/published via the manager's ControlPipe, plus (for kPullReceive)
+  // optional per-(bundle_id, src_host) overrides and (for kPullSend) the local
+  // data-plane endpoint ("host:port") published via PublishBundlesRequest.
   absl::flat_hash_map<uint64_t, std::string> bundle_controllers;
+  absl::flat_hash_map<std::pair<uint64_t, int32_t>, std::string>
+      src_host_bundle_controllers;
   std::string publish_peer_endpoint;
   std::chrono::steady_clock::time_point publish_deadline =
       std::chrono::steady_clock::time_point::max();
+  // Expected number of destination jobs pulling each batch for V2
+  // HostTransferPlan pull-send sessions (0 defaults to 1).
+  uint32_t expected_pull_count = 0;
 };
 
 // Manages weight transfer sessions keyed by caller-provided session_id, while
@@ -101,8 +107,7 @@ class WeightTransferSessionManager {
       delete;
 
   // Creates and registers a session executing a |host_plan| for transfer
-  // |uuid|. Supports kPushSend and kPushReceive; pull modes return
-  // UnimplementedError.
+  // |uuid|. Supports kPushSend, kPushReceive, kPullSend, and kPullReceive.
   absl::StatusOr<std::shared_ptr<::tpu_raiden::TransferSession>> CreateSession(
       uint64_t session_id, WeightTransferSessionType type, uint64_t uuid,
       std::shared_ptr<const ::tpu_sync::proto::HostTransferPlan> host_plan,

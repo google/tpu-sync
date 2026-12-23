@@ -126,10 +126,11 @@ class BoundWeightTransferEngine {
   static std::unique_ptr<BoundWeightTransferEngine> Create(
       nb::sequence shard_arrays, int data_port, int control_port,
       std::optional<std::string> control_backend,
-      std::string transfer_plan_holder) {
+      std::string transfer_plan_holder, std::string data_host) {
     DeviceWeightBuffers template_buffers =
         UnpackShardBuffers(shard_arrays, nb::none());
     WeightTransferEngine::Options options;
+    options.data_host = std::move(data_host);
     options.data_port = data_port;
     options.control_port = control_port;
     options.transfer_plan_holder = std::move(transfer_plan_holder);
@@ -313,7 +314,8 @@ void BindWeightTransferEngine(nb::module_& m) {
       .def(nb::new_(&BoundWeightTransferEngine::Create),
            nb::arg("shard_arrays"), nb::arg("data_port") = 0,
            nb::arg("control_port") = 0, nb::arg("control_backend") = nb::none(),
-           nb::arg("transfer_plan_holder") = "")
+           nb::arg("transfer_plan_holder") = "",
+           nb::arg("data_host") = "127.0.0.1")
       .def("start", &BoundWeightTransferEngine::Start,
            nb::call_guard<nb::gil_scoped_release>())
       .def("shutdown", &BoundWeightTransferEngine::Shutdown,

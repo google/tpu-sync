@@ -23,6 +23,7 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -6725,6 +6726,9 @@ class WeightSynchronizerBaseTestPeer {
     auto it = ws.receives_.find(id);
     return it != ws.receives_.end() ? it->second.session : nullptr;
   }
+  static bool HasHostAllocator(const WeightSynchronizerBase& ws) {
+    return ws.host_allocator_ != nullptr;
+  }
   static bool HasSkipTiling(const WeightSynchronizerBase& ws, uint64_t id) {
     absl::MutexLock l(ws.skip_tiling_mu_);
     return ws.uuid_to_skip_tiling_.contains(id);
@@ -9238,6 +9242,71 @@ TEST_F(WeightSynchronizerTest, TileLayerAndH2dRejectNullHostBuffer) {
                        AllOf(HasSubstr("layer 0"), HasSubstr("shard 0"),
                              HasSubstr("null"))));
   EXPECT_EQ(fixture.ws->GetMetrics().total_tiled_bytes, 0u);
+}
+
+TEST_F(WeightSynchronizerTest, DisableHostDmaMapEnvSkipsHostAllocatorCreation) {
+  constexpr size_t kSliceBytes = 1024;
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
+                          xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
+  TF_ASSERT_OK_AND_ASSIGN(
+      xla::PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  std::vector<uint8_t> data(kSliceBytes, 0x22);
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<xla::PjRtBuffer> pjrt_buffer,
+      client->BufferFromHostBuffer(
+          data.data(), xla::U8, {static_cast<int64_t>(kSliceBytes)},
+          /*byte_strides=*/std::nullopt,
+          xla::PjRtClient::HostBufferSemantics::kImmutableUntilTransferCompletes,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle handle,
+                          raiden::RaidenBufferHandle::Acquire(pjrt_buffer.get()));
+  std::vector<std::vector<raiden::RaidenBufferHandle>> layer_buffers = {{handle}};
+
+  struct ScopedEnv {
+    const char* name;
+    std::optional<std::string> prev;
+    ScopedEnv(const char* env_name, const char* value) : name(env_name) {
+      if (const char* cur = std::getenv(name); cur != nullptr) prev = cur;
+      if (value != nullptr) {
+        setenv(name, value, /*overwrite=*/1);
+      } else {
+        unsetenv(name);
+      }
+    }
+    ~ScopedEnv() {
+      if (prev.has_value()) {
+        setenv(name, prev->c_str(), /*overwrite=*/1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+
+  {
+    ScopedEnv env_guard("TPU_RAIDEN_DISABLE_HOST_DMA_MAP", nullptr);
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<WeightSynchronizerBase> ws,
+        WeightSynchronizerBase::Create(layer_buffers, /*local_port=*/0));
+    EXPECT_TRUE(Peer::HasHostAllocator(*ws));
+  }
+
+  {
+    ScopedEnv env_guard("TPU_RAIDEN_DISABLE_HOST_DMA_MAP", "1");
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<WeightSynchronizerBase> ws,
+        WeightSynchronizerBase::Create(layer_buffers, /*local_port=*/0));
+    EXPECT_FALSE(Peer::HasHostAllocator(*ws));
+
+    ws->UnbindWeights();
+    ABSL_ASSERT_OK(ws->BindWeights(layer_buffers));
+    EXPECT_FALSE(Peer::HasHostAllocator(*ws));
+
+    TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_future, ws->H2d());
+    ABSL_ASSERT_OK(h2d_future.Await());
+  }
 }
 }  // namespace
 }  // namespace weight_sync

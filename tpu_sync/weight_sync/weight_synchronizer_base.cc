@@ -184,6 +184,15 @@ WeightSynchronizerBase::WeightSynchronizerBase(
   }
 }
 
+namespace {
+
+bool IsHostDmaMapDisabled() {
+  const char* env = std::getenv("TPU_RAIDEN_DISABLE_HOST_DMA_MAP");
+  return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
+}  // namespace
+
 absl::Status WeightSynchronizerBase::InitDeviceBuffers(
     const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers,
     const std::optional<std::vector<const uint8_t*>>& external_host_ptrs,
@@ -210,7 +219,7 @@ absl::Status WeightSynchronizerBase::InitDeviceBuffers(
     client = const_cast<xla::PjRtClient*>(first_handle.device->client());
   }
 
-  if (client) {
+  if (client && !IsHostDmaMapDisabled()) {
     auto alloc = HostMemoryAllocator::Create(client);
     if (alloc.ok()) {
       host_allocator_ = *std::move(alloc);
@@ -2996,7 +3005,7 @@ absl::Status WeightSynchronizerBase::BindWeights(
     }
   }
 
-  if (client && host_allocator_ == nullptr) {
+  if (client && host_allocator_ == nullptr && !IsHostDmaMapDisabled()) {
     auto alloc = HostMemoryAllocator::Create(client);
     if (alloc.ok()) {
       host_allocator_ = *std::move(alloc);

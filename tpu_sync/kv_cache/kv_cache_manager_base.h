@@ -42,6 +42,7 @@
 #include "tpu_sync/core/numa_thread_pool.h"
 #include "tpu_sync/core/raiden_manager_base.h"
 #include "tpu_sync/core/raw_transfer_core.h"
+#include "tpu_sync/kv_cache/host_slab_allocator.h"
 #include "tpu_sync/kv_cache/logical_block_manager.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
@@ -166,6 +167,11 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   void SetTransferEventHooks(TransferEventHooks hooks) {
     transfer_hooks_ = std::move(hooks);
   }
+
+  // Read-only view of the consolidated per-device host slabs backing `layers_`.
+  // Init-time only: the returned span is invalidated by RegisterPools() /
+  // EnsureHostMirrorsCover() and is not synchronized with concurrent rebuilds.
+  absl::Span<const HostSlab> host_slabs() const { return host_slabs_; }
 
   absl::Status OnBlockShardsReceived(const std::vector<int>& block_ids,
                                      absl::Span<const int> shard_ids,
@@ -877,11 +883,10 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   absl::StatusOr<size_t> ResolveBlockArrayHostLayer(size_t block_array_idx,
                                                     uint64_t uuid) const;
 
-  // Grows a storage's host mirror so pool D2H/H2D and block refs can address
-  // the last declared live byte at storage offsets. Host staging is sized at
-  // the uniform layer-0 slice by the constructors, which can under-cover
-  // heterogeneous storages.
-  absl::Status EnsureHostMirrorCovers(size_t storage_idx, int64_t needed_bytes);
+  // Rebuilds all per-device host slabs once so every host layer `l` covers at
+  // least `needed_bytes_per_layer[l]` bytes, preserving existing contents.
+  absl::Status EnsureHostMirrorsCover(
+      absl::Span<const size_t> needed_bytes_per_layer);
 
   // Shared implementation of D2hPoolBlocks/H2dPoolBlocks.
   absl::StatusOr<raiden::PjRtCopyFuture> CopyPoolBlocks(
@@ -985,9 +990,12 @@ class KVCacheManagerBase : public tpu_raiden::RaidenManagerBase {
   // Host staging buffers produced by AllocateHostLayers().
   struct HostLayers {
     std::vector<LayerInfoBase> layers;
+    std::vector<HostSlab> slabs;
     // Sum of every allocated shard's host_size.
     size_t host_bytes = 0;
   };
+
+  std::vector<HostSlab> host_slabs_;
 
   // Allocates the host staging mirror: one host buffer per (layer, shard) for
   // the first |num_layers_to_allocate| of the manager's |num_layers| layers,

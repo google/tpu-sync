@@ -4636,16 +4636,19 @@ TEST(KVCacheManagerTest, ResolveBlockSlicesPropagatesShmFdAndOffset) {
     return alloc;
   };
 
-  // 2 layers, 1 shard, 128 bytes per block, 4 host blocks.
+  // 2 layers, 1 shard, 128 bytes per block, 4 host blocks (512 B/layer).
+  // Both layers are carved at 4 KiB-aligned offsets from one slab (fd=77,
+  // base offset=4096): layer 0 at +0 (4096), layer 1 at +4096 (8192).
   KVCacheManagerBase manager(
       /*num_layers=*/2, /*num_shards=*/1,
       /*slice_byte_size=*/128, /*local_port=*/std::nullopt,
       /*host_blocks_to_allocate=*/4, /*parallelism=*/1, fake_shm_allocator);
 
+  EXPECT_EQ(next_region_idx, 1);
   EXPECT_EQ(manager.GetHostFd(0, 0), 77);
   EXPECT_EQ(manager.GetHostFdOffset(0, 0), 4096);
   EXPECT_EQ(manager.GetHostFd(1, 0), 77);
-  EXPECT_EQ(manager.GetHostFdOffset(1, 0), 4096 + 8192);
+  EXPECT_EQ(manager.GetHostFdOffset(1, 0), 4096 + 4096);
 
   auto backend = std::make_shared<CapturingSliceKVBackend>();
   // Staging block 2 sits at offset 2 * 128 = 256 within each layer's region.
@@ -4665,7 +4668,7 @@ TEST(KVCacheManagerTest, ResolveBlockSlicesPropagatesShmFdAndOffset) {
   EXPECT_EQ(slices[0].offset, 4096 + 2 * 128);
   EXPECT_EQ(slices[0].size, 128);
   EXPECT_EQ(slices[1].fd, 77);
-  EXPECT_EQ(slices[1].offset, 4096 + 8192 + 2 * 128);
+  EXPECT_EQ(slices[1].offset, 4096 + 4096 + 2 * 128);
   EXPECT_EQ(slices[1].size, 128);
 
   // Replacing host buffers with external pointers clears stale shm metadata.
@@ -4700,6 +4703,18 @@ class AllocatorTestKVCacheManager : public KVCacheManagerBase {
     for (auto& shard : layers_[layer_idx].shards) {
       shard.device = device;
       shard.device_size = physical_size;
+    }
+  }
+
+  void SetShardDevicesAndPhysicalSize(
+      size_t layer_idx, absl::Span<const xla::PjRtDevice* const> devices,
+      size_t physical_size) {
+    buffer_holds_[layer_idx].physical_size = physical_size;
+    major_dim_size_ = 1;
+    for (size_t sh = 0; sh < layers_[layer_idx].shards.size(); ++sh) {
+      layers_[layer_idx].shards[sh].device =
+          sh < devices.size() ? devices[sh] : nullptr;
+      layers_[layer_idx].shards[sh].device_size = physical_size;
     }
   }
 };
@@ -4804,11 +4819,12 @@ TEST(KVCacheManagerTest, RegisterKVBackendsInvokesOnHostMemoryInitialized) {
   manager.RegisterKVBackends({cfg});
 
   ASSERT_EQ(recording_backend->regions().size(), 2);
+  EXPECT_EQ(region_idx, 1);
   EXPECT_EQ(recording_backend->regions()[0].size, 256);
   EXPECT_EQ(recording_backend->regions()[0].fd, 90);
   EXPECT_EQ(recording_backend->regions()[0].offset, 4096);
   EXPECT_EQ(recording_backend->regions()[1].size, 256);
-  EXPECT_EQ(recording_backend->regions()[1].fd, 91);
+  EXPECT_EQ(recording_backend->regions()[1].fd, 90);
   EXPECT_EQ(recording_backend->regions()[1].offset, 8192);
 }
 
@@ -4900,6 +4916,185 @@ TEST(KVCacheManagerTest, RegistersStoragePluginOnHostMemoryThatIsNotShared) {
   cfg.parallelism.tp_size = 1;
   manager.RegisterKVBackends({cfg});
   EXPECT_NE(manager.GetKVBackend("mock_plugin"), nullptr);
+}
+
+TEST(KVCacheManagerTest, HostAllocatorCalledOncePerSlabAcrossLayersAndShards) {
+  int alloc_calls = 0;
+  HostBufferAllocator counting_allocator = [&](size_t size_bytes,
+                                               const xla::PjRtDevice* /*dev*/)
+      -> absl::StatusOr<HostBufferAllocation> {
+    ++alloc_calls;
+    auto buf = std::make_shared<std::vector<uint8_t>>(size_bytes, 0);
+    HostBufferAllocation alloc;
+    alloc.ptr = buf->data();
+    alloc.size = size_bytes;
+    alloc.owner = std::move(buf);
+    return alloc;
+  };
+
+  // 4 layers x 3 shards (null devices) -> 3 per-shard slabs, not 12.
+  AllocatorTestKVCacheManager manager(
+      /*num_layers=*/4, /*num_shards=*/3, /*slice_byte_size=*/128,
+      /*host_blocks=*/2, counting_allocator);
+  EXPECT_EQ(alloc_calls, 3);
+  ASSERT_EQ(manager.host_slabs().size(), 3);
+  for (size_t sh = 0; sh < 3; ++sh) {
+    const auto* slab_base =
+        static_cast<const uint8_t*>(manager.host_slabs()[sh].ptr);
+    const size_t slab_size = manager.host_slabs()[sh].size;
+    for (size_t l = 0; l < 4; ++l) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                           manager.GetHostBuffer(l, sh));
+      EXPECT_EQ(buf.size(), 256);
+      ASSERT_GE(buf.data(), slab_base);
+      const size_t offset = static_cast<size_t>(buf.data() - slab_base);
+      EXPECT_EQ(offset % 4096, 0);
+      EXPECT_LE(offset + buf.size(), slab_size);
+    }
+  }
+}
+
+TEST(KVCacheManagerTest, RegisterPoolsGrowingMultipleStoragesRebuildsOnce) {
+  int alloc_calls = 0;
+  HostBufferAllocator counting_allocator = [&](size_t size_bytes,
+                                               const xla::PjRtDevice* /*dev*/)
+      -> absl::StatusOr<HostBufferAllocation> {
+    ++alloc_calls;
+    auto buf = std::make_shared<std::vector<uint8_t>>(size_bytes, 0);
+    HostBufferAllocation alloc;
+    alloc.ptr = buf->data();
+    alloc.size = size_bytes;
+    alloc.owner = std::move(buf);
+    return alloc;
+  };
+
+  // 3 layers x 2 shards -> 2 initial per-shard slabs.
+  AllocatorTestKVCacheManager manager(
+      /*num_layers=*/3, /*num_shards=*/2, /*slice_byte_size=*/128,
+      /*host_blocks=*/2, counting_allocator);
+  ASSERT_EQ(alloc_calls, 2);
+
+  // Write distinct sentinel bytes to existing host buffers before growing.
+  for (size_t l = 0; l < 3; ++l) {
+    for (size_t sh = 0; sh < 2; ++sh) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                           manager.GetHostBuffer(l, sh));
+      std::memset(buf.data(), static_cast<int>(0x10 + l * 4 + sh), buf.size());
+    }
+    manager.SetDeviceAndPhysicalSize(l, nullptr, 8 * 128);
+  }
+
+  // Growing all 3 storages in one RegisterPools call rebuilds the 2 per-shard
+  // slabs once (2 + 2 = 4 calls total, not 2 + 3 * 2 = 8).
+  ABSL_ASSERT_OK(manager.RegisterPools({
+      DensePool("k0", /*storage_index=*/0, 0, 128, 8),
+      DensePool("k1", /*storage_index=*/1, 0, 128, 8),
+      DensePool("k2", /*storage_index=*/2, 0, 128, 8),
+  }));
+  EXPECT_EQ(alloc_calls, 4);
+  EXPECT_EQ(manager.host_slabs().size(), 2);
+
+  for (size_t l = 0; l < 3; ++l) {
+    for (size_t sh = 0; sh < 2; ++sh) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                           manager.GetHostBuffer(l, sh));
+      EXPECT_EQ(buf.size(), 8 * 128);
+      const uint8_t expected = static_cast<uint8_t>(0x10 + l * 4 + sh);
+      for (size_t b = 0; b < 256; ++b) {
+        EXPECT_EQ(buf[b], expected);
+      }
+    }
+  }
+}
+
+TEST(KVCacheManagerTest,
+     RegisterPoolsGrowingSingleStoragePreservesUntouchedLayers) {
+  AllocatorTestKVCacheManager manager(
+      /*num_layers=*/3, /*num_shards=*/2, /*slice_byte_size=*/128,
+      /*host_blocks=*/2, /*allocator=*/nullptr);
+
+  for (size_t l = 0; l < 3; ++l) {
+    for (size_t sh = 0; sh < 2; ++sh) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                           manager.GetHostBuffer(l, sh));
+      std::memset(buf.data(), static_cast<int>(0x30 + l * 4 + sh), buf.size());
+    }
+  }
+  manager.SetDeviceAndPhysicalSize(/*layer_idx=*/1, nullptr, 8 * 128);
+
+  // Only grow storage 1; storages 0 and 2 must keep their original 256 B size
+  // and byte contents.
+  ABSL_ASSERT_OK(manager.RegisterPools({
+      DensePool("k1", /*storage_index=*/1, 0, 128, 8),
+  }));
+
+  for (size_t l = 0; l < 3; ++l) {
+    const size_t expected_size = (l == 1) ? 8 * 128 : 256;
+    for (size_t sh = 0; sh < 2; ++sh) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                           manager.GetHostBuffer(l, sh));
+      EXPECT_EQ(buf.size(), expected_size);
+      const uint8_t expected_byte = static_cast<uint8_t>(0x30 + l * 4 + sh);
+      for (size_t b = 0; b < 256; ++b) {
+        EXPECT_EQ(buf[b], expected_byte);
+      }
+    }
+  }
+}
+
+TEST(KVCacheManagerTest, RegisterPoolsGroupsMultipleLayersByNonNullDevice) {
+  std::vector<const xla::PjRtDevice*> alloc_devices;
+  HostBufferAllocator tracking_allocator = [&](size_t size_bytes,
+                                               const xla::PjRtDevice* dev)
+      -> absl::StatusOr<HostBufferAllocation> {
+    alloc_devices.push_back(dev);
+    auto buf = std::make_shared<std::vector<uint8_t>>(size_bytes, 0);
+    HostBufferAllocation alloc;
+    alloc.ptr = buf->data();
+    alloc.size = size_bytes;
+    alloc.owner = std::move(buf);
+    return alloc;
+  };
+
+  // 3 layers x 2 shards; initially null devices (2 per-shard slabs).
+  AllocatorTestKVCacheManager manager(
+      /*num_layers=*/3, /*num_shards=*/2, /*slice_byte_size=*/128,
+      /*host_blocks=*/2, tracking_allocator);
+  ASSERT_EQ(alloc_devices.size(), 2);
+  alloc_devices.clear();
+
+  const auto* dev0 = reinterpret_cast<const xla::PjRtDevice*>(0x1100);
+  const auto* dev1 = reinterpret_cast<const xla::PjRtDevice*>(0x2200);
+  for (size_t l = 0; l < 3; ++l) {
+    manager.SetShardDevicesAndPhysicalSize(l, {dev0, dev1}, 8 * 128);
+  }
+
+  ABSL_ASSERT_OK(manager.RegisterPools({
+      DensePool("k0", /*storage_index=*/0, 0, 128, 8),
+      DensePool("k1", /*storage_index=*/1, 0, 128, 8),
+      DensePool("k2", /*storage_index=*/2, 0, 128, 8),
+  }));
+
+  // Expect 1 slab per unique non-null PjRtDevice* (2 slabs, not 3 x 2 = 6).
+  EXPECT_THAT(alloc_devices, ::testing::ElementsAre(dev0, dev1));
+  ASSERT_EQ(manager.host_slabs().size(), 2);
+  EXPECT_EQ(manager.host_slabs()[0].device, dev0);
+  EXPECT_EQ(manager.host_slabs()[1].device, dev1);
+
+  for (size_t sh = 0; sh < 2; ++sh) {
+    const auto* slab_base =
+        static_cast<const uint8_t*>(manager.host_slabs()[sh].ptr);
+    const size_t slab_size = manager.host_slabs()[sh].size;
+    for (size_t l = 0; l < 3; ++l) {
+      TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> buf,
+                           manager.GetHostBuffer(l, sh));
+      EXPECT_EQ(buf.size(), 8 * 128);
+      ASSERT_GE(buf.data(), slab_base);
+      const size_t offset = static_cast<size_t>(buf.data() - slab_base);
+      EXPECT_EQ(offset % 4096, 0);
+      EXPECT_LE(offset + buf.size(), slab_size);
+    }
+  }
 }
 
 }  // namespace

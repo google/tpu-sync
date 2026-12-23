@@ -260,6 +260,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":host_meminfo",
+        ":host_slab_allocator",
         ":logical_block_manager",
         ":pool_layout",
         ":transfer_plan",

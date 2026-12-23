@@ -2513,26 +2513,26 @@ TEST(TilingReferenceLargeTest, ParallelPathMatchesReference) {
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
   // Permuted 3D layouts crossing the 8 MB parallelization threshold:
-  // k_cont == 0 (minor-contiguous, e.g. MoE wo), k_cont == 1 (permuted
-  // col-major), and k_cont == 2 (outer-contiguous, e.g. MoE wi_0/wi_1).
+  // k_cont == 0 (minor-contiguous), k_cont == 1 (permuted col-major), and
+  // k_cont == 2 (outer-contiguous).
   CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
-                            xla::BF16, {64, 116, 1024}, {2, 0, 1},
+                            xla::BF16, {64, 100, 1024}, {2, 0, 1},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
   CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
-                            xla::BF16, {65, 115, 1025}, {2, 0, 1},
+                            xla::BF16, {65, 101, 1025}, {2, 0, 1},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
   CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
-                            xla::BF16, {65, 1025, 115}, {0, 2, 1},
+                            xla::BF16, {65, 1025, 101}, {0, 2, 1},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
   CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
-                            xla::BF16, {64, 1024, 116}, {1, 0, 2},
+                            xla::BF16, {64, 1024, 100}, {1, 0, 2},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
   CheckAgainstReference(xla::ShapeUtil::MakeShapeWithDenseLayout(
-                            xla::BF16, {65, 1025, 115}, {1, 0, 2},
+                            xla::BF16, {65, 1025, 101}, {1, 0, 2},
                             {xla::Tile({8, 128}), xla::Tile({2, 1})}),
                         /*cross_check_xla=*/false);
   // Outer-contiguous with fewer tiles than worker chunks (splits along L).
@@ -2596,10 +2596,10 @@ TEST(TilingReferenceTest, All3DPermutationsAnd4DPermutedMatchReference) {
 
   // Public standard predicates must stay unchanged for non-standard 3D orders.
   const xla::Shape wi = xla::ShapeUtil::MakeShapeWithDenseLayout(
-      xla::BF16, {64, 7168, 116}, {1, 0, 2},
+      xla::BF16, {64, 4096, 100}, {1, 0, 2},
       {xla::Tile({8, 128}), xla::Tile({2, 1})});
   const xla::Shape wo = xla::ShapeUtil::MakeShapeWithDenseLayout(
-      xla::BF16, {64, 116, 7168}, {2, 0, 1},
+      xla::BF16, {64, 100, 4096}, {2, 0, 1},
       {xla::Tile({8, 128}), xla::Tile({2, 1})});
   EXPECT_FALSE(IsStandardRowMajorTiled(wi, wi.layout()));
   EXPECT_FALSE(IsStandardColMajorTiled(wi, wi.layout()));

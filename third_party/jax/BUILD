@@ -28,6 +28,7 @@ cc_library(
         ":jax_1101": ["RAIDEN_JAX=1101"],
         ":jax_1102": ["RAIDEN_JAX=1102"],
         ":jax_1200": ["RAIDEN_JAX=1200"],
+        ":jax_1201": ["RAIDEN_JAX=1201"],
         "//conditions:default": ["RAIDEN_JAX=1102"],
     }),
 )
@@ -65,4 +66,9 @@ config_setting(
 config_setting(
     name = "jax_1200",
     define_values = {"raiden_jax": "1200"},
+)
+
+config_setting(
+    name = "jax_1201",
+    define_values = {"raiden_jax": "1201"},
 )

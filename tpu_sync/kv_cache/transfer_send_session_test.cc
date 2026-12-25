@@ -22,6 +22,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -988,6 +989,69 @@ TEST(TransferSendSessionTest, HostSourceFinishedBeforeStartPushIssuesNothing) {
               StatusIs(absl::StatusCode::kCancelled));
   EXPECT_EQ(base.h2h_calls(), 0);
   EXPECT_EQ(base.d2h_calls(), 0);
+}
+
+TEST(TransferSendSessionTest, CancelReadRacesWithPull) {
+  FakeSendBase base(/*num_layers=*/1, /*host_blocks=*/4);
+  std::unique_ptr<StagingBlockAllocator> allocator =
+      CreateHostPoolAllocator(base);
+  const auto now = std::chrono::steady_clock::now();
+  absl::StatusOr<std::shared_ptr<TransferSendSession>> created =
+      TransferSendSession::Create(
+          &base, allocator.get(), /*uuid=*/202, /*block_ids=*/{2, 0},
+          now + std::chrono::seconds(60), now, BlockLocation::kHost);
+  ASSERT_TRUE(created.ok());
+  std::shared_ptr<TransferSendSession> session = *created;
+
+  absl::Notification start;
+  std::future<bool> cancel = std::async(std::launch::async, [&] {
+    start.WaitForNotification();
+    return session->TryCancelRead();
+  });
+  std::future<bool> pull = std::async(std::launch::async, [&] {
+    start.WaitForNotification();
+    try {
+      session->ValidateAndBeginPull({2, 0}, std::chrono::steady_clock::now());
+      return true;
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  });
+  start.Notify();
+  const bool cancelled = cancel.get();
+  const bool admitted = pull.get();
+  ASSERT_NE(cancelled, admitted);
+  if (cancelled) {
+    EXPECT_TRUE(session->GetDoneFuture().IsReady());
+    EXPECT_THAT(session->GetStatus(), StatusIs(absl::StatusCode::kCancelled));
+    EXPECT_EQ(session->Details().phase, "await_pull");
+    EXPECT_EQ(session->Details().reason,
+              TransferSendSession::kReadWithdrawnReason);
+  } else {
+    EXPECT_FALSE(session->TryCancelRead());
+    EXPECT_FALSE(session->IsDraining());
+    session->Finish();
+  }
+}
+
+TEST(TransferSendSessionTest, CancelReadAfterPullAdmittedReturnsFalse) {
+  FakeSendBase base(/*num_layers=*/1, /*host_blocks=*/4);
+  base.SetManualH2h(true);
+  std::unique_ptr<StagingBlockAllocator> allocator =
+      CreateHostPoolAllocator(base);
+  std::shared_ptr<TransferSendSession> session =
+      CreateHostSendSession(base, allocator.get());
+
+  EXPECT_FALSE(session->TryCancelRead());
+  EXPECT_FALSE(session->IsDraining());
+
+  session->StartPush({"127.0.0.1:9000"}, /*src_block_ids=*/{2, 0},
+                     /*dst_block_ids=*/{1, 3});
+  ASSERT_TRUE(base.WaitForH2hCalls(1, absl::Seconds(2)));
+  EXPECT_FALSE(session->TryCancelRead());
+  EXPECT_FALSE(session->IsDraining());
+  base.CompleteH2h(0, std::vector<int>{2, 0});
+  ABSL_EXPECT_OK(session->GetDoneFuture().Await());
 }
 
 }  // namespace

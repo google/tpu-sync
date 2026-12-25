@@ -429,6 +429,15 @@ class HostMemoryReadTest(unittest.TestCase):
     self.assertEqual(impl.calls[2], ("r", 7, "h", [1, 2], [5, 6], 1, host))
     self.assertEqual(impl.calls[3], ("r", 8, "h", [3], [9], 1, device))
 
+  def test_cancel_read_delegates_to_impl(self):
+    manager = object.__new__(kv_cache_manager.KVCacheManager)
+    impl = mock.Mock()
+    manager._impl = impl  # pylint: disable=protected-access
+    impl.cancel_read.side_effect = [True, False]
+    self.assertIs(manager.cancel_read(201), True)
+    self.assertIs(manager.cancel_read(201), False)
+    self.assertEqual(impl.cancel_read.call_args_list, [mock.call(201)] * 2)
+
 
 if __name__ == "__main__":
   unittest.main()

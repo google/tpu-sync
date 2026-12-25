@@ -660,6 +660,19 @@ int64_t KVCacheManagerWithTransfer::NotifyForRead(
   return static_cast<int64_t>(uuid);
 }
 
+bool KVCacheManagerWithTransfer::CancelRead(uint64_t uuid) {
+  std::shared_ptr<TransferSendSession> send;
+  {
+    absl::MutexLock lock(mu_);
+    auto it = sessions_.find(uuid);
+    if (it == sessions_.end() || it->second.role != SessionRole::kTransfer) {
+      return false;
+    }
+    send = std::dynamic_pointer_cast<TransferSendSession>(it->second.session);
+  }
+  return send != nullptr && send->TryCancelRead();
+}
+
 absl::Status KVCacheManagerWithTransfer::EmplaceRecvSessionLocked(
     uint64_t uuid, absl::string_view req_id,
     const std::shared_ptr<TransferReceiveSession>& session,
@@ -1430,6 +1443,14 @@ CompleteReadResult KVCacheManagerWithTransfer::CompleteReadWithDetails() {
   }
   for (const std::string& req_id : completions.failed) {
     auto details_it = completions.details.find(req_id);
+    if (details_it != completions.details.end()) {
+      const auto& detail = details_it->second;
+      if (detail.code == "CANCELLED" && detail.phase == "await_pull" &&
+          detail.reason == TransferSendSession::kReadWithdrawnReason) {
+        VLOG(1) << "Host read withdrawn before pull, req_id=" << req_id;
+        continue;
+      }
+    }
     LOG(WARNING) << DescribeFailure(
         req_id, details_it != completions.details.end() ? details_it->second
                                                         : TransferDetails{});

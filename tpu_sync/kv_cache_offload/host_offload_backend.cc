@@ -477,19 +477,27 @@ bool HostOffloadBackend::InsertBestEffortUpdate(
         }
         continue;
       }
-      if (metadata_.has_value()) {
-        if (const RaidenBlockId* stale =
-                lru_cache_.PeekIncludingCandidates(hash)) {
-          ClearMetadataEntry(*stale);
+      const RaidenBlockId new_slice =
+          i < slices.size() ? slices[i] : RaidenBlockId();
+      if (const RaidenBlockId* stale =
+              lru_cache_.PeekIncludingCandidates(hash)) {
+        ClearMetadataEntry(*stale);
+        const bool reusing_host_block =
+            IsHostResidentStatus(new_slice.status) &&
+            new_slice.host_block_id == stale->host_block_id;
+        if (raiden_controller_ != nullptr &&
+            IsHostResidentStatus(stale->status) && !reusing_host_block) {
+          absl::Status status =
+              raiden_controller_->DeallocateBlockIds({stale->host_block_id});
+          if (!status.ok()) {
+            LOG(WARNING) << "Failed to deallocate host block ID "
+                         << stale->host_block_id << ": " << status.message();
+          }
         }
       }
-      std::optional<std::pair<std::string, RaidenBlockId>> evicted;
-      if (i < slices.size()) {
-        evicted = lru_cache_.Put(hash, slices[i]);
-        SetMetadataEntry(hash, slices[i]);
-      } else {
-        evicted = lru_cache_.Put(hash, RaidenBlockId());
-      }
+      std::optional<std::pair<std::string, RaidenBlockId>> evicted =
+          lru_cache_.Put(hash, new_slice);
+      SetMetadataEntry(hash, new_slice);
       if (evicted.has_value()) {
         evicted_hashes.push_back(std::move(evicted->first));
       }
@@ -564,18 +572,25 @@ bool HostOffloadBackend::InsertAndPin(
   for (auto it = new_indices.rbegin(); it != new_indices.rend(); ++it) {
     size_t i = *it;
     const std::string& hash = block_hashes[i];
-    if (metadata_.has_value()) {
-      if (const RaidenBlockId* stale =
-              lru_cache_.PeekIncludingCandidates(hash)) {
-        ClearMetadataEntry(*stale);
+    const RaidenBlockId new_slice =
+        i < slices.size() ? slices[i] : RaidenBlockId();
+    if (const RaidenBlockId* stale = lru_cache_.PeekIncludingCandidates(hash)) {
+      ClearMetadataEntry(*stale);
+      const bool reusing_host_block =
+          IsHostResidentStatus(new_slice.status) &&
+          new_slice.host_block_id == stale->host_block_id;
+      if (raiden_controller_ != nullptr &&
+          IsHostResidentStatus(stale->status) && !reusing_host_block) {
+        absl::Status status =
+            raiden_controller_->DeallocateBlockIds({stale->host_block_id});
+        if (!status.ok()) {
+          LOG(WARNING) << "Failed to deallocate host block ID "
+                       << stale->host_block_id << ": " << status.message();
+        }
       }
     }
-    if (i < slices.size()) {
-      lru_cache_.Put(hash, slices[i]);
-      SetMetadataEntry(hash, slices[i]);
-    } else {
-      lru_cache_.Put(hash, RaidenBlockId());
-    }
+    lru_cache_.Put(hash, new_slice);
+    SetMetadataEntry(hash, new_slice);
   }
 
   for (size_t idx = 0; idx < new_indices.size(); ++idx) {

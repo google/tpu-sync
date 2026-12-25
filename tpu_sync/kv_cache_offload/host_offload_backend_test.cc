@@ -2456,6 +2456,75 @@ TEST(HostOffloadBackendTest, HostPoolBlocksGaugeIsNoOpWithoutController) {
   EXPECT_EQ(gauges.num_calls(), 0);
 }
 
+struct DemotedCandidateFixture {
+  RaidenId node_id{"node_job", "0", "data", 0};
+  std::unique_ptr<controller::RaidenController> controller;
+  std::unique_ptr<HostOffloadBackendTest::Backend> backend;
+  int host_id = -1;
+};
+
+std::unique_ptr<DemotedCandidateFixture> MakeDemotedCandidateFixture() {
+  auto f = std::make_unique<DemotedCandidateFixture>();
+  ::tpu_sync::rpc::RaidenIdProto unit_proto;
+  unit_proto.set_job_name(f->node_id.job_name);
+  unit_proto.set_job_replica_id(f->node_id.job_replica_id);
+  unit_proto.set_data_name(f->node_id.data_name);
+  unit_proto.set_data_replica_idx(f->node_id.data_replica_idx);
+  auto created = controller::RaidenController::Create(
+      unit_proto, /*num_blocks=*/4, /*num_shards=*/1,
+      /*shard_size_bytes=*/1024);
+  CHECK_OK(created.status());
+  f->controller = std::move(*created);
+  f->backend = std::make_unique<HostOffloadBackendTest::Backend>(
+      /*capacity=*/2, /*metadata=*/std::nullopt, f->node_id,
+      f->controller.get());
+
+  auto allocated = f->controller->AllocateBlockIds(1);
+  CHECK_OK(allocated.status());
+  f->host_id = (*allocated)[0];
+
+  CHECK(f->backend->Insert(
+      {"cand"}, {RaidenBlockId(f->node_id, f->host_id, BlockStatus::HOST)}));
+  CHECK(f->backend->Insert(
+      {"hbm1", "hbm2"},
+      {RaidenBlockId(f->node_id, -1, 1, BlockStatus::HBM),
+       RaidenBlockId(f->node_id, -1, 2, BlockStatus::HBM)}));
+  return f;
+}
+
+TEST(HostOffloadBackendTest, ReinsertingCandidateFreesReplacedHostBlock) {
+  for (InsertOption option :
+       {InsertOption::kInsertAndPin, InsertOption::kBestEffortUpdate}) {
+    auto f = MakeDemotedCandidateFixture();
+    ASSERT_THAT(HostOffloadBackendTest::GetEvictCandidateKeys(*f->backend),
+                UnorderedElementsAre("cand"));
+    ASSERT_EQ(f->controller->num_free_blocks(), 3);
+
+    ASSERT_TRUE(f->backend->Insert(
+        {"cand"}, {RaidenBlockId(f->node_id, -1, 7, BlockStatus::HBM)},
+        option));
+    EXPECT_EQ(f->controller->num_free_blocks(), 4);
+    TF_ASSERT_OK_AND_ASSIGN(std::vector<int> all_ids,
+                         f->controller->AllocateBlockIds(4));
+    ABSL_ASSERT_OK(f->controller->DeallocateBlockIds(all_ids));
+  }
+}
+
+TEST(HostOffloadBackendTest, ReinsertingCandidatePreservesReusedHostBlock) {
+  for (InsertOption option :
+       {InsertOption::kInsertAndPin, InsertOption::kBestEffortUpdate}) {
+    auto f = MakeDemotedCandidateFixture();
+    ASSERT_THAT(HostOffloadBackendTest::GetEvictCandidateKeys(*f->backend),
+                UnorderedElementsAre("cand"));
+    ASSERT_EQ(f->controller->num_free_blocks(), 3);
+
+    ASSERT_TRUE(f->backend->Insert(
+        {"cand"}, {RaidenBlockId(f->node_id, f->host_id, BlockStatus::HOST)},
+        option));
+    EXPECT_EQ(f->controller->num_free_blocks(), 3);
+  }
+}
+
 }  // namespace
 }  // namespace kv_cache
 }  // namespace tpu_raiden

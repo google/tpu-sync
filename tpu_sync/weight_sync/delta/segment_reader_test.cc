@@ -789,5 +789,107 @@ TEST(ApplySegmentTest, MultiPageWithEmptyLeadingAndMiddlePages) {
   EXPECT_EQ(dest, tail_bytes);
 }
 
+TEST(ApplySegmentPacked4BitTest, UpdatesSharedAndContiguousBytesIdempotently) {
+  const SegmentLayout layout = LayoutOrDie(4, 4, /*element_size=*/1);
+  const std::vector<uint8_t> old_bytes = {0x12, 0x34, 0x56, 0x78};
+  const std::vector<uint8_t> new_bytes = {0xAB, 0x34, 0xCD, 0x9E};
+  const std::vector<uint32_t> segment = Encode(layout, old_bytes, new_bytes);
+  TF_ASSERT_OK_AND_ASSIGN(const ValidatedSegment validated,
+                       ValidateSegment(layout, segment));
+
+  // Byte 0 holds (elem0.low, elem2.low); byte 1 holds (elem0.high, elem2.high).
+  // Byte 2 receives elem3 via contiguous-pair fast path (nibbles 4, 5).
+  // Byte 3 holds untouched nibbles (0xE, 0xF).
+  std::vector<uint8_t> destination = {0x00, 0x00, 0x00, 0xEF};
+  auto mapper = [](absl::Span<const uint64_t> nibble_indices,
+                   absl::Span<uint64_t> positions) {
+    for (size_t i = 0; i < nibble_indices.size(); ++i) {
+      switch (nibble_indices[i]) {
+        case 0:
+          positions[i] = 0;  // byte 0 low
+          break;
+        case 1:
+          positions[i] = 2;  // byte 1 low
+          break;
+        case 4:
+          positions[i] = 1;  // byte 0 high
+          break;
+        case 5:
+          positions[i] = 3;  // byte 1 high
+          break;
+        case 6:
+          positions[i] = 4;  // byte 2 low
+          break;
+        case 7:
+          positions[i] = 5;  // byte 2 high
+          break;
+        default:
+          positions[i] = kSkipElement;
+          break;
+      }
+    }
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      const ApplyResult first,
+      ApplySegment(validated, absl::MakeSpan(destination), mapper,
+                   ApplyMode::kPacked4BitNibbles));
+  EXPECT_EQ(first.applied_elements, 3);
+  EXPECT_EQ(first.skipped_elements, 0);
+  EXPECT_THAT(destination, testing::ElementsAre(0xDB, 0xCA, 0x9E, 0xEF));
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      const ApplyResult second,
+      ApplySegment(validated, absl::MakeSpan(destination), mapper,
+                   ApplyMode::kPacked4BitNibbles));
+  EXPECT_EQ(second.applied_elements, 3);
+  EXPECT_THAT(destination, testing::ElementsAre(0xDB, 0xCA, 0x9E, 0xEF));
+}
+
+TEST(ApplySegmentPacked4BitTest, RejectsInvalidMappingsAndTwoByteSegments) {
+  const SegmentLayout layout1 = LayoutOrDie(4, 4, /*element_size=*/1);
+  const std::vector<uint8_t> old1 = {0, 0, 0, 0};
+  const std::vector<uint8_t> new1 = {0xAB, 0, 0, 0};
+  const std::vector<uint32_t> seg1 = Encode(layout1, old1, new1);
+  TF_ASSERT_OK_AND_ASSIGN(const ValidatedSegment val1,
+                       ValidateSegment(layout1, seg1));
+
+  std::vector<uint8_t> dest(2, 0x55);
+  EXPECT_THAT(
+      ApplySegment(
+          val1, absl::MakeSpan(dest),
+          [](absl::Span<const uint64_t>, absl::Span<uint64_t> pos) {
+            pos[0] = kSkipElement;
+            pos[1] = 0;
+          },
+          ApplyMode::kPacked4BitNibbles),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+  for (const uint64_t bad_nib : {uint64_t{4}, kSkipElement - 1}) {
+    EXPECT_THAT(
+        ApplySegment(
+            val1, absl::MakeSpan(dest),
+            [bad_nib](absl::Span<const uint64_t>, absl::Span<uint64_t> pos) {
+              pos[0] = 0;
+              pos[1] = bad_nib;
+            },
+            ApplyMode::kPacked4BitNibbles),
+        StatusIs(absl::StatusCode::kOutOfRange));
+  }
+  EXPECT_THAT(dest, Each(0x55));
+
+  const SegmentLayout layout2 = LayoutOrDie(4, 4, /*element_size=*/2);
+  const std::vector<uint8_t> old2(8, 0);
+  std::vector<uint8_t> new2 = old2;
+  new2[0] = 1;
+  const std::vector<uint32_t> seg2 = Encode(layout2, old2, new2);
+  TF_ASSERT_OK_AND_ASSIGN(const ValidatedSegment val2,
+                       ValidateSegment(layout2, seg2));
+  EXPECT_THAT(
+      ApplySegment(
+          val2, absl::MakeSpan(dest),
+          [](absl::Span<const uint64_t>, absl::Span<uint64_t>) {},
+          ApplyMode::kPacked4BitNibbles),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync::delta

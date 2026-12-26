@@ -571,23 +571,38 @@ absl::Status WeightSynchronizerBase::InitDeltaLayers(
             absl::StrCat(context, "shard ", i, " shape is not an array"));
       }
       const xla::PrimitiveType element_type = shape.element_type();
-      if (xla::primitive_util::IsSubByteNonPredType(element_type) ||
-          xla::primitive_util::IsF6Type(element_type) ||
-          xla::primitive_util::StorageBitWidth(element_type) < 8 ||
-          xla::primitive_util::StorageBitWidth(element_type) % 8 != 0) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            context, "shard ", i, " element type ",
-            xla::primitive_util::LowercasePrimitiveTypeName(element_type),
-            " is not byte-sized"));
-      }
-      const int64_t elem_bytes =
-          xla::primitive_util::StorageBitWidth(element_type) / 8;
-      if (elem_bytes != 1 && elem_bytes != 2) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            context,
-            "only layers with 1-byte or 2-byte elements can be delta-encoded, "
-            "got ",
-            elem_bytes, " bytes"));
+      const bool packed_4bit =
+          shape.has_layout() && IsPacked4Bit(shape, shape.layout());
+      int64_t elem_bytes = 0;
+      std::vector<int64_t> expected_box_size(shape.dimensions().begin(),
+                                             shape.dimensions().end());
+      if (packed_4bit) {
+        if (expected_box_size.empty() || expected_box_size.back() % 2 != 0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              context, "shard ", i, " packed 4-bit shape [",
+              absl::StrJoin(shape.dimensions(), ","),
+              "] must have an even last dimension for byte-pair delta sync"));
+        }
+        expected_box_size.back() /= 2;
+        elem_bytes = 1;
+      } else {
+        if (xla::primitive_util::IsSubByteNonPredType(element_type) ||
+            xla::primitive_util::IsF6Type(element_type) ||
+            xla::primitive_util::StorageBitWidth(element_type) < 8 ||
+            xla::primitive_util::StorageBitWidth(element_type) % 8 != 0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              context, "shard ", i, " element type ",
+              xla::primitive_util::LowercasePrimitiveTypeName(element_type),
+              " is not byte-sized"));
+        }
+        elem_bytes = xla::primitive_util::StorageBitWidth(element_type) / 8;
+        if (elem_bytes != 1 && elem_bytes != 2) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              context,
+              "only layers with 1-byte or 2-byte elements can be delta-encoded, "
+              "got ",
+              elem_bytes, " bytes"));
+        }
       }
       if (element_size == 0) {
         element_size = static_cast<uint32_t>(elem_bytes);
@@ -598,11 +613,13 @@ absl::Status WeightSynchronizerBase::InitDeltaLayers(
                          element_size, "-byte elements"));
       }
       if (!std::equal(box.size.begin(), box.size.end(),
-                      shape.dimensions().begin(), shape.dimensions().end())) {
+                      expected_box_size.begin(), expected_box_size.end())) {
         return absl::InvalidArgumentError(absl::StrCat(
             context, "shard ", i, " box size [", absl::StrJoin(box.size, ","),
-            "] differs from the device buffer's shape [",
-            absl::StrJoin(shape.dimensions(), ","), "]"));
+            "] differs from the ",
+            packed_4bit ? "packed byte-pair shape ["
+                        : "device buffer's shape [",
+            absl::StrJoin(expected_box_size, ","), "]"));
       }
       absl::StatusOr<std::vector<delta::tiling::ElementBox>> source_boxes =
           delta::tiling::SourceBoxesOfPatchSegments(
@@ -3505,6 +3522,19 @@ WeightSynchronizerBase::ValidateDeltaShard(
   out.layout = *std::move(layout);
   out.segments.reserve(num_segments);
   out.mappers.reserve(num_segments);
+  const bool packed_4bit = out.layout->is_packed_4bit();
+  std::vector<int64_t> mapper_global = patch.global_dimensions;
+  delta::tiling::ElementBox mapper_dest = plan.destination_box;
+  if (packed_4bit) {
+    if (mapper_global.empty() ||
+        mapper_global.back() > std::numeric_limits<int64_t>::max() / 2) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          context, "packed 4-bit global dimensions overflow nibble indexing"));
+    }
+    mapper_global.back() *= 2;
+    mapper_dest.start.back() *= 2;
+    mapper_dest.size.back() *= 2;
+  }
   for (size_t j = 0; j < num_segments; ++j) {
     const absl::Span<const uint32_t> seg_words =
         words.subspan(j * segment_words, segment_words);
@@ -3523,10 +3553,14 @@ WeightSynchronizerBase::ValidateDeltaShard(
           delta::SegmentStatusName(segment->status()),
           "; the sender must send this round in full"));
     }
+    delta::tiling::ElementBox mapper_source = plan.source_boxes[j];
+    if (packed_4bit) {
+      mapper_source.start.back() *= 2;
+      mapper_source.size.back() *= 2;
+    }
     absl::StatusOr<delta::tiling::TiledIndexMapper> mapper =
-        delta::tiling::TiledIndexMapper::Create(
-            patch.global_dimensions, plan.source_boxes[j], plan.destination_box,
-            *out.layout);
+        delta::tiling::TiledIndexMapper::Create(mapper_global, mapper_source,
+                                                mapper_dest, *out.layout);
     if (!mapper.ok()) {
       return absl::Status(
           mapper.status().code(),
@@ -3547,6 +3581,9 @@ absl::StatusOr<uint64_t> WeightSynchronizerBase::ApplyValidatedDeltaShard(
   const absl::Span<uint8_t> staging(
       const_cast<uint8_t*>(weight_shard.host_ptr),
       validated.layout->staging_bytes());
+  const delta::ApplyMode mode = validated.layout->is_packed_4bit()
+                                    ? delta::ApplyMode::kPacked4BitNibbles
+                                    : delta::ApplyMode::kElements;
   uint64_t shard_applied = 0;
   for (size_t j = 0; j < validated.segments.size(); ++j) {
     const delta::tiling::TiledIndexMapper& mapper = validated.mappers[j];
@@ -3557,7 +3594,8 @@ absl::StatusOr<uint64_t> WeightSynchronizerBase::ApplyValidatedDeltaShard(
             [&mapper](absl::Span<const uint64_t> source_indices,
                       absl::Span<uint64_t> positions) {
               mapper.MapSorted(source_indices, positions);
-            }));
+            },
+            mode));
     shard_applied += result.applied_elements;
   }
   return shard_applied;

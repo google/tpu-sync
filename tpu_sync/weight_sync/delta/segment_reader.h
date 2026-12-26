@@ -51,6 +51,18 @@ inline constexpr size_t kMaxMapBatch = 4096;
 using MapSortedFn = absl::FunctionRef<void(
     absl::Span<const uint64_t> source_indices, absl::Span<uint64_t> positions)>;
 
+// How ApplySegment() maps segment entries into `destination`.
+enum class ApplyMode {
+  // Each segment entry maps one-to-one to a byte offset via `map`.
+  kElements,
+  // Each 1-byte segment entry holds two packed 4-bit nibbles (even column in
+  // bits [3:0], odd column in bits [7:4]). ApplySegment() expands each entry
+  // index `i` to ascending nibble indices `(2*i, 2*i + 1)`, passes them to
+  // `map` (which returns destination nibble offsets: byte `pos >> 1`, bit shift
+  // `(pos & 1) * 4`, or kSkipElement for both), and updates each nibble.
+  kPacked4BitNibbles,
+};
+
 struct ValidateOptions {
   // When set, the segment's base generation must equal this value. Only
   // checked for segments with status kOk, the only ones that have a base.
@@ -90,7 +102,7 @@ class ValidatedSegment {
       const ValidateOptions& options);
   friend absl::StatusOr<ApplyResult> ApplySegment(
       const ValidatedSegment& segment, absl::Span<uint8_t> destination,
-      MapSortedFn map);
+      MapSortedFn map, ApplyMode mode);
 
   ValidatedSegment(const SegmentLayout& layout, const SegmentHeader& header,
                    absl::Span<const uint32_t> entries,
@@ -137,14 +149,15 @@ void MapIdentity(absl::Span<const uint64_t> source_indices,
 //
 // Returns FailedPrecondition if the segment's status is not kOk,
 // InvalidArgument if `destination` overlaps the segment's entries (writing
-// nothing), OutOfRange if `map` returns a position outside `destination`, and
-// DataLoss if the segment's words changed since validation. Never writes
-// outside `destination`. After an OutOfRange or DataLoss error `destination`
-// may hold a mix of old and new values: the caller must treat it as holding no
-// known generation.
-absl::StatusOr<ApplyResult> ApplySegment(const ValidatedSegment& segment,
-                                         absl::Span<uint8_t> destination,
-                                         MapSortedFn map);
+// nothing) or, in kPacked4BitNibbles mode, if the segment element size is not
+// 1 byte or `map` marks only one nibble of a pair as kSkipElement, OutOfRange
+// if `map` returns a position outside `destination`, and DataLoss if the
+// segment's words changed since validation. Never writes outside `destination`.
+// After an OutOfRange or DataLoss error `destination` may hold a mix of old and
+// new values: the caller must treat it as holding no known generation.
+absl::StatusOr<ApplyResult> ApplySegment(
+    const ValidatedSegment& segment, absl::Span<uint8_t> destination,
+    MapSortedFn map, ApplyMode mode = ApplyMode::kElements);
 
 }  // namespace tpu_raiden::weight_sync::delta
 

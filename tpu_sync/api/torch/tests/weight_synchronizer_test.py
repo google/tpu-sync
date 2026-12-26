@@ -2257,6 +2257,161 @@ class WeightSynchronizerDeltaTest(parameterized.TestCase):
     self.assertEqual(ws_dest.staging_generation(0), 0)
     self.assertEqual(ws_dest.staging_generation(1), 0)
 
+  @parameterized.named_parameters(
+      ("auto_h2d", True),
+      ("explicit_h2d", False),
+  )
+  def test_fp4_e2m1fn_x2_delta_rounds(self, auto_h2d: bool):
+    """Verifies uint8 -> float4_e2m1fn_x2 full + multi-segment delta sync."""
+    shapes = ((4, 64, 128), (2, 13, 65))
+    probe = torch.empty(
+        shapes[0], dtype=torch.float4_e2m1fn_x2, device=self.device
+    )
+    if probe.untyped_storage().nbytes() != 2 * probe.nbytes:
+      self.skipTest(
+          "torch.empty(float4_e2m1fn_x2) is not F4-backed here "
+          f"(storage {probe.untyped_storage().nbytes()} for nbytes "
+          f"{probe.nbytes})"
+      )
+    del probe
+
+    old_u8 = []
+    for idx, shape in enumerate(shapes):
+      gen = torch.Generator().manual_seed(93_001 + idx)
+      old_u8.append(
+          torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8)
+      )
+    src_u8 = [[u8.to(self.device)] for u8 in old_u8]
+    dst_fp4 = [
+        [
+            torch.zeros(shape, dtype=torch.uint8)
+            .view(torch.float4_e2m1fn_x2)
+            .to(self.device)
+        ]
+        for shape in shapes
+    ]
+    torch.accelerator.synchronize()
+    for d in dst_fp4:
+      self.assertEqual(d[0].untyped_storage().nbytes(), 2 * d[0].nbytes)
+
+    cap = 16
+    delta_layers = {
+        idx: {
+            "patch_capacity": cap,
+            "sender_shards": [2, 1, 1],
+            "global_shape": list(shape),
+            "shard_offsets": [[0, 0, 0]],
+        }
+        for idx, shape in enumerate(shapes)
+    }
+    ws_source = WeightSynchronizer(
+        src_u8, local_port=0, listener_port=0, bind_ip="127.0.0.1"
+    )
+    self.addCleanup(ws_source.shutdown)
+    ws_dest = WeightSynchronizer(
+        dst_fp4,
+        local_port=0,
+        listener_port=0,
+        bind_ip="127.0.0.1",
+        auto_h2d=auto_h2d,
+        delta_layers=delta_layers,
+    )
+    self.addCleanup(ws_dest.shutdown)
+    self.assertEqual(ws_dest.num_weight_layers, 2)
+    self.assertEqual(ws_dest.num_layers, 4)
+
+    # Round 0: full sync from packed uint8 source into native F4 destination.
+    ws_source.d2h().wait()
+    full_uuid = 93001
+    full_sizes = tuple((idx, u8.nbytes) for idx, u8 in enumerate(old_u8))
+    self._run_layer_transfer(ws_source, ws_dest, full_uuid, full_sizes)
+    if not auto_h2d:
+      ws_dest.h2d(full_uuid)
+    torch.accelerator.synchronize()
+    for idx, expected_u8 in enumerate(old_u8):
+      self.assertEqual(ws_dest.staging_generation(idx), full_uuid)
+      self.assertTrue(
+          torch.equal(dst_fp4[idx][0].cpu().view(torch.uint8), expected_u8),
+          f"full sync mismatch on layer {idx}",
+      )
+
+    # Round 1: delta patch both FP4 layers (2 sender shards each), including
+    # adjacent rows (row 0 and row 1) whose nibbles share device bytes under
+    # T(8,128)(8,1)E(4).
+    delta_uuid = 93002
+    expected_u8_list = [u8.clone() for u8 in old_u8]
+    patch_infos = ws_dest.delta_patch_layers()
+    slice_sizes = [u8.nbytes for u8 in old_u8]
+    patch_transfers = []
+    for info in patch_infos:
+      seg_bytes = info["segments_per_shard"][0] * info["segment_words"] * 4
+      slice_sizes.append(seg_bytes)
+      patch_transfers.append((info["patch_layer_idx"], seg_bytes))
+    ws_delta_src = WeightSynchronizer.test_only_create_cpu_instance(
+        num_layers=4,
+        num_shards=1,
+        slice_byte_size=slice_sizes,
+        local_port=0,
+        listener_port=0,
+        bind_ip="127.0.0.1",
+    )
+    self.addCleanup(ws_delta_src.shutdown)
+
+    total_applied = 0
+    for info in patch_infos:
+      w_idx = info["weight_layer_idx"]
+      p_idx = info["patch_layer_idx"]
+      shape = shapes[w_idx]
+      shard_elems = (shape[0] // 2) * shape[1] * shape[2]
+      row_stride = shape[2]
+      changed_local_indices = sorted({
+          0,
+          1,
+          row_stride,  # shares physical device bytes with row 0
+          row_stride + 1,
+          shard_elems // 2,
+          shard_elems - 1,
+      })
+      seg_chunks = []
+      for s in range(2):
+        entries = []
+        base_flat = s * shard_elems
+        flat_expected = expected_u8_list[w_idx].view(-1)
+        for local_i in changed_local_indices:
+          new_val = (int(flat_expected[base_flat + local_i]) ^ 0xA5) & 0xFF
+          flat_expected[base_flat + local_i] = new_val
+          entries.append((local_i, new_val))
+          total_applied += 1
+        seg_chunks.append(
+            delta_test_util.encode_i8_segment(
+                base_gen=full_uuid,
+                new_gen=delta_uuid,
+                shard_elements=shard_elems,
+                capacity=cap,
+                entries=entries,
+            )
+        )
+      _write_host_bytes(
+          ws_delta_src.get_host_buffer(layer_idx=p_idx, shard_idx=0),
+          b"".join(seg_chunks),
+      )
+
+    self._run_layer_transfer(
+        ws_delta_src, ws_dest, delta_uuid, tuple(patch_transfers)
+    )
+    if not auto_h2d:
+      ws_dest.h2d(delta_uuid)
+    torch.accelerator.synchronize()
+    self.assertEqual(
+        ws_dest.get_metrics()["last_delta_applied_elements"], total_applied
+    )
+    for idx, expected_u8 in enumerate(expected_u8_list):
+      self.assertEqual(ws_dest.staging_generation(idx), delta_uuid)
+      self.assertTrue(
+          torch.equal(dst_fp4[idx][0].cpu().view(torch.uint8), expected_u8),
+          f"delta sync mismatch on layer {idx} (auto_h2d={auto_h2d})",
+      )
+
 
 if __name__ == "__main__":
   absltest.main()

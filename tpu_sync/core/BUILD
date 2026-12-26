@@ -429,6 +429,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
@@ -436,6 +437,7 @@ cc_library(
         # buildcleaner: keep
         "@xla//xla/pjrt/c:pjrt_c_api_raw_buffer_external",
         "//tpu_sync/common:trace",
+        "//tpu_sync/fault_injection:hooks",
         "//tpu_sync/transport:block_transport_delegate",
     ],
 )

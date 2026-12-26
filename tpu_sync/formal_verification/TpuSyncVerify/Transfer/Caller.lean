@@ -237,8 +237,8 @@ Inside a single JAX worker, `NumaAwareKVCacheManager::CompleteReadRaw`
 `NumaAwareKVCacheManager::InitSubManagers` creates one sub-manager by default
 and, under `ENABLE_MULTI_NUMA=1`/`true`, one per device NUMA node (or
 `min(num_ext_nics, total_num_shards_)` when multiple shards share one node on a
-multi-NIC host); the model and its theorems instantiate 1 and 2 sub-managers
-(`twoSubs`). Two sub-manager
+multi-NIC host); the model and its theorems quantify over all independent
+`numSubsP ≥ 1` and `numSubsD ≥ 1`. Two sub-manager
 barrier policies are compared across sequential transfers that reuse the same
 `req_id` (`recycle`):
 * `NumaPolicy.settledCounts` (`process_completion` in `kv_cache_manager.cc`):
@@ -329,10 +329,11 @@ and, across `recycle` (`req_id` reuse), leaks blocks at `num_subs = 1`
 later transfer (`trace_eagerFailSet_partial_fail_desync_premature_doneRecving`).
 Under `NumaPolicy.settledCounts` (`process_completion`), `numa_settledCounts_safe` and
 `numa_settledCounts_maps_clean` prove safety (`NumaSafe`) and full map cleanup
-across unbounded `recycle` rounds for both `num_subs = 1` and `num_subs = 2`,
-both failure policies, and both `StartRead` overloads (`numaSearch`, over
-every event instance, closes on the cyclic multi-round state space with
-`.safe` as a cross-check), while
+across unbounded `recycle` rounds for any independent `numSubsP ≥ 1` and
+`numSubsD ≥ 1`, both failure policies, and both `StartRead` overloads
+(`numaSearch`, over every event instance on small `(numSubsP, numSubsD)`
+instances, closes on the cyclic multi-round state space with `.safe` as a
+cross-check), while
 `numaProcessSettled_expected_numSubs_eq_none` shows that pre-setting
 `req_expected_counts_[req] = num_subs` in `StartRead(remote_descriptors)` is
 observationally redundant.
@@ -357,8 +358,8 @@ observationally redundant.
   below it, assuming one report per NUMA sub-manager per transfer (its **N1**,
   this assumption applied per sub-manager) and proving that
   `NumaPolicy.settledCounts` turns those reports into exactly one worker-level
-  publication, after every sub-manager has settled, also with two
-  sub-managers and under `req_id` reuse.
+  publication, after every sub-manager has settled, for any independent
+  `numSubsP ≥ 1` and `numSubsD ≥ 1` and under `req_id` reuse.
 * **B2 (whole-transfer failure).** A failed pull invalidates every local
   block of the request, so recomputation starts from token 0 and the
   `num_computed_tokens ≠ 0` branch of `Scheduler._update_waiting_for_remote_kv`

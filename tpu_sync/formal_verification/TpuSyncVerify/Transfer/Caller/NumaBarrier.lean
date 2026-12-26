@@ -36,7 +36,8 @@ across arbitrarily many sequential transfers reusing `req_id` (`recycle`).
 ## Main results
 
 * **Safety (`numa_settledCounts_safe`).** Across unbounded `recycle` rounds, for
-  `num_subs ∈ {1, 2}`, both failure policies, and any `Contract`-satisfying
+  any independent `numSubsP ≥ 1` and `numSubsD ≥ 1`, both failure policies, both
+  `StartRead` overloads (`setExpected`), and any `Contract`-satisfying
   connector: HBM is never freed while a sub-manager is still unpublished
   (`numaEarlyFree = false`, discharging `Pipeline` **A4** across sub-managers),
   no blocks leak on P or D (`numaLeakP = false`, `numaLeakD = false`), and D
@@ -49,9 +50,10 @@ across arbitrarily many sequential transfers reusing `req_id` (`recycle`).
   equivalent to leaving it unset (`StartRead(remote_endpoint)`).
 * **Test replay & mutant counterexamples (`trace_settledCounts_*`,
   `trace_eagerFailSet_*`).** Replays the seven `KVCacheManagerWrapperTest`
-  barrier/consensus tests (`setExpected = false`) and
-  `StartReadUnifiedMultiEndpointMultiSubManager` (`setExpected = true`) on
-  `settledCounts`, and refutes `eagerFailSet` on both coupled failure modes:
+  barrier/consensus tests (`setExpected = false`),
+  `StartReadUnifiedMultiEndpointMultiSubManager` (`setExpected = true`), and a
+  3-sub-manager mixed-outcome trace (`trace_settledCounts_three_subs_mixed_outcome`)
+  on `settledCounts`, and refutes `eagerFailSet` on both coupled failure modes:
   early HBM free while a sibling sub-manager's DMA is still in flight
   (`trace_eagerFailSet_recv_early_free`, `trace_eagerFailSet_send_early_free`)
   and stale map state across `req_id` reuse
@@ -71,15 +73,14 @@ across arbitrarily many sequential transfers reusing `req_id` (`recycle`).
   `FaultInjectThrow`) that leave only a subset of sub-managers registered (and
   `req_expected_counts_[req_id]` already set on the descriptors overload), which
   stall the barrier short of `expected` and leave counts behind.
-* **N2 (1 or 2 sub-managers, symmetric on P and D).**
+* **N2 (positive sub-manager counts, independent on P and D).**
   `NumaAwareKVCacheManager::InitSubManagers` creates one sub-manager unless
   `ENABLE_MULTI_NUMA` is `1` or `true`, in which case it creates one per device
   NUMA node (`GetPjRtDeviceNumaNode`), or `min(num_ext_nics, total_num_shards_)`
   round-robin sub-managers when multiple shards share one node on a multi-NIC
-  host. `numaProcessSettled` is written for any `numSubs`, while `numaSys`,
-  `numaSearch`, and `numa_settledCounts_safe` instantiate `twoSubs ∈ {false, true}`
-  (1 or 2 sub-managers, matching on P and D; 3 or more and asymmetric counts are
-  not instantiated, though P and D barriers are independent).
+  host; `CompleteReadRaw` returns early when `num_subs == 0`.
+  `numa_settledCounts_safe` and `numa_settledCounts_maps_clean` quantify over
+  all independent `numSubsP ≥ 1` and `numSubsD ≥ 1`.
 * **N3 (`req_id` reuse only after the previous transfer is released).**
   `recycle` fires only once every sub-manager has settled and both schedulers
   have freed the blocks (implied by `pHeld = false ∧ dHeld = false` under
@@ -133,11 +134,6 @@ structure NumaMgr where
   `NumaAwareKVCacheManager::StartRead(remote_descriptors)`). -/
   reqExpected : Option Nat := none
   deriving Repr, DecidableEq
-
-/-- Number of sub-managers the model instantiates: `1` (always the case when
-`ENABLE_MULTI_NUMA` is unset) or `2` (two NUMA nodes or two data-plane NICs
-with `ENABLE_MULTI_NUMA=1`). Larger counts are not instantiated. -/
-def numaCount (twoSubs : Bool) : Nat := if twoSubs then 2 else 1
 
 /-- `process_completion` in `NumaAwareKVCacheManager::CompleteReadRaw`: once
 `s_count + r_count + f_count >= expected`, emit `failed_recving` if
@@ -236,8 +232,10 @@ structure NumaCfg where
   conn : Connector
   policy : Policy
   numaPolicy : NumaPolicy := .settledCounts
-  /-- `false` = 1 sub-manager; `true` = 2 sub-managers (`numaCount`). -/
-  twoSubs : Bool := true
+  /-- Number of producer sub-managers (`≥ 1`). -/
+  numSubsP : Nat := 2
+  /-- Number of consumer sub-managers (`≥ 1`). -/
+  numSubsD : Nat := 2
   /-- `true` models `StartRead(remote_descriptors)` setting
   `req_expected_counts_[req_id] = sub_managers_.size()`; `false` models
   `StartRead(remote_endpoint)` leaving `req_expected_counts_` unset. -/
@@ -247,14 +245,10 @@ structure NumaCfg where
 per-sub-manager session publications for the active round, and the engine
 schedulers. -/
 structure NumaS where
-  /-- Producer sub-manager 0 publication in the current round. -/
-  sendSub0 : Option Bool := none
-  /-- Producer sub-manager 1 publication in the current round (unused when `!twoSubs`). -/
-  sendSub1 : Option Bool := none
-  /-- Consumer sub-manager 0 publication in the current round. -/
-  recvSub0 : Option Bool := none
-  /-- Consumer sub-manager 1 publication in the current round (unused when `!twoSubs`). -/
-  recvSub1 : Option Bool := none
+  /-- Producer sub-manager publications in the current round (length `numSubsP`). -/
+  sendSubs : List (Option Bool) := []
+  /-- Consumer sub-manager publications in the current round (length `numSubsD`). -/
+  recvSubs : List (Option Bool) := []
   /-- Producer `NumaAwareKVCacheManager` persistent map state for `req_id`. -/
   pMgr : NumaMgr := {}
   /-- Consumer `NumaAwareKVCacheManager` persistent map state for `req_id`. -/
@@ -271,18 +265,20 @@ structure NumaS where
   deriving Repr, DecidableEq
 
 def numaInitDExpected (c : NumaCfg) : Option Nat :=
-  if c.setExpected then some (numaCount c.twoSubs) else none
+  if c.setExpected then some c.numSubsD else none
 
 def numaInit (c : NumaCfg) : NumaS :=
-  { dMgr := { reqExpected := numaInitDExpected c } }
+  { sendSubs := List.replicate c.numSubsP none
+    recvSubs := List.replicate c.numSubsD none
+    dMgr := { reqExpected := numaInitDExpected c } }
 
 inductive NumaEv where
-  /-- Producer sub-manager `sub` (`false` = sub 0, `true` = sub 1) settles with
-  `ok`, polled by `NumaAwareKVCacheManager::CompleteReadRaw` on P. -/
-  | pSub (sub : Bool) (ok : Bool)
-  /-- Consumer sub-manager `sub` (`false` = sub 0, `true` = sub 1) settles with
-  `ok`, polled by `NumaAwareKVCacheManager::CompleteReadRaw` on D. -/
-  | dSub (sub : Bool) (ok : Bool)
+  /-- Producer sub-manager `sub` (`0 ≤ sub < numSubsP`) settles with `ok`,
+  polled by `NumaAwareKVCacheManager::CompleteReadRaw` on P. -/
+  | pSub (sub : Nat) (ok : Bool)
+  /-- Consumer sub-manager `sub` (`0 ≤ sub < numSubsD`) settles with `ok`,
+  polled by `NumaAwareKVCacheManager::CompleteReadRaw` on D. -/
+  | dSub (sub : Nat) (ok : Bool)
   /-- D's next `Scheduler.schedule` promotes the waiting request. -/
   | promote
   /-- D's request leaves the engine (`Scheduler.finish_requests`). -/
@@ -294,23 +290,40 @@ inductive NumaEv where
   | recycle
   deriving Repr, DecidableEq
 
-def allPSubsDone (twoSubs : Bool) (s : NumaS) : Bool :=
-  s.sendSub0.isSome && (!twoSubs || s.sendSub1.isSome)
+/-! ## Sub-manager list counting and aggregate helpers -/
 
-def allDSubsDone (twoSubs : Bool) (s : NumaS) : Bool :=
-  s.recvSub0.isSome && (!twoSubs || s.recvSub1.isSome)
+def countSome : List (Option Bool) → Nat
+  | [] => 0
+  | none :: xs => countSome xs
+  | some _ :: xs => countSome xs + 1
 
-def allPSubsOk (twoSubs : Bool) (s : NumaS) : Bool :=
-  (s.sendSub0 == some true) && (!twoSubs || (s.sendSub1 == some true))
+def countOk : List (Option Bool) → Nat
+  | [] => 0
+  | some true :: xs => countOk xs + 1
+  | _ :: xs => countOk xs
 
-def allDSubsOk (twoSubs : Bool) (s : NumaS) : Bool :=
-  (s.recvSub0 == some true) && (!twoSubs || (s.recvSub1 == some true))
+def countFail : List (Option Bool) → Nat
+  | [] => 0
+  | some false :: xs => countFail xs + 1
+  | _ :: xs => countFail xs
+
+def allSubsDone (xs : List (Option Bool)) : Bool := xs.all Option.isSome
+
+def allSubsOk (xs : List (Option Bool)) : Bool := xs.all (· == some true)
+
+def allPSubsDone (s : NumaS) : Bool := allSubsDone s.sendSubs
+
+def allDSubsDone (s : NumaS) : Bool := allSubsDone s.recvSubs
+
+def allPSubsOk (s : NumaS) : Bool := allSubsOk s.sendSubs
+
+def allDSubsOk (s : NumaS) : Bool := allSubsOk s.recvSubs
 
 /-- Projection onto the single-worker `Caller.S` scheduler state, with aggregate
 publication defined once every participating sub-manager has settled. -/
-def numaToS (twoSubs : Bool) (s : NumaS) : S where
-  sendPub := if allPSubsDone twoSubs s then some (allPSubsOk twoSubs s) else none
-  recvPub := if allDSubsDone twoSubs s then some (allDSubsOk twoSubs s) else none
+def numaToS (s : NumaS) : S where
+  sendPub := if allPSubsDone s then some (allPSubsOk s) else none
+  recvPub := if allDSubsDone s then some (allDSubsOk s) else none
   pHeld := s.pHeld
   dStatus := s.dStatus
   dHeld := s.dHeld
@@ -321,55 +334,49 @@ def numaWithS (s : NumaS) (base : S) : NumaS :=
   { s with pHeld := base.pHeld, dStatus := base.dStatus, dHeld := base.dHeld,
            dFinRecv := base.dFinRecv, dFailRecv := base.dFailRecv }
 
-def numaPSub (c : NumaCfg) (sub : Bool) (ok : Bool) (s : NumaS) : Option NumaS :=
-  if sub && !c.twoSubs then none
-  else
-    let cur := if sub then s.sendSub1 else s.sendSub0
-    if cur.isNone then
-      let (pMgr', rep) := numaStepSend c.numaPolicy (numaCount c.twoSubs) ok s.pMgr
-      let sig := rawToSendSignal c.conn rep
-      let base' := applySend sig (numaToS c.twoSubs s)
-      let s' := if sub then { s with sendSub1 := some ok, pMgr := pMgr' }
-                else { s with sendSub0 := some ok, pMgr := pMgr' }
-      some (numaWithS s' base')
-    else none
+def numaPSub (c : NumaCfg) (sub : Nat) (ok : Bool) (s : NumaS) : Option NumaS :=
+  match s.sendSubs[sub]? with
+  | some none =>
+    let (pMgr', rep) := numaStepSend c.numaPolicy c.numSubsP ok s.pMgr
+    let sig := rawToSendSignal c.conn rep
+    let base' := applySend sig (numaToS s)
+    let s' := { s with sendSubs := s.sendSubs.set sub (some ok), pMgr := pMgr' }
+    some (numaWithS s' base')
+  | _ => none
 
-def numaDSub (c : NumaCfg) (sub : Bool) (ok : Bool) (s : NumaS) : Option NumaS :=
-  if sub && !c.twoSubs then none
-  else
-    let cur := if sub then s.recvSub1 else s.recvSub0
-    if cur.isNone then
-      let (dMgr', rep) := numaStepRecv c.numaPolicy (numaCount c.twoSubs) ok s.dMgr
-      let sig := rawToRecvSignal c.conn rep
-      let base' := applyRecv c.policy sig (numaToS c.twoSubs s)
-      let s' := if sub then { s with recvSub1 := some ok, dMgr := dMgr' }
-                else { s with recvSub0 := some ok, dMgr := dMgr' }
-      some (numaWithS s' base')
-    else none
+def numaDSub (c : NumaCfg) (sub : Nat) (ok : Bool) (s : NumaS) : Option NumaS :=
+  match s.recvSubs[sub]? with
+  | some none =>
+    let (dMgr', rep) := numaStepRecv c.numaPolicy c.numSubsD ok s.dMgr
+    let sig := rawToRecvSignal c.conn rep
+    let base' := applyRecv c.policy sig (numaToS s)
+    let s' := { s with recvSubs := s.recvSubs.set sub (some ok), dMgr := dMgr' }
+    some (numaWithS s' base')
+  | _ => none
 
-def numaPromote (twoSubs : Bool) (s : NumaS) : Option NumaS :=
-  (promote (numaToS twoSubs s)).map (numaWithS s)
+def numaPromote (s : NumaS) : Option NumaS :=
+  (promote (numaToS s)).map (numaWithS s)
 
-def numaFinish (twoSubs : Bool) (s : NumaS) : Option NumaS :=
-  (finish (numaToS twoSubs s)).map (numaWithS s)
+def numaFinish (s : NumaS) : Option NumaS :=
+  (finish (numaToS s)).map (numaWithS s)
 
 def numaRecycle (c : NumaCfg) (s : NumaS) : Option NumaS :=
-  if allPSubsDone c.twoSubs s && allDSubsDone c.twoSubs s && !s.pHeld && !s.dHeld then
+  if allPSubsDone s && allDSubsDone s && !s.pHeld && !s.dHeld then
     let dMgr' := if c.setExpected then
-                   { s.dMgr with reqExpected := some (numaCount c.twoSubs) }
+                   { s.dMgr with reqExpected := some c.numSubsD }
                  else s.dMgr
-    some { sendSub0 := none, sendSub1 := none,
-           recvSub0 := none, recvSub1 := none,
-           pMgr := s.pMgr, dMgr := dMgr',
-           pHeld := true, dStatus := .waitingRemoteKv, dHeld := true,
+    some { sendSubs := List.replicate c.numSubsP none
+           recvSubs := List.replicate c.numSubsD none
+           pMgr := s.pMgr, dMgr := dMgr'
+           pHeld := true, dStatus := .waitingRemoteKv, dHeld := true
            dFinRecv := false, dFailRecv := false }
   else none
 
 def numaStep (c : NumaCfg) (s : NumaS) : NumaEv → Option NumaS
   | .pSub sub ok => numaPSub c sub ok s
   | .dSub sub ok => numaDSub c sub ok s
-  | .promote => numaPromote c.twoSubs s
-  | .finish => numaFinish c.twoSubs s
+  | .promote => numaPromote s
+  | .finish => numaFinish s
   | .recycle => numaRecycle c s
 
 def numaSys (c : NumaCfg) : System NumaS NumaEv := ⟨numaInit c, numaStep c⟩
@@ -379,89 +386,258 @@ def numaSys (c : NumaCfg) : System NumaS NumaEv := ⟨numaInit c, numaStep c⟩
 /-- P frees its HBM while a participating P sub-manager is still unpublished
 (D2H still in flight), or D frees its HBM while a participating D sub-manager is
 still unpublished (H2D still in flight). -/
-def numaEarlyFree (twoSubs : Bool) (s : NumaS) : Bool :=
-  (!allPSubsDone twoSubs s && !s.pHeld) || (!allDSubsDone twoSubs s && !s.dHeld)
+def numaEarlyFree (s : NumaS) : Bool :=
+  (!allPSubsDone s && !s.pHeld) || (!allDSubsDone s && !s.dHeld)
 
 /-- All participating P sub-managers have settled and P still holds the blocks. -/
-def numaLeakP (twoSubs : Bool) (s : NumaS) : Bool :=
-  leakP (numaToS twoSubs s)
+def numaLeakP (s : NumaS) : Bool :=
+  leakP (numaToS s)
 
 /-- All participating D sub-managers have settled and D either keeps the request
 parked with no completion signal or has finished it with the free deferred. -/
-def numaLeakD (twoSubs : Bool) (s : NumaS) : Bool :=
-  leakD (numaToS twoSubs s)
+def numaLeakD (s : NumaS) : Bool :=
+  leakD (numaToS s)
 
 /-- D decodes while not every participating D sub-manager succeeded in the
 current round. -/
-def numaDecodesUnwritten (twoSubs : Bool) (s : NumaS) : Bool :=
-  decodesUnwritten (numaToS twoSubs s)
+def numaDecodesUnwritten (s : NumaS) : Bool :=
+  decodesUnwritten (numaToS s)
 
-def numaViolates (twoSubs : Bool) (s : NumaS) : Bool :=
-  numaEarlyFree twoSubs s || numaLeakP twoSubs s ||
-    numaLeakD twoSubs s || numaDecodesUnwritten twoSubs s
+def numaViolates (s : NumaS) : Bool :=
+  numaEarlyFree s || numaLeakP s || numaLeakD s || numaDecodesUnwritten s
 
-def NumaSafe (twoSubs : Bool) (s : NumaS) : Prop :=
-  numaViolates twoSubs s = false
+def NumaSafe (s : NumaS) : Prop :=
+  numaViolates s = false
+
+/-! ## List-counting and generic `settledCounts` step lemmas -/
+
+theorem countSome_eq_add : ∀ xs : List (Option Bool), countSome xs = countOk xs + countFail xs
+  | [] => rfl
+  | none :: xs => by simp [countSome, countOk, countFail, countSome_eq_add xs]
+  | some true :: xs => by simp [countSome, countOk, countFail, countSome_eq_add xs]; omega
+  | some false :: xs => by simp [countSome, countOk, countFail, countSome_eq_add xs]; omega
+
+theorem countSome_le_length : ∀ xs : List (Option Bool), countSome xs ≤ xs.length
+  | [] => Nat.le_refl 0
+  | none :: xs => by
+    have ih := countSome_le_length xs
+    simp [countSome]; omega
+  | some _ :: xs => by
+    have ih := countSome_le_length xs
+    simp [countSome]; omega
+
+theorem countOk_replicate_none : ∀ n, countOk (List.replicate n none) = 0
+  | 0 => rfl
+  | n + 1 => by simp [List.replicate_succ, countOk, countOk_replicate_none n]
+
+theorem countFail_replicate_none : ∀ n, countFail (List.replicate n none) = 0
+  | 0 => rfl
+  | n + 1 => by simp [List.replicate_succ, countFail, countFail_replicate_none n]
+
+theorem countSome_replicate_none (n : Nat) : countSome (List.replicate n none) = 0 := by
+  rw [countSome_eq_add, countOk_replicate_none, countFail_replicate_none]
+
+theorem allSubsDone_iff_countSome : ∀ xs : List (Option Bool),
+    allSubsDone xs = true ↔ countSome xs = xs.length
+  | [] => by simp [allSubsDone, countSome]
+  | none :: xs => by
+    have hle := countSome_le_length xs
+    simp [allSubsDone, countSome]; omega
+  | some _ :: xs => by
+    have ih := allSubsDone_iff_countSome xs
+    simp [allSubsDone, countSome] at ih ⊢; exact ih
+
+theorem allSubsDone_eq_false_iff_lt (xs : List (Option Bool)) :
+    allSubsDone xs = false ↔ countSome xs < xs.length := by
+  have hle := countSome_le_length xs
+  have hiff := allSubsDone_iff_countSome xs
+  cases hd : allSubsDone xs <;> simp_all <;> omega
+
+theorem allSubsOk_iff_countOk : ∀ xs : List (Option Bool),
+    allSubsOk xs = true ↔ countOk xs = xs.length
+  | [] => by simp [allSubsOk, countOk]
+  | none :: xs => by
+    have hle := countSome_le_length xs
+    have hadd := countSome_eq_add xs
+    simp [allSubsOk, countOk]; omega
+  | some false :: xs => by
+    have hle := countSome_le_length xs
+    have hadd := countSome_eq_add xs
+    simp [allSubsOk, countOk]; omega
+  | some true :: xs => by
+    have ih := allSubsOk_iff_countOk xs
+    simp [allSubsOk, countOk] at ih ⊢; exact ih
+
+theorem allSubsOk_of_done_iff (xs : List (Option Bool)) (hd : countSome xs = xs.length) :
+    allSubsOk xs = true ↔ countFail xs = 0 := by
+  have hadd := countSome_eq_add xs
+  rw [allSubsOk_iff_countOk]; omega
+
+theorem allSubsOk_of_done_eq (xs : List (Option Bool)) (hd : allSubsDone xs = true) :
+    allSubsOk xs = (countFail xs == 0) := by
+  have hcnt := (allSubsDone_iff_countSome xs).mp hd
+  have hiff := allSubsOk_of_done_iff xs hcnt
+  cases ho : allSubsOk xs <;> cases hf : (countFail xs == 0) <;> simp_all
+
+theorem countSome_lt_of_getElem?_none : ∀ {xs : List (Option Bool)} {i : Nat},
+    xs[i]? = some none → countSome xs < xs.length
+  | [], _, h => by simp at h
+  | none :: xs, 0, _ => by
+    have := countSome_le_length xs
+    simp [countSome]; omega
+  | some _ :: xs, 0, h => by simp at h
+  | none :: xs, i + 1, h => by
+    have ih := countSome_lt_of_getElem?_none (by simpa using h)
+    simp [countSome]; omega
+  | some _ :: xs, i + 1, h => by
+    have ih := countSome_lt_of_getElem?_none (by simpa using h)
+    simp [countSome]; omega
+
+theorem countOk_set_none : ∀ {xs : List (Option Bool)} {i : Nat} (ok : Bool),
+    xs[i]? = some none → countOk (xs.set i (some ok)) = countOk xs + if ok then 1 else 0
+  | [], _, _, h => by simp at h
+  | none :: xs, 0, true, _ => by simp [countOk]
+  | none :: xs, 0, false, _ => by simp [countOk]
+  | some _ :: xs, 0, _, h => by simp at h
+  | x :: xs, i + 1, ok, h => by
+    have ih := countOk_set_none ok (by simpa using h)
+    cases x with
+    | none => simp [countOk, ih]
+    | some b => cases b <;> simp [countOk, ih] <;> omega
+
+theorem countFail_set_none : ∀ {xs : List (Option Bool)} {i : Nat} (ok : Bool),
+    xs[i]? = some none → countFail (xs.set i (some ok)) = countFail xs + if ok then 0 else 1
+  | [], _, _, h => by simp at h
+  | none :: xs, 0, true, _ => by simp [countFail]
+  | none :: xs, 0, false, _ => by simp [countFail]
+  | some _ :: xs, 0, _, h => by simp at h
+  | x :: xs, i + 1, ok, h => by
+    have ih := countFail_set_none ok (by simpa using h)
+    cases x with
+    | none => simp [countFail, ih]
+    | some b => cases b <;> simp [countFail, ih] <;> omega
+
+theorem countSome_set_none {xs : List (Option Bool)} {i : Nat} (ok : Bool)
+    (h : xs[i]? = some none) : countSome (xs.set i (some ok)) = countSome xs + 1 := by
+  rw [countSome_eq_add, countOk_set_none ok h, countFail_set_none ok h, countSome_eq_add]
+  cases ok <;> simp <;> omega
+
+private theorem stepSend_stutter {n okCnt failCnt : Nat} {ok : Bool}
+    (hlt : okCnt + failCnt + 1 < n) :
+    numaStepSend .settledCounts n ok { doneSendingCounts := okCnt, failedRecvingCounts := failCnt } =
+      ({ doneSendingCounts := okCnt + if ok then 1 else 0,
+         failedRecvingCounts := failCnt + if ok then 0 else 1 }, none) := by
+  cases ok <;> simp [numaStepSend, numaProcessSettled] <;> omega
+
+private theorem stepSend_settle {n okCnt failCnt : Nat} {ok : Bool}
+    (hn : 0 < n) (heq : okCnt + failCnt + 1 = n) :
+    numaStepSend .settledCounts n ok { doneSendingCounts := okCnt, failedRecvingCounts := failCnt } =
+      ({}, some (if (failCnt + if ok then 0 else 1) = 0 then .doneSending else .failedRecving)) := by
+  cases ok
+  · simp [numaStepSend, numaProcessSettled, show n ≤ okCnt + (failCnt + 1) by omega]
+  · simp [numaStepSend, numaProcessSettled, show n ≤ okCnt + 1 + failCnt by omega]
+    by_cases hf : failCnt = 0
+    · simp [hf, show n ≤ okCnt + 1 by omega, show n ≠ 0 by omega]
+    · simp [hf, show 0 < failCnt by omega]
+
+private theorem stepRecv_stutter {n okCnt failCnt : Nat} {setExp ok : Bool}
+    (hlt : okCnt + failCnt + 1 < n) :
+    numaStepRecv .settledCounts n ok
+        { doneRecvingCounts := okCnt, failedRecvingCounts := failCnt,
+          reqExpected := if setExp then some n else none } =
+      ({ doneRecvingCounts := okCnt + if ok then 1 else 0,
+         failedRecvingCounts := failCnt + if ok then 0 else 1,
+         reqExpected := if setExp then some n else none }, none) := by
+  cases setExp <;> cases ok <;> simp [numaStepRecv, numaProcessSettled] <;> omega
+
+private theorem stepRecv_settle {n okCnt failCnt : Nat} {setExp ok : Bool}
+    (heq : okCnt + failCnt + 1 = n) :
+    numaStepRecv .settledCounts n ok
+        { doneRecvingCounts := okCnt, failedRecvingCounts := failCnt,
+          reqExpected := if setExp then some n else none } =
+      ({}, some (if (failCnt + if ok then 0 else 1) = 0 then .doneRecving else .failedRecving)) := by
+  cases setExp <;> cases ok
+  · simp [numaStepRecv, numaProcessSettled, show n ≤ okCnt + (failCnt + 1) by omega]
+  · simp [numaStepRecv, numaProcessSettled, show n ≤ okCnt + 1 + failCnt by omega]
+    by_cases hf : failCnt = 0
+    · simp [hf, show n ≤ okCnt + 1 by omega]
+    · simp [hf, show 0 < failCnt by omega]
+  · simp [numaStepRecv, numaProcessSettled, show n ≤ okCnt + (failCnt + 1) by omega]
+  · simp [numaStepRecv, numaProcessSettled, show n ≤ okCnt + 1 + failCnt by omega]
+    by_cases hf : failCnt = 0
+    · simp [hf, show n ≤ okCnt + 1 by omega]
+    · simp [hf, show 0 < failCnt by omega]
+
+private theorem rawSend_settled (conn : Connector) (resOk : Bool) :
+    rawToSendSignal conn (some (if resOk then .doneSending else .failedRecving)) =
+      conn.onSend resOk := by
+  cases resOk <;> rfl
+
+private theorem rawRecv_settled (conn : Connector) (resOk : Bool) :
+    rawToRecvSignal conn (some (if resOk then .doneRecving else .failedRecving)) =
+      conn.onRecv resOk := by
+  cases resOk <;> rfl
 
 /-! ## Invariant and safety proof for `NumaPolicy.settledCounts` -/
 
-private def b2n (b : Bool) : Nat := if b then 1 else 0
-
-def pOkCount (twoSubs : Bool) (s : NumaS) : Nat :=
-  b2n (s.sendSub0 == some true) + (if twoSubs then b2n (s.sendSub1 == some true) else 0)
-
-def pFailCount (twoSubs : Bool) (s : NumaS) : Nat :=
-  b2n (s.sendSub0 == some false) + (if twoSubs then b2n (s.sendSub1 == some false) else 0)
-
-def dOkCount (twoSubs : Bool) (s : NumaS) : Nat :=
-  b2n (s.recvSub0 == some true) + (if twoSubs then b2n (s.recvSub1 == some true) else 0)
-
-def dFailCount (twoSubs : Bool) (s : NumaS) : Nat :=
-  b2n (s.recvSub0 == some false) + (if twoSubs then b2n (s.recvSub1 == some false) else 0)
-
 /-- Inductive invariant for `NumaPolicy.settledCounts` under any connector
-meeting `Contract`:
-1. Single-worker `Caller.Inv` holds on `numaToS c.twoSubs s` (stuttering
-   refinement onto `Caller.sys`);
-2. Sub-manager 1 stays `none` when `!c.twoSubs`;
+meeting `Contract` and any independent `numSubsP ≥ 1`, `numSubsD ≥ 1`:
+1. Single-worker `Caller.Inv` holds on `numaToS s` (stuttering refinement onto
+   `Caller.sys`);
+2. `sendSubs.length = c.numSubsP` and `recvSubs.length = c.numSubsD`;
 3. `pHeld = true` before `allPSubsDone` and `dHeld = true` before `allDSubsDone`;
 4. Before `allPSubsDone` (resp. `allDSubsDone`), `pMgr` (resp. `dMgr`) holds the
    exact count of `ok` and `fail` sub-managers in the current round; once all
    participating sub-managers settle, `pMgr = {}` (resp. `dMgr = {}`). -/
 structure NumaInv (c : NumaCfg) (s : NumaS) : Prop where
-  caller : Inv (numaToS c.twoSubs s)
-  p_sub1 : c.twoSubs = false → s.sendSub1 = none
-  d_sub1 : c.twoSubs = false → s.recvSub1 = none
-  p_held : allPSubsDone c.twoSubs s = false → s.pHeld = true
-  d_held : allDSubsDone c.twoSubs s = false → s.dHeld = true
-  p_mgr_active : allPSubsDone c.twoSubs s = false →
-    s.pMgr = { doneSendingCounts := pOkCount c.twoSubs s,
-               failedRecvingCounts := pFailCount c.twoSubs s }
-  p_mgr_done : allPSubsDone c.twoSubs s = true → s.pMgr = {}
-  d_mgr_active : allDSubsDone c.twoSubs s = false →
-    s.dMgr = { doneRecvingCounts := dOkCount c.twoSubs s,
-               failedRecvingCounts := dFailCount c.twoSubs s,
+  caller : Inv (numaToS s)
+  p_len : s.sendSubs.length = c.numSubsP
+  d_len : s.recvSubs.length = c.numSubsD
+  p_held : allPSubsDone s = false → s.pHeld = true
+  d_held : allDSubsDone s = false → s.dHeld = true
+  p_mgr_active : allPSubsDone s = false →
+    s.pMgr = { doneSendingCounts := countOk s.sendSubs,
+               failedRecvingCounts := countFail s.sendSubs }
+  p_mgr_done : allPSubsDone s = true → s.pMgr = {}
+  d_mgr_active : allDSubsDone s = false →
+    s.dMgr = { doneRecvingCounts := countOk s.recvSubs,
+               failedRecvingCounts := countFail s.recvSubs,
                reqExpected := numaInitDExpected c }
-  d_mgr_done : allDSubsDone c.twoSubs s = true → s.dMgr = {}
+  d_mgr_done : allDSubsDone s = true → s.dMgr = {}
 
-theorem numaInv_init (c : NumaCfg) : NumaInv c (numaInit c) where
-  caller := by
-    have h0 : numaToS c.twoSubs (numaInit c) = init := by
-      cases c.twoSubs <;> rfl
-    rw [h0]
-    exact inv_init
-  p_sub1 := by intro _; rfl
-  d_sub1 := by intro _; rfl
-  p_held := by intro _; rfl
-  d_held := by intro _; rfl
-  p_mgr_active := by cases c.twoSubs <;> intro _ <;> rfl
-  p_mgr_done := by cases c.twoSubs <;> simp [numaInit, allPSubsDone]
-  d_mgr_active := by cases c.twoSubs <;> intro _ <;> rfl
-  d_mgr_done := by cases c.twoSubs <;> simp [numaInit, allDSubsDone]
+theorem numaInv_init {c : NumaCfg} (hP : 0 < c.numSubsP) (hD : 0 < c.numSubsD) :
+    NumaInv c (numaInit c) := by
+  have hp0 : allPSubsDone (numaInit c) = false := by
+    unfold allPSubsDone
+    rw [allSubsDone_eq_false_iff_lt]
+    simp [numaInit, countSome_replicate_none, hP]
+  have hd0 : allDSubsDone (numaInit c) = false := by
+    unfold allDSubsDone
+    rw [allSubsDone_eq_false_iff_lt]
+    simp [numaInit, countSome_replicate_none, hD]
+  refine {
+    caller := by
+      have h0 : numaToS (numaInit c) = init := by
+        simp [numaToS, hp0, hd0]
+        rfl
+      rw [h0]
+      exact inv_init
+    p_len := by simp [numaInit]
+    d_len := by simp [numaInit]
+    p_held := by intro _; rfl
+    d_held := by intro _; rfl
+    p_mgr_active := by
+      intro _
+      simp [numaInit, countOk_replicate_none, countFail_replicate_none]
+    p_mgr_done := by rw [hp0]; intro hc; cases hc
+    d_mgr_active := by
+      intro _
+      simp [numaInit, countOk_replicate_none, countFail_replicate_none]
+    d_mgr_done := by rw [hd0]; intro hc; cases hc }
 
 theorem numaInv_safe {c : NumaCfg} {s : NumaS} (h : NumaInv c s) :
-    NumaSafe c.twoSubs s := by
-  have hcs : Safe (numaToS c.twoSubs s) := inv_safe h.caller
+    NumaSafe s := by
+  have hcs : Safe (numaToS s) := inv_safe h.caller
   simp only [Safe, violates, Bool.or_eq_false_iff] at hcs
   obtain ⟨⟨hlp, hld⟩, hdu⟩ := hcs
   simp only [NumaSafe, numaViolates, numaLeakP, numaLeakD, numaDecodesUnwritten,
@@ -469,65 +645,17 @@ theorem numaInv_safe {c : NumaCfg} {s : NumaS} (h : NumaInv c s) :
   simp only [numaEarlyFree, Bool.or_eq_false_iff, Bool.and_eq_false_iff,
     Bool.not_eq_false']
   refine ⟨?_, ?_⟩
-  · cases hp : allPSubsDone c.twoSubs s
+  · cases hp : allPSubsDone s
     · right; exact h.p_held hp
     · left; rfl
-  · cases hd : allDSubsDone c.twoSubs s
+  · cases hd : allDSubsDone s
     · right; exact h.d_held hd
     · left; rfl
 
-private theorem stepSend_1 (ok : Bool) :
-    numaStepSend .settledCounts 1 ok { doneSendingCounts := 0, failedRecvingCounts := 0 } =
-      ({}, some (if ok then .doneSending else .failedRecving)) := by
-  cases ok <;> rfl
-
-private theorem stepSend_2_first (ok : Bool) :
-    numaStepSend .settledCounts 2 ok { doneSendingCounts := 0, failedRecvingCounts := 0 } =
-      ({ doneSendingCounts := b2n ok, failedRecvingCounts := b2n (!ok) }, none) := by
-  cases ok <;> rfl
-
-private theorem stepSend_2_second (prev ok : Bool) :
-    numaStepSend .settledCounts 2 ok
-        { doneSendingCounts := b2n prev, failedRecvingCounts := b2n (!prev) } =
-      ({}, some (if prev && ok then .doneSending else .failedRecving)) := by
-  cases prev <;> cases ok <;> rfl
-
-private theorem rawSend_settled (conn : Connector) (resOk : Bool) :
-    rawToSendSignal conn (some (if resOk then .doneSending else .failedRecving)) =
-      conn.onSend resOk := by
-  cases resOk <;> rfl
-
-private theorem stepRecv_1 (setExp ok : Bool) :
-    numaStepRecv .settledCounts 1 ok
-        { doneRecvingCounts := 0, failedRecvingCounts := 0,
-          reqExpected := if setExp then some 1 else none } =
-      ({}, some (if ok then .doneRecving else .failedRecving)) := by
-  cases setExp <;> cases ok <;> rfl
-
-private theorem stepRecv_2_first (setExp ok : Bool) :
-    numaStepRecv .settledCounts 2 ok
-        { doneRecvingCounts := 0, failedRecvingCounts := 0,
-          reqExpected := if setExp then some 2 else none } =
-      ({ doneRecvingCounts := b2n ok, failedRecvingCounts := b2n (!ok),
-         reqExpected := if setExp then some 2 else none }, none) := by
-  cases setExp <;> cases ok <;> rfl
-
-private theorem stepRecv_2_second (setExp prev ok : Bool) :
-    numaStepRecv .settledCounts 2 ok
-        { doneRecvingCounts := b2n prev, failedRecvingCounts := b2n (!prev),
-          reqExpected := if setExp then some 2 else none } =
-      ({}, some (if prev && ok then .doneRecving else .failedRecving)) := by
-  cases setExp <;> cases prev <;> cases ok <;> rfl
-
-private theorem rawRecv_settled (conn : Connector) (resOk : Bool) :
-    rawToRecvSignal conn (some (if resOk then .doneRecving else .failedRecving)) =
-      conn.onRecv resOk := by
-  cases resOk <;> rfl
-
-private theorem numaToS_withS (twoSubs : Bool) (s : NumaS) (b : S) :
-    numaToS twoSubs (numaWithS s b) =
-      { b with sendPub := (numaToS twoSubs s).sendPub,
-               recvPub := (numaToS twoSubs s).recvPub } := rfl
+private theorem numaToS_withS (s : NumaS) (b : S) :
+    numaToS (numaWithS s b) =
+      { b with sendPub := (numaToS s).sendPub,
+               recvPub := (numaToS s).recvPub } := rfl
 
 private theorem applySend_with_sendPub (sig : Signal) (a : S) (v : Option Bool) :
     applySend sig { a with sendPub := v } = { applySend sig a with sendPub := v } := by
@@ -551,602 +679,401 @@ private theorem applySend_d (sig : Signal) (s : S) :
 
 private theorem numaInv_pStutter_helper {c : NumaCfg} {s sMid : NumaS}
     (h : NumaInv c s)
-    (hts : c.twoSubs = true)
-    (hap0 : allPSubsDone c.twoSubs s = false)
-    (hap1 : allPSubsDone c.twoSubs sMid = false)
-    (hr0 : sMid.recvSub0 = s.recvSub0)
-    (hr1 : sMid.recvSub1 = s.recvSub1)
+    (hlenP : sMid.sendSubs.length = c.numSubsP)
+    (hap0 : allPSubsDone s = false)
+    (hap1 : allPSubsDone sMid = false)
+    (hr : sMid.recvSubs = s.recvSubs)
     (hdm : sMid.dMgr = s.dMgr)
-    (hpm : sMid.pMgr = { doneSendingCounts := pOkCount c.twoSubs sMid,
-                         failedRecvingCounts := pFailCount c.twoSubs sMid })
+    (hpm : sMid.pMgr = { doneSendingCounts := countOk sMid.sendSubs,
+                         failedRecvingCounts := countFail sMid.sendSubs })
     (hfields : sMid.pHeld = s.pHeld ∧ sMid.dStatus = s.dStatus ∧
                sMid.dHeld = s.dHeld ∧ sMid.dFinRecv = s.dFinRecv ∧
                sMid.dFailRecv = s.dFailRecv) :
     NumaInv c sMid := by
-  have had_eq : allDSubsDone c.twoSubs sMid = allDSubsDone c.twoSubs s := by
-    simp [allDSubsDone, hr0, hr1]
-  have haok_d : allDSubsOk c.twoSubs sMid = allDSubsOk c.twoSubs s := by
-    simp [allDSubsOk, hr0, hr1]
-  have htoS : numaToS c.twoSubs sMid = numaToS c.twoSubs s := by
+  have had_eq : allDSubsDone sMid = allDSubsDone s := by simp [allDSubsDone, hr]
+  have haok_d : allDSubsOk sMid = allDSubsOk s := by simp [allDSubsOk, hr]
+  have htoS : numaToS sMid = numaToS s := by
     rcases hfields with ⟨h1, h2, h3, h4, h5⟩
     simp [numaToS, hap0, hap1, had_eq, haok_d, h1, h2, h3, h4, h5]
   refine {
     caller := by rw [htoS]; exact h.caller
-    p_sub1 := by simp [hts]
-    d_sub1 := by simp [hts]
+    p_len := hlenP
+    d_len := by rw [hr]; exact h.d_len
     p_held := by intro _; rw [hfields.1]; exact h.p_held hap0
     d_held := by intro hd; rw [hfields.2.2.1]; exact h.d_held (by rwa [← had_eq])
     p_mgr_active := by intro _; exact hpm
     p_mgr_done := by rw [hap1]; intro hc; cases hc
     d_mgr_active := by
       intro hd
-      have hd0 : allDSubsDone c.twoSubs s = false := by rwa [← had_eq]
-      simpa [hdm, dOkCount, dFailCount, hr0, hr1] using h.d_mgr_active hd0
+      have hd0 : allDSubsDone s = false := by rwa [← had_eq]
+      simpa [hdm, hr] using h.d_mgr_active hd0
     d_mgr_done := by
       intro hd
-      have hd0 : allDSubsDone c.twoSubs s = true := by rwa [← had_eq]
+      have hd0 : allDSubsDone s = true := by rwa [← had_eq]
       simpa [hdm] using h.d_mgr_done hd0 }
 
 private theorem numaInv_pSettled_helper {c : NumaCfg} (hc : Contract c.conn)
     {s sMid : NumaS} {resOk : Bool}
     (h : NumaInv c s)
-    (hap0 : allPSubsDone c.twoSubs s = false)
-    (hap1 : allPSubsDone c.twoSubs sMid = true)
-    (haok : allPSubsOk c.twoSubs sMid = resOk)
-    (hp1 : c.twoSubs = false → sMid.sendSub1 = none)
-    (hr0 : sMid.recvSub0 = s.recvSub0)
-    (hr1 : sMid.recvSub1 = s.recvSub1)
+    (hlenP : sMid.sendSubs.length = c.numSubsP)
+    (hap0 : allPSubsDone s = false)
+    (hap1 : allPSubsDone sMid = true)
+    (haok : allPSubsOk sMid = resOk)
+    (hr : sMid.recvSubs = s.recvSubs)
     (hdm : sMid.dMgr = s.dMgr)
     (hpm : sMid.pMgr = {}) :
-    NumaInv c (numaWithS sMid (applySend (c.conn.onSend resOk) (numaToS c.twoSubs s))) := by
-  have had_eq : allDSubsDone c.twoSubs sMid = allDSubsDone c.twoSubs s := by
-    simp [allDSubsDone, hr0, hr1]
-  have haok_d : allDSubsOk c.twoSubs sMid = allDSubsOk c.twoSubs s := by
-    simp [allDSubsOk, hr0, hr1]
-  have hstep : pOutcome ⟨c.conn, c.policy⟩ resOk (numaToS c.twoSubs s) =
-      some (numaToS c.twoSubs (numaWithS sMid
-        (applySend (c.conn.onSend resOk) (numaToS c.twoSubs s)))) := by
-    have hnone : (numaToS c.twoSubs s).sendPub = none := by simp [numaToS, hap0]
-    have hsp_mid : (numaToS c.twoSubs sMid).sendPub = some resOk := by
-      simp [numaToS, hap1, haok]
-    have hrp_mid : (numaToS c.twoSubs sMid).recvPub = (numaToS c.twoSubs s).recvPub := by
+    NumaInv c (numaWithS sMid (applySend (c.conn.onSend resOk) (numaToS s))) := by
+  have had_eq : allDSubsDone sMid = allDSubsDone s := by simp [allDSubsDone, hr]
+  have haok_d : allDSubsOk sMid = allDSubsOk s := by simp [allDSubsOk, hr]
+  have hstep : pOutcome ⟨c.conn, c.policy⟩ resOk (numaToS s) =
+      some (numaToS (numaWithS sMid (applySend (c.conn.onSend resOk) (numaToS s)))) := by
+    have hnone : (numaToS s).sendPub = none := by simp [numaToS, hap0]
+    have hsp_mid : (numaToS sMid).sendPub = some resOk := by simp [numaToS, hap1, haok]
+    have hrp_mid : (numaToS sMid).recvPub = (numaToS s).recvPub := by
       simp [numaToS, had_eq, haok_d]
-    rw [pOutcome, if_pos hnone, numaToS_withS, hsp_mid, hrp_mid, applySend_with_sendPub]
-    have hrp_apply : (applySend (c.conn.onSend resOk) (numaToS c.twoSubs s)).recvPub =
-        (numaToS c.twoSubs s).recvPub :=
-      (applySend_d (c.conn.onSend resOk) (numaToS c.twoSubs s)).2.2.2.2
+    simp only [pOutcome, hnone, ↓reduceIte]
+    rw [numaToS_withS, hsp_mid, hrp_mid, applySend_with_sendPub]
+    have hrp_apply : (applySend (c.conn.onSend resOk) (numaToS s)).recvPub =
+        (numaToS s).recvPub :=
+      (applySend_d (c.conn.onSend resOk) (numaToS s)).2.2.2.2
     rw [← hrp_apply]
   have hci' := inv_pOutcome (c := ⟨c.conn, c.policy⟩) hc h.caller hstep
   refine {
     caller := hci'
-    p_sub1 := by intro hts; simpa [numaWithS] using hp1 hts
-    d_sub1 := by intro hts; rw [numaWithS, hr1]; exact h.d_sub1 hts
+    p_len := hlenP
+    d_len := by change sMid.recvSubs.length = c.numSubsD; rw [hr]; exact h.d_len
     p_held := by
       intro hp
-      have hp' : allPSubsDone c.twoSubs sMid = false := by
+      have hp' : allPSubsDone sMid = false := by
         simpa [numaWithS, allPSubsDone] using hp
       rw [hap1] at hp'; cases hp'
     d_held := by
       intro hd
-      have hd_s : allDSubsDone c.twoSubs s = false := by
-        simpa [numaWithS, allDSubsDone, hr0, hr1] using hd
+      have hd_s : allDSubsDone s = false := by
+        simpa [numaWithS, allDSubsDone, hr] using hd
       have hdh := h.d_held hd_s
-      have hds := (applySend_d (c.conn.onSend resOk) (numaToS c.twoSubs s)).2.1
+      have hds := (applySend_d (c.conn.onSend resOk) (numaToS s)).2.1
       simpa [numaWithS, numaToS, hdh] using hds
     p_mgr_active := by
       intro hp
-      have hp' : allPSubsDone c.twoSubs sMid = false := by
+      have hp' : allPSubsDone sMid = false := by
         simpa [numaWithS, allPSubsDone] using hp
       rw [hap1] at hp'; cases hp'
     p_mgr_done := by intro _; simpa [numaWithS] using hpm
     d_mgr_active := by
       intro hd
-      have hd_s : allDSubsDone c.twoSubs s = false := by
-        simpa [numaWithS, allDSubsDone, hr0, hr1] using hd
-      simpa [numaWithS, hdm, dOkCount, dFailCount, hr0, hr1] using h.d_mgr_active hd_s
+      have hd_s : allDSubsDone s = false := by
+        simpa [numaWithS, allDSubsDone, hr] using hd
+      simpa [numaWithS, hdm, hr] using h.d_mgr_active hd_s
     d_mgr_done := by
       intro hd
-      have hd_s : allDSubsDone c.twoSubs s = true := by
-        simpa [numaWithS, allDSubsDone, hr0, hr1] using hd
+      have hd_s : allDSubsDone s = true := by
+        simpa [numaWithS, allDSubsDone, hr] using hd
       simpa [numaWithS, hdm] using h.d_mgr_done hd_s }
 
-private theorem numaInv_pSub {c : NumaCfg} (hpol : c.numaPolicy = .settledCounts)
-    (hc : Contract c.conn) {s s' : NumaS} {sub ok : Bool}
+private theorem numaInv_pSub {c : NumaCfg} (hP : 0 < c.numSubsP)
+    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn)
+    {s s' : NumaS} {sub : Nat} {ok : Bool}
     (h : NumaInv c s) (hs : numaPSub c sub ok s = some s') : NumaInv c s' := by
   unfold numaPSub at hs
-  rw [hpol] at hs
-  cases hts : c.twoSubs <;> cases sub
-  · -- twoSubs = false, sub = false
-    cases hs0 : s.sendSub0 with
-    | some _ => simp [hts, hs0] at hs
+  cases hget : s.sendSubs[sub]? with
+  | none => simp [hget] at hs
+  | some v =>
+    cases v with
+    | some _ => simp [hget] at hs
     | none =>
-      have hap0 : allPSubsDone c.twoSubs s = false := by simp [hts, allPSubsDone, hs0]
-      have hpm : s.pMgr = { doneSendingCounts := 0, failedRecvingCounts := 0 } := by
-        simpa [hts, pOkCount, pFailCount, hs0, b2n] using h.p_mgr_active hap0
-      have hs1 : s.sendSub1 = none := h.p_sub1 hts
-      have heval : numaPSub c false ok s =
-          some (numaWithS { s with sendSub0 := some ok, pMgr := {} }
-            (applySend (c.conn.onSend ok) (numaToS c.twoSubs s))) := by
-        unfold numaPSub
-        simp [hpol, hts, hs0, hpm, numaCount, stepSend_1, rawSend_settled]
-      unfold numaPSub at heval
-      rw [hpol] at heval
-      rw [heval] at hs
-      injection hs with hs
-      rw [← hs]
-      exact numaInv_pSettled_helper hc h hap0
-        (by simp [hts, allPSubsDone])
-        (by cases ok <;> simp [hts, allPSubsOk])
-        (by intro _; exact hs1) rfl rfl rfl rfl
-  · -- twoSubs = false, sub = true (disabled)
-    simp [hts] at hs
-  · -- twoSubs = true, sub = false
-    cases hs0 : s.sendSub0 with
-    | some _ => simp [hts, hs0] at hs
-    | none =>
-      have hap0 : allPSubsDone c.twoSubs s = false := by simp [hts, allPSubsDone, hs0]
-      cases hs1 : s.sendSub1 with
-      | none =>
-        have hpm : s.pMgr = { doneSendingCounts := 0, failedRecvingCounts := 0 } := by
-          simpa [hts, pOkCount, pFailCount, hs0, hs1, b2n] using h.p_mgr_active hap0
-        have heval : (if Bool.false && !c.twoSubs then none else
-            let cur := if Bool.false then s.sendSub1 else s.sendSub0
-            if cur.isNone then
-              let x := numaStepSend .settledCounts (numaCount c.twoSubs) ok s.pMgr
-              let sig := rawToSendSignal c.conn x.2
-              let base' := applySend sig (numaToS c.twoSubs s)
-              let s' := if Bool.false then { s with sendSub1 := some ok, pMgr := x.1 }
-                        else { s with sendSub0 := some ok, pMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some { s with sendSub0 := some ok,
-                          pMgr := { doneSendingCounts := b2n ok,
-                                    failedRecvingCounts := b2n (!ok) } } := by
-          simp [hts, hs0, hpm, numaCount, stepSend_2_first, rawToSendSignal, applySend,
-            numaWithS, numaToS]
-        rw [heval] at hs
-        injection hs with hs
+      simp only [hget, hpol, Option.some.injEq] at hs
+      have hlen' : (s.sendSubs.set sub (some ok)).length = c.numSubsP := by
+        rw [List.length_set]; exact h.p_len
+      have hlt_old : countSome s.sendSubs < c.numSubsP := by
+        rw [← h.p_len]; exact countSome_lt_of_getElem?_none hget
+      have hap0 : allPSubsDone s = false := by
+        unfold allPSubsDone; rw [allSubsDone_eq_false_iff_lt, h.p_len]; exact hlt_old
+      have hpm : s.pMgr = { doneSendingCounts := countOk s.sendSubs,
+                            failedRecvingCounts := countFail s.sendSubs } :=
+        h.p_mgr_active hap0
+      have hsum_old : countOk s.sendSubs + countFail s.sendSubs = countSome s.sendSubs :=
+        (countSome_eq_add s.sendSubs).symm
+      have hok' := countOk_set_none ok hget
+      have hfail' := countFail_set_none ok hget
+      have hsome' := countSome_set_none ok hget
+      by_cases hlast : countSome s.sendSubs + 1 < c.numSubsP
+      · have hstep := stepSend_stutter (n := c.numSubsP) (okCnt := countOk s.sendSubs)
+          (failCnt := countFail s.sendSubs) (ok := ok) (by omega)
+        rw [hpm, hstep] at hs
+        simp only [rawToSendSignal, applySend, numaWithS, numaToS] at hs
         rw [← hs]
-        exact numaInv_pStutter_helper h hts hap0
-          (by simp [hts, allPSubsDone, hs1]) rfl rfl rfl
-          (by cases ok <;> simp [hts, pOkCount, pFailCount, hs1, b2n])
-          ⟨rfl, rfl, rfl, rfl, rfl⟩
-      | some ok1 =>
-        have hpm : s.pMgr = { doneSendingCounts := b2n ok1,
-                              failedRecvingCounts := b2n (!ok1) } := by
-          simpa [hts, pOkCount, pFailCount, hs0, hs1, b2n] using h.p_mgr_active hap0
-        have heval : (if Bool.false && !c.twoSubs then none else
-            let cur := if Bool.false then s.sendSub1 else s.sendSub0
-            if cur.isNone then
-              let x := numaStepSend .settledCounts (numaCount c.twoSubs) ok s.pMgr
-              let sig := rawToSendSignal c.conn x.2
-              let base' := applySend sig (numaToS c.twoSubs s)
-              let s' := if Bool.false then { s with sendSub1 := some ok, pMgr := x.1 }
-                        else { s with sendSub0 := some ok, pMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some (numaWithS { s with sendSub0 := some ok, pMgr := {} }
-              (applySend (c.conn.onSend (ok1 && ok)) (numaToS c.twoSubs s))) := by
-          simp only [hts, hs0, hpm, numaCount, Bool.false_and, ↓reduceIte]
-          rw [stepSend_2_second, rawSend_settled]
-          rfl
-        rw [heval] at hs
-        injection hs with hs
+        have hap1 : allPSubsDone { s with sendSubs := s.sendSubs.set sub (some ok) } = false := by
+          unfold allPSubsDone; rw [allSubsDone_eq_false_iff_lt]
+          simp [hsome', hlen', hlast]
+        exact numaInv_pStutter_helper h hlen' hap0 hap1 rfl rfl
+          (by simp [hok', hfail']) ⟨rfl, rfl, rfl, rfl, rfl⟩
+      · have heq : countOk s.sendSubs + countFail s.sendSubs + 1 = c.numSubsP := by omega
+        let resOk : Bool := (countFail s.sendSubs + if ok then 0 else 1) == 0
+        have hstep := stepSend_settle (n := c.numSubsP) (okCnt := countOk s.sendSubs)
+          (failCnt := countFail s.sendSubs) (ok := ok) hP heq
+        have hres : (if (countFail s.sendSubs + if ok then 0 else 1) = 0
+            then RawReport.doneSending else .failedRecving) =
+            (if resOk then .doneSending else .failedRecving) := by
+          by_cases hf : (countFail s.sendSubs + if ok then 0 else 1) = 0 <;>
+            simp [resOk, hf]
+        rw [hpm, hstep, hres, rawSend_settled] at hs
         rw [← hs]
-        exact numaInv_pSettled_helper hc h hap0
-          (by simp [hts, allPSubsDone, hs1])
-          (by cases ok <;> cases ok1 <;> simp [hts, allPSubsOk, hs1])
-          (by simp [hts]) rfl rfl rfl rfl
-  · -- twoSubs = true, sub = true
-    cases hs1 : s.sendSub1 with
-    | some _ => simp [hts, hs1] at hs
-    | none =>
-      have hap0 : allPSubsDone c.twoSubs s = false := by simp [hts, allPSubsDone, hs1]
-      cases hs0 : s.sendSub0 with
-      | none =>
-        have hpm : s.pMgr = { doneSendingCounts := 0, failedRecvingCounts := 0 } := by
-          simpa [hts, pOkCount, pFailCount, hs0, hs1, b2n] using h.p_mgr_active hap0
-        have heval : (if Bool.true && !c.twoSubs then none else
-            let cur := if Bool.true then s.sendSub1 else s.sendSub0
-            if cur.isNone then
-              let x := numaStepSend .settledCounts (numaCount c.twoSubs) ok s.pMgr
-              let sig := rawToSendSignal c.conn x.2
-              let base' := applySend sig (numaToS c.twoSubs s)
-              let s' := if Bool.true then { s with sendSub1 := some ok, pMgr := x.1 }
-                        else { s with sendSub0 := some ok, pMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some { s with sendSub1 := some ok,
-                          pMgr := { doneSendingCounts := b2n ok,
-                                    failedRecvingCounts := b2n (!ok) } } := by
-          simp [hts, hs1, hpm, numaCount, stepSend_2_first, rawToSendSignal, applySend,
-            numaWithS, numaToS]
-        rw [heval] at hs
-        injection hs with hs
-        rw [← hs]
-        exact numaInv_pStutter_helper h hts hap0
-          (by simp [hts, allPSubsDone, hs0]) rfl rfl rfl
-          (by cases ok <;> simp [hts, pOkCount, pFailCount, hs0, b2n])
-          ⟨rfl, rfl, rfl, rfl, rfl⟩
-      | some ok0 =>
-        have hpm : s.pMgr = { doneSendingCounts := b2n ok0,
-                              failedRecvingCounts := b2n (!ok0) } := by
-          simpa [hts, pOkCount, pFailCount, hs0, hs1, b2n] using h.p_mgr_active hap0
-        have heval : (if Bool.true && !c.twoSubs then none else
-            let cur := if Bool.true then s.sendSub1 else s.sendSub0
-            if cur.isNone then
-              let x := numaStepSend .settledCounts (numaCount c.twoSubs) ok s.pMgr
-              let sig := rawToSendSignal c.conn x.2
-              let base' := applySend sig (numaToS c.twoSubs s)
-              let s' := if Bool.true then { s with sendSub1 := some ok, pMgr := x.1 }
-                        else { s with sendSub0 := some ok, pMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some (numaWithS { s with sendSub1 := some ok, pMgr := {} }
-              (applySend (c.conn.onSend (ok0 && ok)) (numaToS c.twoSubs s))) := by
-          simp only [hts, hs1, hpm, numaCount, Bool.not_true, Bool.true_and, ↓reduceIte]
-          rw [stepSend_2_second, rawSend_settled]
-          rfl
-        rw [heval] at hs
-        injection hs with hs
-        rw [← hs]
-        exact numaInv_pSettled_helper hc h hap0
-          (by simp [hts, allPSubsDone, hs0])
-          (by cases ok0 <;> cases ok <;> simp [hts, allPSubsOk, hs0])
-          (by simp [hts]) rfl rfl rfl rfl
+        have hap1 : allPSubsDone
+            { s with sendSubs := s.sendSubs.set sub (some ok), pMgr := {} } = true := by
+          unfold allPSubsDone; rw [allSubsDone_iff_countSome]
+          simp [hsome', hlen']; omega
+        have haok : allPSubsOk
+            { s with sendSubs := s.sendSubs.set sub (some ok), pMgr := {} } = resOk := by
+          unfold allPSubsOk
+          rw [allSubsOk_of_done_eq _ hap1]
+          simp [hfail', resOk]
+        exact numaInv_pSettled_helper hc h hlen' hap0 hap1 haok rfl rfl rfl
 
 private theorem numaInv_dStutter_helper {c : NumaCfg} {s sMid : NumaS}
     (h : NumaInv c s)
-    (hts : c.twoSubs = true)
-    (had0 : allDSubsDone c.twoSubs s = false)
-    (had1 : allDSubsDone c.twoSubs sMid = false)
-    (hp0 : sMid.sendSub0 = s.sendSub0)
-    (hp1 : sMid.sendSub1 = s.sendSub1)
+    (hlenD : sMid.recvSubs.length = c.numSubsD)
+    (had0 : allDSubsDone s = false)
+    (had1 : allDSubsDone sMid = false)
+    (hp : sMid.sendSubs = s.sendSubs)
     (hpm : sMid.pMgr = s.pMgr)
-    (hdm : sMid.dMgr = { doneRecvingCounts := dOkCount c.twoSubs sMid,
-                         failedRecvingCounts := dFailCount c.twoSubs sMid,
+    (hdm : sMid.dMgr = { doneRecvingCounts := countOk sMid.recvSubs,
+                         failedRecvingCounts := countFail sMid.recvSubs,
                          reqExpected := numaInitDExpected c })
     (hfields : sMid.pHeld = s.pHeld ∧ sMid.dStatus = s.dStatus ∧
                sMid.dHeld = s.dHeld ∧ sMid.dFinRecv = s.dFinRecv ∧
                sMid.dFailRecv = s.dFailRecv) :
     NumaInv c sMid := by
-  have hap_eq : allPSubsDone c.twoSubs sMid = allPSubsDone c.twoSubs s := by
-    simp [allPSubsDone, hp0, hp1]
-  have haok_p : allPSubsOk c.twoSubs sMid = allPSubsOk c.twoSubs s := by
-    simp [allPSubsOk, hp0, hp1]
-  have htoS : numaToS c.twoSubs sMid = numaToS c.twoSubs s := by
+  have hap_eq : allPSubsDone sMid = allPSubsDone s := by simp [allPSubsDone, hp]
+  have haok_p : allPSubsOk sMid = allPSubsOk s := by simp [allPSubsOk, hp]
+  have htoS : numaToS sMid = numaToS s := by
     rcases hfields with ⟨h1, h2, h3, h4, h5⟩
     simp [numaToS, had0, had1, hap_eq, haok_p, h1, h2, h3, h4, h5]
   refine {
     caller := by rw [htoS]; exact h.caller
-    p_sub1 := by simp [hts]
-    d_sub1 := by simp [hts]
-    p_held := by intro hp; rw [hfields.1]; exact h.p_held (by rwa [← hap_eq])
+    p_len := by rw [hp]; exact h.p_len
+    d_len := hlenD
+    p_held := by intro hps; rw [hfields.1]; exact h.p_held (by rwa [← hap_eq])
     d_held := by intro _; rw [hfields.2.2.1]; exact h.d_held had0
     p_mgr_active := by
-      intro hp
-      have hp_s : allPSubsDone c.twoSubs s = false := by rwa [← hap_eq]
-      simpa [hpm, pOkCount, pFailCount, hp0, hp1] using h.p_mgr_active hp_s
+      intro hps
+      have hp0 : allPSubsDone s = false := by rwa [← hap_eq]
+      simpa [hpm, hp] using h.p_mgr_active hp0
     p_mgr_done := by
-      intro hp
-      have hp_s : allPSubsDone c.twoSubs s = true := by rwa [← hap_eq]
-      simpa [hpm] using h.p_mgr_done hp_s
+      intro hps
+      have hp0 : allPSubsDone s = true := by rwa [← hap_eq]
+      simpa [hpm] using h.p_mgr_done hp0
     d_mgr_active := by intro _; exact hdm
     d_mgr_done := by rw [had1]; intro hc; cases hc }
 
 private theorem numaInv_dSettled_helper {c : NumaCfg} (hc : Contract c.conn)
     {s sMid : NumaS} {resOk : Bool}
     (h : NumaInv c s)
-    (had0 : allDSubsDone c.twoSubs s = false)
-    (had1 : allDSubsDone c.twoSubs sMid = true)
-    (haok : allDSubsOk c.twoSubs sMid = resOk)
-    (hd1 : c.twoSubs = false → sMid.recvSub1 = none)
-    (hp0 : sMid.sendSub0 = s.sendSub0)
-    (hp1 : sMid.sendSub1 = s.sendSub1)
+    (hlenD : sMid.recvSubs.length = c.numSubsD)
+    (had0 : allDSubsDone s = false)
+    (had1 : allDSubsDone sMid = true)
+    (haok : allDSubsOk sMid = resOk)
+    (hp : sMid.sendSubs = s.sendSubs)
     (hpm : sMid.pMgr = s.pMgr)
     (hdm : sMid.dMgr = {}) :
-    NumaInv c (numaWithS sMid (applyRecv c.policy (c.conn.onRecv resOk) (numaToS c.twoSubs s))) := by
-  have hap_eq : allPSubsDone c.twoSubs sMid = allPSubsDone c.twoSubs s := by
-    simp [allPSubsDone, hp0, hp1]
-  have haok_p : allPSubsOk c.twoSubs sMid = allPSubsOk c.twoSubs s := by
-    simp [allPSubsOk, hp0, hp1]
-  have hstep : dOutcome ⟨c.conn, c.policy⟩ resOk (numaToS c.twoSubs s) =
-      some (numaToS c.twoSubs (numaWithS sMid
-        (applyRecv c.policy (c.conn.onRecv resOk) (numaToS c.twoSubs s)))) := by
-    have hnone : (numaToS c.twoSubs s).recvPub = none := by simp [numaToS, had0]
-    have hrp_mid : (numaToS c.twoSubs sMid).recvPub = some resOk := by
-      simp [numaToS, had1, haok]
-    have hsp_mid : (numaToS c.twoSubs sMid).sendPub = (numaToS c.twoSubs s).sendPub := by
+    NumaInv c (numaWithS sMid (applyRecv c.policy (c.conn.onRecv resOk) (numaToS s))) := by
+  have hap_eq : allPSubsDone sMid = allPSubsDone s := by simp [allPSubsDone, hp]
+  have haok_p : allPSubsOk sMid = allPSubsOk s := by simp [allPSubsOk, hp]
+  have hstep : dOutcome ⟨c.conn, c.policy⟩ resOk (numaToS s) =
+      some (numaToS (numaWithS sMid (applyRecv c.policy (c.conn.onRecv resOk) (numaToS s)))) := by
+    have hnone : (numaToS s).recvPub = none := by simp [numaToS, had0]
+    have hrp_mid : (numaToS sMid).recvPub = some resOk := by simp [numaToS, had1, haok]
+    have hsp_mid : (numaToS sMid).sendPub = (numaToS s).sendPub := by
       simp [numaToS, hap_eq, haok_p]
-    rw [dOutcome, if_pos hnone, numaToS_withS, hrp_mid, hsp_mid, applyRecv_with_recvPub]
-    have hsp_apply : (applyRecv c.policy (c.conn.onRecv resOk) (numaToS c.twoSubs s)).sendPub =
-        (numaToS c.twoSubs s).sendPub :=
-      (applyRecv_p c.policy (c.conn.onRecv resOk) (numaToS c.twoSubs s)).2
+    simp only [dOutcome, hnone, ↓reduceIte]
+    rw [numaToS_withS, hrp_mid, hsp_mid, applyRecv_with_recvPub]
+    have hsp_apply : (applyRecv c.policy (c.conn.onRecv resOk) (numaToS s)).sendPub =
+        (numaToS s).sendPub :=
+      (applyRecv_p c.policy (c.conn.onRecv resOk) (numaToS s)).2
     rw [← hsp_apply]
   have hci' := inv_dOutcome (c := ⟨c.conn, c.policy⟩) hc h.caller hstep
   refine {
     caller := hci'
-    p_sub1 := by intro hts; rw [numaWithS, hp1]; exact h.p_sub1 hts
-    d_sub1 := by intro hts; simpa [numaWithS] using hd1 hts
+    p_len := by change sMid.sendSubs.length = c.numSubsP; rw [hp]; exact h.p_len
+    d_len := hlenD
     p_held := by
-      intro hp
-      have hp_s : allPSubsDone c.twoSubs s = false := by
-        simpa [numaWithS, allPSubsDone, hp0, hp1] using hp
+      intro hps
+      have hp_s : allPSubsDone s = false := by
+        simpa [numaWithS, allPSubsDone, hp] using hps
       have hph := h.p_held hp_s
-      have hpr := (applyRecv_p c.policy (c.conn.onRecv resOk) (numaToS c.twoSubs s)).1
+      have hpr := (applyRecv_p c.policy (c.conn.onRecv resOk) (numaToS s)).1
       simpa [numaWithS, numaToS, hph] using hpr
     d_held := by
       intro hd
-      have hd' : allDSubsDone c.twoSubs sMid = false := by
+      have hd' : allDSubsDone sMid = false := by
         simpa [numaWithS, allDSubsDone] using hd
       rw [had1] at hd'; cases hd'
     p_mgr_active := by
-      intro hp
-      have hp_s : allPSubsDone c.twoSubs s = false := by
-        simpa [numaWithS, allPSubsDone, hp0, hp1] using hp
-      simpa [numaWithS, hpm, pOkCount, pFailCount, hp0, hp1] using h.p_mgr_active hp_s
+      intro hps
+      have hp_s : allPSubsDone s = false := by
+        simpa [numaWithS, allPSubsDone, hp] using hps
+      simpa [numaWithS, hpm, hp] using h.p_mgr_active hp_s
     p_mgr_done := by
-      intro hp
-      have hp_s : allPSubsDone c.twoSubs s = true := by
-        simpa [numaWithS, allPSubsDone, hp0, hp1] using hp
+      intro hps
+      have hp_s : allPSubsDone s = true := by
+        simpa [numaWithS, allPSubsDone, hp] using hps
       simpa [numaWithS, hpm] using h.p_mgr_done hp_s
     d_mgr_active := by
       intro hd
-      have hd' : allDSubsDone c.twoSubs sMid = false := by
+      have hd' : allDSubsDone sMid = false := by
         simpa [numaWithS, allDSubsDone] using hd
       rw [had1] at hd'; cases hd'
     d_mgr_done := by intro _; simpa [numaWithS] using hdm }
 
-private theorem numaInv_dSub {c : NumaCfg} (hpol : c.numaPolicy = .settledCounts)
-    (hc : Contract c.conn) {s s' : NumaS} {sub ok : Bool}
+private theorem numaInv_dSub {c : NumaCfg}
+    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn)
+    {s s' : NumaS} {sub : Nat} {ok : Bool}
     (h : NumaInv c s) (hs : numaDSub c sub ok s = some s') : NumaInv c s' := by
   unfold numaDSub at hs
-  rw [hpol] at hs
-  cases hts : c.twoSubs <;> cases sub
-  · -- twoSubs = false, sub = false
-    cases hr0 : s.recvSub0 with
-    | some _ => simp [hts, hr0] at hs
+  cases hget : s.recvSubs[sub]? with
+  | none => simp [hget] at hs
+  | some v =>
+    cases v with
+    | some _ => simp [hget] at hs
     | none =>
-      have had0 : allDSubsDone c.twoSubs s = false := by simp [hts, allDSubsDone, hr0]
-      have hdm : s.dMgr = { doneRecvingCounts := 0, failedRecvingCounts := 0,
-                            reqExpected := if c.setExpected then some 1 else none } := by
-        simpa [hts, dOkCount, dFailCount, hr0, b2n, numaInitDExpected, numaCount]
-          using h.d_mgr_active had0
-      have hr1 : s.recvSub1 = none := h.d_sub1 hts
-      have heval : (if Bool.false && !c.twoSubs then none else
-          let cur := if Bool.false then s.recvSub1 else s.recvSub0
-          if cur.isNone then
-            let x := numaStepRecv .settledCounts (numaCount c.twoSubs) ok s.dMgr
-            let sig := rawToRecvSignal c.conn x.2
-            let base' := applyRecv c.policy sig (numaToS c.twoSubs s)
-            let s' := if Bool.false then { s with recvSub1 := some ok, dMgr := x.1 }
-                      else { s with recvSub0 := some ok, dMgr := x.1 }
-            some (numaWithS s' base')
-          else none) =
-          some (numaWithS { s with recvSub0 := some ok, dMgr := {} }
-            (applyRecv c.policy (c.conn.onRecv ok) (numaToS c.twoSubs s))) := by
-        simp [hts, hr0, hdm, numaCount, stepRecv_1, rawRecv_settled]
-      rw [heval] at hs
-      injection hs with hs
-      rw [← hs]
-      exact numaInv_dSettled_helper hc h had0
-        (by simp [hts, allDSubsDone])
-        (by cases ok <;> simp [hts, allDSubsOk])
-        (by intro _; exact hr1) rfl rfl rfl rfl
-  · -- twoSubs = false, sub = true (disabled)
-    simp [hts] at hs
-  · -- twoSubs = true, sub = false
-    cases hr0 : s.recvSub0 with
-    | some _ => simp [hts, hr0] at hs
-    | none =>
-      have had0 : allDSubsDone c.twoSubs s = false := by simp [hts, allDSubsDone, hr0]
-      cases hr1 : s.recvSub1 with
-      | none =>
-        have hdm : s.dMgr = { doneRecvingCounts := 0, failedRecvingCounts := 0,
-                              reqExpected := if c.setExpected then some 2 else none } := by
-          simpa [hts, dOkCount, dFailCount, hr0, hr1, b2n, numaInitDExpected, numaCount]
-            using h.d_mgr_active had0
-        have heval : (if Bool.false && !c.twoSubs then none else
-            let cur := if Bool.false then s.recvSub1 else s.recvSub0
-            if cur.isNone then
-              let x := numaStepRecv .settledCounts (numaCount c.twoSubs) ok s.dMgr
-              let sig := rawToRecvSignal c.conn x.2
-              let base' := applyRecv c.policy sig (numaToS c.twoSubs s)
-              let s' := if Bool.false then { s with recvSub1 := some ok, dMgr := x.1 }
-                        else { s with recvSub0 := some ok, dMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some { s with recvSub0 := some ok,
-                          dMgr := { doneRecvingCounts := b2n ok,
-                                    failedRecvingCounts := b2n (!ok),
-                                    reqExpected := if c.setExpected then some 2 else none } } := by
-          simp [hts, hr0, hdm, numaCount, stepRecv_2_first, rawToRecvSignal, applyRecv,
-            numaWithS, numaToS]
-        rw [heval] at hs
-        injection hs with hs
+      simp only [hget, hpol, Option.some.injEq] at hs
+      have hlen' : (s.recvSubs.set sub (some ok)).length = c.numSubsD := by
+        rw [List.length_set]; exact h.d_len
+      have hlt_old : countSome s.recvSubs < c.numSubsD := by
+        rw [← h.d_len]; exact countSome_lt_of_getElem?_none hget
+      have had0 : allDSubsDone s = false := by
+        unfold allDSubsDone; rw [allSubsDone_eq_false_iff_lt, h.d_len]; exact hlt_old
+      have hdm : s.dMgr = { doneRecvingCounts := countOk s.recvSubs,
+                            failedRecvingCounts := countFail s.recvSubs,
+                            reqExpected := if c.setExpected then some c.numSubsD else none } := by
+        simpa [numaInitDExpected] using h.d_mgr_active had0
+      have hsum_old : countOk s.recvSubs + countFail s.recvSubs = countSome s.recvSubs :=
+        (countSome_eq_add s.recvSubs).symm
+      have hok' := countOk_set_none ok hget
+      have hfail' := countFail_set_none ok hget
+      have hsome' := countSome_set_none ok hget
+      by_cases hlast : countSome s.recvSubs + 1 < c.numSubsD
+      · have hstep := stepRecv_stutter (n := c.numSubsD) (okCnt := countOk s.recvSubs)
+          (failCnt := countFail s.recvSubs) (setExp := c.setExpected) (ok := ok) (by omega)
+        rw [hdm, hstep] at hs
+        simp only [rawToRecvSignal, applyRecv, numaWithS, numaToS] at hs
         rw [← hs]
-        exact numaInv_dStutter_helper h hts had0
-          (by simp [hts, allDSubsDone, hr1]) rfl rfl rfl
-          (by cases ok <;> simp [hts, dOkCount, dFailCount, hr1, b2n, numaInitDExpected, numaCount])
-          ⟨rfl, rfl, rfl, rfl, rfl⟩
-      | some ok1 =>
-        have hdm : s.dMgr = { doneRecvingCounts := b2n ok1, failedRecvingCounts := b2n (!ok1),
-                              reqExpected := if c.setExpected then some 2 else none } := by
-          simpa [hts, dOkCount, dFailCount, hr0, hr1, b2n, numaInitDExpected, numaCount]
-            using h.d_mgr_active had0
-        have heval : (if Bool.false && !c.twoSubs then none else
-            let cur := if Bool.false then s.recvSub1 else s.recvSub0
-            if cur.isNone then
-              let x := numaStepRecv .settledCounts (numaCount c.twoSubs) ok s.dMgr
-              let sig := rawToRecvSignal c.conn x.2
-              let base' := applyRecv c.policy sig (numaToS c.twoSubs s)
-              let s' := if Bool.false then { s with recvSub1 := some ok, dMgr := x.1 }
-                        else { s with recvSub0 := some ok, dMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some (numaWithS { s with recvSub0 := some ok, dMgr := {} }
-              (applyRecv c.policy (c.conn.onRecv (ok1 && ok)) (numaToS c.twoSubs s))) := by
-          simp only [hts, hr0, hdm, numaCount, Bool.false_and, ↓reduceIte]
-          rw [stepRecv_2_second, rawRecv_settled]
-          rfl
-        rw [heval] at hs
-        injection hs with hs
+        have had1 : allDSubsDone { s with recvSubs := s.recvSubs.set sub (some ok) } = false := by
+          unfold allDSubsDone; rw [allSubsDone_eq_false_iff_lt]
+          simp [hsome', hlen', hlast]
+        exact numaInv_dStutter_helper h hlen' had0 had1 rfl rfl
+          (by simp [hok', hfail', numaInitDExpected]) ⟨rfl, rfl, rfl, rfl, rfl⟩
+      · have heq : countOk s.recvSubs + countFail s.recvSubs + 1 = c.numSubsD := by omega
+        let resOk : Bool := (countFail s.recvSubs + if ok then 0 else 1) == 0
+        have hstep := stepRecv_settle (n := c.numSubsD) (okCnt := countOk s.recvSubs)
+          (failCnt := countFail s.recvSubs) (setExp := c.setExpected) (ok := ok) heq
+        have hres : (if (countFail s.recvSubs + if ok then 0 else 1) = 0
+            then RawReport.doneRecving else .failedRecving) =
+            (if resOk then .doneRecving else .failedRecving) := by
+          by_cases hf : (countFail s.recvSubs + if ok then 0 else 1) = 0 <;>
+            simp [resOk, hf]
+        rw [hdm, hstep, hres, rawRecv_settled] at hs
         rw [← hs]
-        exact numaInv_dSettled_helper hc h had0
-          (by simp [hts, allDSubsDone, hr1])
-          (by cases ok <;> cases ok1 <;> simp [hts, allDSubsOk, hr1])
-          (by simp [hts]) rfl rfl rfl rfl
-  · -- twoSubs = true, sub = true
-    cases hr1 : s.recvSub1 with
-    | some _ => simp [hts, hr1] at hs
-    | none =>
-      have had0 : allDSubsDone c.twoSubs s = false := by simp [hts, allDSubsDone, hr1]
-      cases hr0 : s.recvSub0 with
-      | none =>
-        have hdm : s.dMgr = { doneRecvingCounts := 0, failedRecvingCounts := 0,
-                              reqExpected := if c.setExpected then some 2 else none } := by
-          simpa [hts, dOkCount, dFailCount, hr0, hr1, b2n, numaInitDExpected, numaCount]
-            using h.d_mgr_active had0
-        have heval : (if Bool.true && !c.twoSubs then none else
-            let cur := if Bool.true then s.recvSub1 else s.recvSub0
-            if cur.isNone then
-              let x := numaStepRecv .settledCounts (numaCount c.twoSubs) ok s.dMgr
-              let sig := rawToRecvSignal c.conn x.2
-              let base' := applyRecv c.policy sig (numaToS c.twoSubs s)
-              let s' := if Bool.true then { s with recvSub1 := some ok, dMgr := x.1 }
-                        else { s with recvSub0 := some ok, dMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some { s with recvSub1 := some ok,
-                          dMgr := { doneRecvingCounts := b2n ok,
-                                    failedRecvingCounts := b2n (!ok),
-                                    reqExpected := if c.setExpected then some 2 else none } } := by
-          simp [hts, hr1, hdm, numaCount, stepRecv_2_first, rawToRecvSignal, applyRecv,
-            numaWithS, numaToS]
-        rw [heval] at hs
-        injection hs with hs
-        rw [← hs]
-        exact numaInv_dStutter_helper h hts had0
-          (by simp [hts, allDSubsDone, hr0]) rfl rfl rfl
-          (by cases ok <;> simp [hts, dOkCount, dFailCount, hr0, b2n, numaInitDExpected, numaCount])
-          ⟨rfl, rfl, rfl, rfl, rfl⟩
-      | some ok0 =>
-        have hdm : s.dMgr = { doneRecvingCounts := b2n ok0, failedRecvingCounts := b2n (!ok0),
-                              reqExpected := if c.setExpected then some 2 else none } := by
-          simpa [hts, dOkCount, dFailCount, hr0, hr1, b2n, numaInitDExpected, numaCount]
-            using h.d_mgr_active had0
-        have heval : (if Bool.true && !c.twoSubs then none else
-            let cur := if Bool.true then s.recvSub1 else s.recvSub0
-            if cur.isNone then
-              let x := numaStepRecv .settledCounts (numaCount c.twoSubs) ok s.dMgr
-              let sig := rawToRecvSignal c.conn x.2
-              let base' := applyRecv c.policy sig (numaToS c.twoSubs s)
-              let s' := if Bool.true then { s with recvSub1 := some ok, dMgr := x.1 }
-                        else { s with recvSub0 := some ok, dMgr := x.1 }
-              some (numaWithS s' base')
-            else none) =
-            some (numaWithS { s with recvSub1 := some ok, dMgr := {} }
-              (applyRecv c.policy (c.conn.onRecv (ok0 && ok)) (numaToS c.twoSubs s))) := by
-          simp only [hts, hr1, hdm, numaCount, Bool.not_true, Bool.true_and, ↓reduceIte]
-          rw [stepRecv_2_second, rawRecv_settled]
-          rfl
-        rw [heval] at hs
-        injection hs with hs
-        rw [← hs]
-        exact numaInv_dSettled_helper hc h had0
-          (by simp [hts, allDSubsDone, hr0])
-          (by cases ok0 <;> cases ok <;> simp [hts, allDSubsOk, hr0])
-          (by simp [hts]) rfl rfl rfl rfl
+        have had1 : allDSubsDone
+            { s with recvSubs := s.recvSubs.set sub (some ok), dMgr := {} } = true := by
+          unfold allDSubsDone; rw [allSubsDone_iff_countSome]
+          simp [hsome', hlen']; omega
+        have haok : allDSubsOk
+            { s with recvSubs := s.recvSubs.set sub (some ok), dMgr := {} } = resOk := by
+          unfold allDSubsOk
+          rw [allSubsOk_of_done_eq _ had1]
+          simp [hfail', resOk]
+        exact numaInv_dSettled_helper hc h hlen' had0 had1 haok rfl rfl rfl
 
 private theorem numaInv_promote {c : NumaCfg} {s s' : NumaS}
-    (h : NumaInv c s) (hs : numaPromote c.twoSubs s = some s') : NumaInv c s' := by
+    (h : NumaInv c s) (hs : numaPromote s = some s') : NumaInv c s' := by
   unfold numaPromote at hs
-  cases hp : promote (numaToS c.twoSubs s) with
+  cases hp : promote (numaToS s) with
   | none => simp [hp] at hs
   | some b =>
     simp only [hp, Option.map_some, Option.some.injEq] at hs
     subst hs
     have hci' := inv_promote h.caller hp
-    have had_true : allDSubsDone c.twoSubs s = true := by
-      cases hd : allDSubsDone c.twoSubs s
-      · have hnone : (numaToS c.twoSubs s).recvPub = none := by simp [numaToS, hd]
+    have had_true : allDSubsDone s = true := by
+      cases hd : allDSubsDone s
+      · have hnone : (numaToS s).recvPub = none := by simp [numaToS, hd]
         have hfr : s.dFinRecv = false := (h.caller.d_none hnone).2.1
         simp [promote, numaToS, hfr] at hp
       · rfl
     have hpres : b.pHeld = s.pHeld ∧
-        b.sendPub = (numaToS c.twoSubs s).sendPub ∧
-        b.recvPub = (numaToS c.twoSubs s).recvPub := by
+        b.sendPub = (numaToS s).sendPub ∧
+        b.recvPub = (numaToS s).recvPub := by
       unfold promote at hp
       split at hp
       · split at hp <;> simp only [Option.some.injEq] at hp <;> subst hp <;> exact ⟨rfl, rfl, rfl⟩
       · simp at hp
-    have htoS : numaToS c.twoSubs (numaWithS s b) = b := by
+    have htoS : numaToS (numaWithS s b) = b := by
       rw [numaToS_withS, ← hpres.2.1, ← hpres.2.2]
     refine {
       caller := by rw [htoS]; exact hci'
-      p_sub1 := by intro hts; simpa [numaWithS] using h.p_sub1 hts
-      d_sub1 := by intro hts; simpa [numaWithS] using h.d_sub1 hts
+      p_len := h.p_len
+      d_len := h.d_len
       p_held := by
         intro hpa
-        have hpa0 : allPSubsDone c.twoSubs s = false := by
+        have hpa0 : allPSubsDone s = false := by
           simpa [numaWithS, allPSubsDone] using hpa
         simpa [numaWithS, hpres.1] using h.p_held hpa0
       d_held := by
         intro hda
-        have hda0 : allDSubsDone c.twoSubs s = false := by
+        have hda0 : allDSubsDone s = false := by
           simpa [numaWithS, allDSubsDone] using hda
         rw [had_true] at hda0; cases hda0
       p_mgr_active := by
         intro hpa
-        have hpa0 : allPSubsDone c.twoSubs s = false := by
+        have hpa0 : allPSubsDone s = false := by
           simpa [numaWithS, allPSubsDone] using hpa
-        simpa [numaWithS, pOkCount, pFailCount] using h.p_mgr_active hpa0
+        simpa [numaWithS] using h.p_mgr_active hpa0
       p_mgr_done := by
         intro hpa
-        have hpa0 : allPSubsDone c.twoSubs s = true := by
+        have hpa0 : allPSubsDone s = true := by
           simpa [numaWithS, allPSubsDone] using hpa
         simpa [numaWithS] using h.p_mgr_done hpa0
       d_mgr_active := by
         intro hda
-        have hda0 : allDSubsDone c.twoSubs s = false := by
+        have hda0 : allDSubsDone s = false := by
           simpa [numaWithS, allDSubsDone] using hda
         rw [had_true] at hda0; cases hda0
       d_mgr_done := by intro _; simpa [numaWithS] using h.d_mgr_done had_true }
 
 private theorem numaInv_finish {c : NumaCfg} {s s' : NumaS}
-    (h : NumaInv c s) (hs : numaFinish c.twoSubs s = some s') : NumaInv c s' := by
+    (h : NumaInv c s) (hs : numaFinish s = some s') : NumaInv c s' := by
   unfold numaFinish at hs
-  cases hf : finish (numaToS c.twoSubs s) with
+  cases hf : finish (numaToS s) with
   | none => simp [hf] at hs
   | some b =>
     simp only [hf, Option.map_some, Option.some.injEq] at hs
     subst hs
     have hci' := inv_finish h.caller hf
     have hpres : b.pHeld = s.pHeld ∧
-        b.sendPub = (numaToS c.twoSubs s).sendPub ∧
-        b.recvPub = (numaToS c.twoSubs s).recvPub := by
+        b.sendPub = (numaToS s).sendPub ∧
+        b.recvPub = (numaToS s).recvPub := by
       unfold finish at hf
       split at hf
       · simp only [Option.some.injEq] at hf; subst hf; exact ⟨rfl, rfl, rfl⟩
       · simp only [Option.some.injEq] at hf; subst hf; exact ⟨rfl, rfl, rfl⟩
       · simp only [Option.some.injEq] at hf; subst hf; exact ⟨rfl, rfl, rfl⟩
       · simp at hf
-    have htoS : numaToS c.twoSubs (numaWithS s b) = b := by
+    have htoS : numaToS (numaWithS s b) = b := by
       rw [numaToS_withS, ← hpres.2.1, ← hpres.2.2]
     refine {
       caller := by rw [htoS]; exact hci'
-      p_sub1 := by intro hts; simpa [numaWithS] using h.p_sub1 hts
-      d_sub1 := by intro hts; simpa [numaWithS] using h.d_sub1 hts
+      p_len := h.p_len
+      d_len := h.d_len
       p_held := by
         intro hpa
-        have hpa0 : allPSubsDone c.twoSubs s = false := by
+        have hpa0 : allPSubsDone s = false := by
           simpa [numaWithS, allPSubsDone] using hpa
         simpa [numaWithS, hpres.1] using h.p_held hpa0
       d_held := by
         intro hda
-        have hda0 : allDSubsDone c.twoSubs s = false := by
+        have hda0 : allDSubsDone s = false := by
           simpa [numaWithS, allDSubsDone] using hda
-        have hnone : (numaToS c.twoSubs s).recvPub = none := by simp [numaToS, hda0]
+        have hnone : (numaToS s).recvPub = none := by simp [numaToS, hda0]
         obtain ⟨hst, hfr, _⟩ := h.caller.d_none hnone
         have hdh0 := h.d_held hda0
         cases hst with
@@ -1160,27 +1087,27 @@ private theorem numaInv_finish {c : NumaCfg} {s s' : NumaS}
           simp [finish, numaToS, hfin] at hf
       p_mgr_active := by
         intro hpa
-        have hpa0 : allPSubsDone c.twoSubs s = false := by
+        have hpa0 : allPSubsDone s = false := by
           simpa [numaWithS, allPSubsDone] using hpa
-        simpa [numaWithS, pOkCount, pFailCount] using h.p_mgr_active hpa0
+        simpa [numaWithS] using h.p_mgr_active hpa0
       p_mgr_done := by
         intro hpa
-        have hpa0 : allPSubsDone c.twoSubs s = true := by
+        have hpa0 : allPSubsDone s = true := by
           simpa [numaWithS, allPSubsDone] using hpa
         simpa [numaWithS] using h.p_mgr_done hpa0
       d_mgr_active := by
         intro hda
-        have hda0 : allDSubsDone c.twoSubs s = false := by
+        have hda0 : allDSubsDone s = false := by
           simpa [numaWithS, allDSubsDone] using hda
-        simpa [numaWithS, dOkCount, dFailCount] using h.d_mgr_active hda0
+        simpa [numaWithS] using h.d_mgr_active hda0
       d_mgr_done := by
         intro hda
-        have hda0 : allDSubsDone c.twoSubs s = true := by
+        have hda0 : allDSubsDone s = true := by
           simpa [numaWithS, allDSubsDone] using hda
         simpa [numaWithS] using h.d_mgr_done hda0 }
 
-private theorem numaInv_recycle {c : NumaCfg} {s s' : NumaS}
-    (h : NumaInv c s) (hs : numaRecycle c s = some s') : NumaInv c s' := by
+private theorem numaInv_recycle {c : NumaCfg} (hP : 0 < c.numSubsP) (hD : 0 < c.numSubsD)
+    {s s' : NumaS} (h : NumaInv c s) (hs : numaRecycle c s = some s') : NumaInv c s' := by
   unfold numaRecycle at hs
   split at hs
   · rename_i hcond
@@ -1193,89 +1120,95 @@ private theorem numaInv_recycle {c : NumaCfg} {s s' : NumaS}
       rw [← hs, hpm, hdm]
       cases hse : c.setExpected <;> simp [numaInit, numaInitDExpected, hse]
     rw [heq]
-    exact numaInv_init c
+    exact numaInv_init hP hD
   · simp at hs
 
-theorem numaStep_inv {c : NumaCfg} (hpol : c.numaPolicy = .settledCounts)
-    (hc : Contract c.conn) {s s' : NumaS} {e : NumaEv}
-    (h : NumaInv c s) (hs : numaStep c s e = some s') : NumaInv c s' := by
+theorem numaStep_inv {c : NumaCfg} (hP : 0 < c.numSubsP) (hD : 0 < c.numSubsD)
+    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn)
+    {s s' : NumaS} {e : NumaEv} (h : NumaInv c s) (hs : numaStep c s e = some s') :
+    NumaInv c s' := by
   cases e with
-  | pSub sub ok => exact numaInv_pSub hpol hc h hs
+  | pSub sub ok => exact numaInv_pSub hP hpol hc h hs
   | dSub sub ok => exact numaInv_dSub hpol hc h hs
   | promote => exact numaInv_promote h hs
   | finish => exact numaInv_finish h hs
-  | recycle => exact numaInv_recycle h hs
+  | recycle => exact numaInv_recycle hP hD h hs
 
-theorem numa_settledCounts_inv {c : NumaCfg} (hpol : c.numaPolicy = .settledCounts)
-    (hc : Contract c.conn) {s : NumaS} (hr : (numaSys c).Reachable s) :
+theorem numa_settledCounts_inv {c : NumaCfg} (hP : 0 < c.numSubsP) (hD : 0 < c.numSubsD)
+    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn)
+    {s : NumaS} (hr : (numaSys c).Reachable s) :
     NumaInv c s :=
-  (numaSys c).reachable_induction (numaInv_init c)
-    (fun _ _ _ h hs => numaStep_inv hpol hc h hs) hr
+  (numaSys c).reachable_induction (numaInv_init hP hD)
+    (fun _ _ _ h hs => numaStep_inv hP hD hpol hc h hs) hr
 
 /-- Under `NumaPolicy.settledCounts` and any connector meeting `Contract`, across
-unbounded `recycle` (`req_id` reuse) rounds, for both 1 and 2 sub-managers, both
-failure policies, and either `StartRead` overload (`setExpected`), no reachable
-state ever frees HBM while a sub-manager is still unpublished, leaks blocks on P
-or D, or decodes unwritten KV. -/
-theorem numa_settledCounts_safe {c : NumaCfg} (hpol : c.numaPolicy = .settledCounts)
-    (hc : Contract c.conn) {s : NumaS} (hr : (numaSys c).Reachable s) :
-    NumaSafe c.twoSubs s :=
-  numaInv_safe (numa_settledCounts_inv hpol hc hr)
+unbounded `recycle` (`req_id` reuse) rounds, for any independent `numSubsP ≥ 1`
+and `numSubsD ≥ 1`, both failure policies, and either `StartRead` overload
+(`setExpected`), no reachable state ever frees HBM while a sub-manager is still
+unpublished, leaks blocks on P or D, or decodes unwritten KV. -/
+theorem numa_settledCounts_safe {c : NumaCfg} (hP : 0 < c.numSubsP) (hD : 0 < c.numSubsD)
+    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn)
+    {s : NumaS} (hr : (numaSys c).Reachable s) :
+    NumaSafe s :=
+  numaInv_safe (numa_settledCounts_inv hP hD hpol hc hr)
 
-/-- Under `NumaPolicy.settledCounts` and `Contract`, once all participating
-sub-managers on P (resp. D) have settled, all per-request map entries in `pMgr`
-(resp. `dMgr`) are erased (`{}`). -/
-theorem numa_settledCounts_maps_clean {c : NumaCfg}
-    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn) {s : NumaS}
-    (hr : (numaSys c).Reachable s) :
-    (allPSubsDone c.twoSubs s = true → s.pMgr = {}) ∧
-    (allDSubsDone c.twoSubs s = true → s.dMgr = {}) := by
-  have h := numa_settledCounts_inv hpol hc hr
+/-- Under `NumaPolicy.settledCounts` and `Contract`, for any independent
+`numSubsP ≥ 1` and `numSubsD ≥ 1`, once all participating sub-managers on P
+(resp. D) have settled, all per-request map entries in `pMgr` (resp. `dMgr`) are
+erased (`{}`). -/
+theorem numa_settledCounts_maps_clean {c : NumaCfg} (hP : 0 < c.numSubsP) (hD : 0 < c.numSubsD)
+    (hpol : c.numaPolicy = .settledCounts) (hc : Contract c.conn)
+    {s : NumaS} (hr : (numaSys c).Reachable s) :
+    (allPSubsDone s = true → s.pMgr = {}) ∧
+    (allDSubsDone s = true → s.dMgr = {}) := by
+  have h := numa_settledCounts_inv hP hD hpol hc hr
   exact ⟨h.p_mgr_done, h.d_mgr_done⟩
 
 /-! ## Exhaustive state-space searches and concrete traces -/
 
-/-- Every instance of every `NumaEv` constructor. -/
-def numaAllEvents : List NumaEv :=
-  [ .pSub false true, .pSub false false,
-    .pSub true true, .pSub true false,
-    .dSub false true, .dSub false false,
-    .dSub true true, .dSub true false,
-    .promote, .finish, .recycle ]
+/-- Every instance of every `NumaEv` constructor for `(numSubsP, numSubsD)`. -/
+def numaAllEvents (numSubsP numSubsD : Nat) : List NumaEv :=
+  (List.range numSubsP).flatMap (fun i => [.pSub i true, .pSub i false]) ++
+  (List.range numSubsD).flatMap (fun i => [.dSub i true, .dSub i false]) ++
+  [.promote, .finish, .recycle]
 
-def numaSearch (c : NumaCfg) (events : List NumaEv := numaAllEvents)
+def numaSearch (c : NumaCfg) (events : List NumaEv := numaAllEvents c.numSubsP c.numSubsD)
     (fuel : Nat := 24) : ModelCheck.Result NumaEv :=
-  ModelCheck.check (numaSys c) events (numaViolates c.twoSubs) fuel
+  ModelCheck.check (numaSys c) events numaViolates fuel
 
 def numaHasCounterexample (c : NumaCfg) : Bool :=
   match numaSearch c with
   | .counterexample _ => true
   | _ => false
 
-def numaView (twoSubs : Bool) (s : NumaS) : View := view (numaToS twoSubs s)
+def numaView (s : NumaS) : View := view (numaToS s)
 
--- Under `NumaPolicy.settledCounts` the search over `numaAllEvents` closes with no
--- violation (`.safe`: every state of the cyclic multi-round graph reachable
--- within the default 24 levels was visited and no unvisited successor remains),
--- for 1 and 2 sub-managers, both failure policies, and both `StartRead` overloads:
-#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, true, true⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, true, true⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, true, false⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, true, false⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, false, true⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, false, true⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, false, false⟩ = .safe
-#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, false, false⟩ = .safe
+-- Under `NumaPolicy.settledCounts` the search closes with `.safe` across
+-- symmetric `(2, 2)` and `(1, 1)` configs, asymmetric `(1, 2)` / `(2, 1)`, and
+-- 3-sub-manager `(1, 3)` / `(3, 1)`:
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, 2, 2, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, false⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, 2, 2, false⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 1, 1, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, 1, 1, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 1, 1, false⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, 1, 1, false⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 1, 2, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 2, 1, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .fail, .settledCounts, 1, 3, true⟩ = .safe
+#guard numaSearch ⟨connectorTwoChannel, .recompute, .settledCounts, 3, 1, false⟩ = .safe
 
--- `NumaPolicy.eagerFailSet` finds a counterexample both at `num_subs = 2`
--- and — via `recycle` — at `num_subs = 1` (the count when `ENABLE_MULTI_NUMA` is unset),
+-- `NumaPolicy.eagerFailSet` finds a counterexample at `(2, 2)`, `(1, 1)`, `(1, 3)`, and `(3, 1)`,
 -- under either `StartRead` overload:
-#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, true, true⟩ = true
-#guard numaHasCounterexample ⟨connectorTwoChannel, .recompute, .eagerFailSet, true, true⟩ = true
-#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, false, true⟩ = true
-#guard numaHasCounterexample ⟨connectorTwoChannel, .recompute, .eagerFailSet, false, true⟩ = true
-#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, true, false⟩ = true
-#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, false, false⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, 2, 2, true⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .recompute, .eagerFailSet, 2, 2, true⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, 1, 1, true⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .recompute, .eagerFailSet, 1, 1, true⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, 2, 2, false⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, 1, 1, false⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, 1, 3, true⟩ = true
+#guard numaHasCounterexample ⟨connectorTwoChannel, .fail, .eagerFailSet, 3, 1, false⟩ = true
 
 /-! ### `NumaPolicy.settledCounts` traces (`process_completion`)
 
@@ -1293,217 +1226,200 @@ into the mocks' lists and poll, so `req_expected_counts_` has no entry and
 `setExpected = false` (`reqExpected = none`).
 `KVCacheManagerWrapperTest.StartReadUnifiedMultiEndpointMultiSubManager` is
 the one test that calls `StartRead(remote_descriptors)` and then polls the
-barrier; it is replayed last with `setExpected = true`. An empty poll in a
-test (nothing pushed, nothing returned) is replayed as "no `pSub` / `dSub` is
+barrier; it is replayed with `setExpected = true`. An empty poll in a test
+(nothing pushed, nothing returned) is replayed as "no `pSub` / `dSub` is
 enabled". -/
 
 /-- `KVCacheManagerWrapperTest.FailureWaitsForSiblingSubManagersBeforeEmittingFailedRecving`
-(`twoSubs = true`): sub-manager 0 fails while sub-manager 1 is still running H2D
-— `process_completion` sees `f_count = 1 < expected = 2` and emits nothing
-(`dHeld` stays `true`, `dMgr.failedRecvingCounts = 1`). When sub-manager 1
-finishes (`ok = true`), `failed_recving` is emitted (`f_count > 0`), D frees
-`dHeld = false`, and `dMgr` is cleared to `{}`. After P settles and `recycle`
-reuses `req_id`, a healthy receive across both sub-managers emits `done_recving`
-and promotes to `.decoding`. -/
+(`numSubsP = 2, numSubsD = 2`): sub-manager 0 fails while sub-manager 1 is still
+running H2D — `process_completion` sees `f_count = 1 < expected = 2` and emits
+nothing (`dHeld = true`, `dMgr.failedRecvingCounts = 1`). When sub-manager 1
+finishes (`ok = true`), `failed_recving` is emitted, D frees, and `dMgr` clears. -/
 theorem trace_settledCounts_recv_fail_waits_for_sibling :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, true, false⟩
-    ((numaSys c).run [.dSub false false]).map
-      (fun s => (s.dMgr.failedRecvingCounts, numaView true s, numaEarlyFree true s)) =
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, false⟩
+    ((numaSys c).run [.dSub 0 false]).map
+      (fun s => (s.dMgr.failedRecvingCounts, numaView s, numaEarlyFree s)) =
       some (1, ⟨true, .waitingRemoteKv, true, false, false⟩, false) ∧
-    ((numaSys c).run [.dSub false false, .dSub true true]).map
-      (fun s => (s.dMgr, numaView true s)) =
+    ((numaSys c).run [.dSub 0 false, .dSub 1 true]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({}, ⟨true, .finished, false, false, false⟩) ∧
     ((numaSys c).run
-      [.dSub false false, .dSub true true, .pSub false true, .pSub true true,
-       .recycle, .dSub false true, .dSub true true, .promote]).map (numaView true) =
+      [.dSub 0 false, .dSub 1 true, .pSub 0 true, .pSub 1 true,
+       .recycle, .dSub 0 true, .dSub 1 true, .promote]).map numaView =
       some ⟨true, .decoding, true, false, false⟩ := by
   decide
 
 /-- `KVCacheManagerWrapperTest.FailureWhenAllSubManagersFailEmitsFailedRecvingOnce`
 and `KVCacheManagerWrapperTest.RecvFirstThenFailureWaitsForSubManagersAndEmitsFailure`
-(`twoSubs = true`): the first report, a failure or a success, emits nothing;
-the second report settles the request and emits `failed_recving` exactly once
-(`f_count > 0` takes precedence over `r_count`), after which the maps are empty
-and no sub-manager has anything left to report (`dSub` is refused). -/
+(`numSubsP = 2, numSubsD = 2`): the first report emits nothing; the second
+emits `failed_recving` once and clears the maps (`dSub` refused thereafter). -/
 theorem trace_settledCounts_recv_second_report_emits_failure_once :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, true, false⟩
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, false⟩
     (numaStepRecv .settledCounts 2 false {}).2 = none ∧
     (numaStepRecv .settledCounts 2 false { failedRecvingCounts := 1 }) =
       ({}, some .failedRecving) ∧
     (numaStepRecv .settledCounts 2 true {}).2 = none ∧
     (numaStepRecv .settledCounts 2 false { doneRecvingCounts := 1 }) =
       ({}, some .failedRecving) ∧
-    ((numaSys c).run [.dSub false false, .dSub true false]).map
-      (fun s => (s.dMgr, numaView true s)) =
+    ((numaSys c).run [.dSub 0 false, .dSub 1 false]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({}, ⟨true, .finished, false, false, false⟩) ∧
-    (numaSys c).run [.dSub false false, .dSub true false, .dSub false false] = none ∧
-    ((numaSys c).run [.dSub false true, .dSub true false]).map
-      (fun s => (s.dMgr, numaView true s)) =
+    (numaSys c).run [.dSub 0 false, .dSub 1 false, .dSub 0 false] = none ∧
+    ((numaSys c).run [.dSub 0 true, .dSub 1 false]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({}, ⟨true, .finished, false, false, false⟩) := by
   decide
 
 /-- `KVCacheManagerWrapperTest.SendFailureWaitsForSiblingSubManagersBeforeEmittingFailedRecving`
-(`twoSubs = true`): producer sub-manager 0 reports `done_sending` (nothing
-emitted), then sub-manager 1 fails: `failed_recving` is emitted instead of
-`done_sending` (`f_count > 0` before `s_count >= expected`), the producer
-connector merges it into `finished_sending`, and P frees. The other order —
-sibling D2H still in flight when the failure lands — keeps `pHeld = true` until
-both producer sub-managers settle. -/
+(`numSubsP = 2, numSubsD = 2`): either arrival order with one failure and one
+success waits for both producer sub-managers, emits `failed_recving`, and frees P. -/
 theorem trace_settledCounts_send_fail_waits_for_sibling :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, true, false⟩
-    ((numaSys c).run [.pSub false true]).map
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, false⟩
+    ((numaSys c).run [.pSub 0 true]).map
       (fun s => (s.pMgr.doneSendingCounts, s.pHeld)) = some (1, true) ∧
     (numaStepSend .settledCounts 2 false { doneSendingCounts := 1 }) =
       ({}, some .failedRecving) ∧
-    ((numaSys c).run [.pSub false true, .pSub true false]).map
+    ((numaSys c).run [.pSub 0 true, .pSub 1 false]).map
       (fun s => (s.pMgr, s.pHeld)) = some ({}, false) ∧
-    ((numaSys c).run [.pSub false false]).map
-      (fun s => (s.pMgr.failedRecvingCounts, s.pHeld, numaEarlyFree true s)) =
+    ((numaSys c).run [.pSub 0 false]).map
+      (fun s => (s.pMgr.failedRecvingCounts, s.pHeld, numaEarlyFree s)) =
       some (1, true, false) ∧
-    ((numaSys c).run [.pSub false false, .pSub true true]).map
+    ((numaSys c).run [.pSub 0 false, .pSub 1 true]).map
       (fun s => (s.pMgr, s.pHeld)) =
       some ({}, false) := by
   decide
 
 /-- `KVCacheManagerWrapperTest.VotingConsensusPromotesDoneRecvingOnlyWhenAllAgree`
 and `KVCacheManagerWrapperTest.VotingConsensusPromotesDoneSendingOnlyWhenAllAgree`
-(`twoSubs = true`): one successful sub-manager emits nothing; the second emits
-`done_recving` (resp. `done_sending`) and clears the maps. -/
+(`numSubsP = 2, numSubsD = 2`): one successful sub-manager emits nothing; the
+second emits `done_recving` (resp. `done_sending`) and clears the maps. -/
 theorem trace_settledCounts_voting_consensus :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, true, false⟩
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, false⟩
     (numaStepRecv .settledCounts 2 true {}).2 = none ∧
     (numaStepRecv .settledCounts 2 true { doneRecvingCounts := 1 }) =
       ({}, some .doneRecving) ∧
     (numaStepSend .settledCounts 2 true {}).2 = none ∧
     (numaStepSend .settledCounts 2 true { doneSendingCounts := 1 }) = ({}, some .doneSending) ∧
-    ((numaSys c).run [.dSub false true, .dSub true true, .promote]).map
-      (fun s => (s.dMgr, numaView true s)) =
+    ((numaSys c).run [.dSub 0 true, .dSub 1 true, .promote]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({}, ⟨true, .decoding, true, false, false⟩) ∧
-    ((numaSys c).run [.pSub false true, .pSub true true]).map
+    ((numaSys c).run [.pSub 0 true, .pSub 1 true]).map
       (fun s => (s.pMgr, s.pHeld)) = some ({}, false) := by
   decide
 
 /-- `KVCacheManagerWrapperTest.SingleSubManagerFailureEmitsImmediatelyAndCleansUp`
-(`twoSubs = false`): with one sub-manager a failure is emitted on its own
-report (`f_count = 1 >= expected = 1`) and the maps are erased, so a reuse of
-`req_id` on a healthy transfer emits `done_recving`; repeated failures and the
-subsequent healthy reuse all clear `dMgr` and complete cleanly. -/
+(`numSubsP = 1, numSubsD = 1`): failure emits immediately and clears maps, so
+subsequent `req_id` reuses complete cleanly. -/
 theorem trace_settledCounts_single_sub_fail_and_reuse :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, false, false⟩
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 1, 1, false⟩
     (numaStepRecv .settledCounts 1 false {}) = ({}, some .failedRecving) ∧
-    ((numaSys c).run [.dSub false false]).map
-      (fun s => (s.dMgr, numaView false s)) =
+    ((numaSys c).run [.dSub 0 false]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({}, ⟨true, .finished, false, false, false⟩) ∧
     ((numaSys c).run
-      [.pSub false false, .dSub false false, .recycle,
-       .pSub false false, .dSub false false, .recycle,
-       .pSub false true, .dSub false true, .promote]).map
-      (fun s => (s.pMgr, s.dMgr, numaView false s)) =
+      [.pSub 0 false, .dSub 0 false, .recycle,
+       .pSub 0 false, .dSub 0 false, .recycle,
+       .pSub 0 true, .dSub 0 true, .promote]).map
+      (fun s => (s.pMgr, s.dMgr, numaView s)) =
       some ({}, {}, ⟨false, .decoding, true, false, false⟩) := by
   decide
 
 /-- `KVCacheManagerWrapperTest.StartReadUnifiedMultiEndpointMultiSubManager`
-(`twoSubs = true`, `setExpected = true`): `StartRead(remote_descriptors)`
-forwards the read to both sub-managers and sets
-`req_expected_counts_[req_id] = 2` (`numaInit`). Sub-manager 0's
-`done_recving` alone emits nothing (the test's empty `r1`); sub-manager 1's
-emits `done_recving` and erases the maps (the test's
-`r2 == {"req_unified"}`). -/
+(`numSubsP = 2, numSubsD = 2, setExpected = true`): `StartRead(remote_descriptors)`
+sets `req_expected_counts_[req_id] = 2`, withholding emission until both
+sub-managers finish. -/
 theorem trace_settledCounts_start_read_descriptors_barrier :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, true, true⟩
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 2, 2, true⟩
     (numaInit c).dMgr = { reqExpected := some 2 } ∧
     (numaStepRecv .settledCounts 2 true { reqExpected := some 2 }) =
       ({ doneRecvingCounts := 1, reqExpected := some 2 }, none) ∧
     (numaStepRecv .settledCounts 2 true { doneRecvingCounts := 1, reqExpected := some 2 }) =
       ({}, some .doneRecving) ∧
-    ((numaSys c).run [.dSub false true]).map
-      (fun s => (s.dMgr, numaView true s)) =
+    ((numaSys c).run [.dSub 0 true]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({ doneRecvingCounts := 1, reqExpected := some 2 },
             ⟨true, .waitingRemoteKv, true, false, false⟩) ∧
-    ((numaSys c).run [.dSub false true, .dSub true true, .promote]).map
-      (fun s => (s.dMgr, numaView true s)) =
+    ((numaSys c).run [.dSub 0 true, .dSub 1 true, .promote]).map
+      (fun s => (s.dMgr, numaView s)) =
+      some ({}, ⟨true, .decoding, true, false, false⟩) := by
+  decide
+
+/-- Three-sub-manager mixed-outcome trace (`numSubsP = 2, numSubsD = 3,
+setExpected = true`): `dSub 0` succeeds and `dSub 1` fails while `dSub 2` is
+still in flight — `dMgr` holds `(r=1, f=1)`, `dHeld` stays `true`, and
+`numaEarlyFree = false`. When `dSub 2` succeeds, `failed_recving` emits, D frees,
+and `dMgr` clears; after P settles and `recycle` reuses `req_id`, a healthy
+3-sub-manager receive promotes to `.decoding`. -/
+theorem trace_settledCounts_three_subs_mixed_outcome :
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .settledCounts, 2, 3, true⟩
+    ((numaSys c).run [.dSub 0 true, .dSub 1 false]).map
+      (fun s => (s.dMgr, s.dHeld, numaEarlyFree s)) =
+      some ({ doneRecvingCounts := 1, failedRecvingCounts := 1, reqExpected := some 3 },
+            true, false) ∧
+    ((numaSys c).run [.dSub 0 true, .dSub 1 false, .dSub 2 true]).map
+      (fun s => (s.dMgr, numaView s)) =
+      some ({}, ⟨true, .finished, false, false, false⟩) ∧
+    ((numaSys c).run
+      [.dSub 0 true, .dSub 1 false, .dSub 2 true, .pSub 0 true, .pSub 1 true,
+       .recycle, .dSub 0 true, .dSub 1 true, .dSub 2 true, .promote]).map
+      (fun s => (s.dMgr, numaView s)) =
       some ({}, ⟨true, .decoding, true, false, false⟩) := by
   decide
 
 /-! ### `NumaPolicy.eagerFailSet` counterexample traces (mutant) -/
 
-/-- **Mutant `eagerFailSet`, consumer premature HBM free (`twoSubs = true`).**
-Consumer sub-manager 0 fails while sub-manager 1 still has H2D in flight
-(`recvSub1 = none`, step 1 of
-`KVCacheManagerWrapperTest.FailureWaitsForSiblingSubManagersBeforeEmittingFailedRecving`,
-where `process_completion` emits nothing): the mutant emits `failed_recving` at
-once, freeing `dHeld = false` while `recvSub1 = none` (`numaEarlyFree = true`). -/
+/-- **Mutant `eagerFailSet`, consumer premature HBM free (`numSubsP = 2, numSubsD = 2`).**
+Consumer sub-manager 0 fails while sub-manager 1 still has H2D in flight: the
+mutant emits `failed_recving` at once, freeing `dHeld = false` early. -/
 theorem trace_eagerFailSet_recv_early_free :
-    let cFail : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, true, true⟩
-    let cRec : NumaCfg := ⟨connectorTwoChannel, .recompute, .eagerFailSet, true, true⟩
-    ((numaSys cFail).run [.dSub false false]).map
-      (fun s => (s.recvSub1, s.dHeld, numaEarlyFree true s)) =
-      some (none, false, true) ∧
-    ((numaSys cRec).run [.dSub false false, .promote]).map
-      (fun s => (s.recvSub1, s.dHeld, numaEarlyFree true s)) =
-      some (none, false, true) := by
+    let cFail : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, 2, 2, true⟩
+    let cRec : NumaCfg := ⟨connectorTwoChannel, .recompute, .eagerFailSet, 2, 2, true⟩
+    ((numaSys cFail).run [.dSub 0 false]).map
+      (fun s => (s.recvSubs[1]?, s.dHeld, numaEarlyFree s)) =
+      some (some none, false, true) ∧
+    ((numaSys cRec).run [.dSub 0 false, .promote]).map
+      (fun s => (s.recvSubs[1]?, s.dHeld, numaEarlyFree s)) =
+      some (some none, false, true) := by
   decide
 
-/-- **Mutant `eagerFailSet`, producer premature HBM free (`twoSubs = true`).**
-Producer sub-manager 0 fails while sub-manager 1 still has D2H in flight
-(`sendSub1 = none`): the mutant emits `failed_recving` at once, which
-the producer connector merges into `finished_sending`, freeing `pHeld = false`
-while `sendSub1 = none` (`numaEarlyFree = true`). -/
+/-- **Mutant `eagerFailSet`, producer premature HBM free (`numSubsP = 2, numSubsD = 2`).**
+Producer sub-manager 0 fails while sub-manager 1 still has D2H in flight: the
+mutant emits `failed_recving` at once, freeing `pHeld = false` early. -/
 theorem trace_eagerFailSet_send_early_free :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, true, true⟩
-    ((numaSys c).run [.pSub false false]).map
-      (fun s => (s.sendSub1, s.pHeld, numaEarlyFree true s)) =
-      some (none, false, true) := by
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, 2, 2, true⟩
+    ((numaSys c).run [.pSub 0 false]).map
+      (fun s => (s.sendSubs[1]?, s.pHeld, numaEarlyFree s)) =
+      some (some none, false, true) := by
   decide
 
-/-- **Mutant `eagerFailSet` at `num_subs = 1` (`twoSubs = false`, the count
-when `ENABLE_MULTI_NUMA` is unset): the failure set is never erased on failure,
-leaking blocks on `req_id` reuse (**N3**) — the reuse that
-`KVCacheManagerWrapperTest.SingleSubManagerFailureEmitsImmediatelyAndCleansUp`
-expects to succeed.**
-Round 1 fails on both P and D (`pMgr.failedRecvingSet = true`,
-`dMgr.failedRecvingSet = true`) and recycles `req_id`. In Round 2:
-* if P and D fail again, the set insertion is a no-op on both managers,
-  dropping `failed_recving` and leaking both `pHeld` and `dHeld`;
-* if D's retry succeeds (`dSub false true`), the set suppresses
-  `done_recving` (`emit = none`), leaving D permanently parked (`numaLeakD = true`). -/
+/-- **Mutant `eagerFailSet` at `(1, 1)`: failure set is never erased on failure,
+leaking blocks on `req_id` reuse (**N3**).**
+Round 1 fails on P and D and recycles `req_id`; in Round 2, repeated failures
+are dropped (`numaLeakP = true`, `numaLeakD = true`) and a healthy retry
+suppresses `done_recving` (`numaLeakD = true`). -/
 theorem trace_eagerFailSet_single_sub_reuse_leaks :
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, false, true⟩
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, 1, 1, true⟩
     ((numaSys c).run
-      [.pSub false false, .dSub false false, .recycle,
-       .pSub false false, .dSub false false]).map
-      (fun s => (numaLeakP false s, numaLeakD false s)) =
+      [.pSub 0 false, .dSub 0 false, .recycle,
+       .pSub 0 false, .dSub 0 false]).map
+      (fun s => (numaLeakP s, numaLeakD s)) =
       some (true, true) ∧
     ((numaSys c).run
-      [.pSub false false, .dSub false false, .recycle,
-       .dSub false true]).map (numaLeakD false) =
+      [.pSub 0 false, .dSub 0 false, .recycle,
+       .dSub 0 true]).map numaLeakD =
       some true := by
   decide
 
-/-- **Mutant `eagerFailSet` at `num_subs = 2`: partial failure desynchronizes
+/-- **Mutant `eagerFailSet` at `(2, 2)`: partial failure desynchronizes
 `done_recving_counts_`, suppressing Transfer 2's `done_recving` and emitting
-premature `done_recving` on Transfer 3 after only 1 of 2 sub-managers finishes.**
-1. Transfer 1: `sub0` fails (`some .failedRecving`) and `sub1` finishes H2D
-   (`none`), leaving `doneRecvingCounts = 1` and `failedRecvingSet = true`.
-2. Transfer 2 (healthy, reusing `req_id`): `sub0` finishes (`cnt = 2 ≥ 2`,
-   suppressed by `failedRecvingSet = true`, resetting `doneRecvingCounts = 0` and
-   `failedRecvingSet = false`), then `sub1` finishes (`doneRecvingCounts = 1`,
-   `none`) — Transfer 2 never emits `done_recving` (`numaLeakD = true` in `numaSys`).
-3. Transfer 3 (healthy, reusing `req_id`): `sub0` finishes H2D while `sub1` has
-   not yet finished; `doneRecvingCounts` reaches `1 + 1 = 2` with
-   `failedRecvingSet = false`, emitting `some .doneRecving` on a single
-   sub-manager's completion. -/
+premature `done_recving` on Transfer 3 after only 1 of 2 sub-managers finishes.** -/
 theorem trace_eagerFailSet_partial_fail_desync_premature_doneRecving :
-    -- In `numaSys`, Transfer 2 already leaks D's blocks (`numaLeakD = true`)
-    -- with `dMgr.doneRecvingCounts = 1` left behind:
-    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, true, true⟩
+    let c : NumaCfg := ⟨connectorTwoChannel, .fail, .eagerFailSet, 2, 2, true⟩
     (((numaSys c).run
-      [.dSub false false, .dSub true true, .pSub false true, .pSub true true,
-       .recycle, .dSub false true, .dSub true true]).map
-      (fun s => (s.dMgr.doneRecvingCounts, s.dMgr.failedRecvingSet, numaLeakD true s)) =
+      [.dSub 0 false, .dSub 1 true, .pSub 0 true, .pSub 1 true,
+       .recycle, .dSub 0 true, .dSub 1 true]).map
+      (fun s => (s.dMgr.doneRecvingCounts, s.dMgr.failedRecvingSet, numaLeakD s)) =
       some (1, false, true)) ∧
-    -- And a 3rd `StartRead` on that `dMgr` emits `some .doneRecving` after ONLY
-    -- `sub0` reports (`sub1` still in flight):
     (let m0 : NumaMgr := { reqExpected := some 2 }
      let (m1, r1a) := numaStepRecv .eagerFailSet 2 false m0
      let (m2, r1b) := numaStepRecv .eagerFailSet 2 true m1

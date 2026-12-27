@@ -43,10 +43,13 @@ control flow, or left as an explicit assumption.
 - C++ / Python: `NumaAwareKVCacheManager` (`tpu_sync/frameworks/jax/`), and
   vLLM's scheduler and `KVOutputAggregator` through tpu-inference's and
   vllm-torchtpu's connectors, above `poll_stats()`.
-- Lean: [`Transfer/Caller.lean`](TpuSyncVerify/Transfer/Caller.lean).
+- Lean: [`Transfer/Caller.lean`](TpuSyncVerify/Transfer/Caller.lean),
+  [`Transfer/EndToEnd.lean`](TpuSyncVerify/Transfer/EndToEnd.lean).
 - Proved: a connector and sub-manager barrier that forward one settled outcome
   per transfer leak no held block, never free HBM while a worker or sub-manager
-  is still in flight, and never decode on unwritten KV.
+  is still in flight, and never decode on unwritten KV; composed with both
+  multi-request pipelines across `poll_stats()` (`EndToEnd`), decoding sees
+  `good` HBM, caller-held HBM stays safe, and every request drains to recycle.
 
 ## Layout
 
@@ -57,6 +60,7 @@ TpuSyncVerify/
   Transfer/Session.lean       settle protocol shared by every transfer session
   Transfer/LayerStaging.lean  per-session bounded host layer buffer manager (StagingLayerManager)
   Transfer/Caller.lean        engine caller contract above poll_stats() shared by both transfer paths
+  Transfer/EndToEnd.lean      synchronized-product poll_stats() glue connecting Caller to both MultiRequest pipelines
   Transfer/PrefillDecode/     prefill-to-decode sessions, pipeline, bounded layer staging, block
                               ordering, uuid table, peer isolation, transport accounting
   Transfer/Reshard/           pool-resharding sessions, pipeline, staging arena, registry,

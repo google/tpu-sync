@@ -4,6 +4,7 @@ import TpuSyncVerify.Common.ListAux
 import TpuSyncVerify.Transfer.Session
 import TpuSyncVerify.Transfer.LayerStaging
 import TpuSyncVerify.Transfer.Caller
+import TpuSyncVerify.Transfer.EndToEnd
 import TpuSyncVerify.Transfer.PrefillDecode.Receive
 import TpuSyncVerify.Transfer.PrefillDecode.ReceivePoll
 import TpuSyncVerify.Transfer.PrefillDecode.Send
@@ -36,5 +37,6 @@ modelled, the directory layout, and how the C++ is cited.
 * `Transfer` — `Session` (settle protocol shared by every transfer session),
   `LayerStaging` (`StagingLayerManager` bounded host-layer buffer pool),
   `Caller` (serving engine above `poll_stats()` shared by both transfer paths),
+  `EndToEnd` (synchronized-product `poll_stats()` glue connecting `Caller` to both `MultiRequest` pipelines),
   `PrefillDecode/`, `Reshard/`.
 -/

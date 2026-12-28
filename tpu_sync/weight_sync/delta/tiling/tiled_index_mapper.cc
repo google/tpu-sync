@@ -239,52 +239,57 @@ absl::StatusOr<StagingLayout> StagingLayout::Create(
         absl::StrCat("shard rank ", rank, " is not in [1, ", kMaxRank, "]"));
   }
   const xla::PrimitiveType element_type = shard_shape.element_type();
-  if (xla::primitive_util::IsSubByteNonPredType(element_type) ||
-      xla::primitive_util::IsF6Type(element_type) ||
-      xla::primitive_util::StorageBitWidth(element_type) < 8 ||
-      xla::primitive_util::StorageBitWidth(element_type) % 8 != 0) {
+  const bool packed_4bit = IsPacked4Bit(shard_shape, device_layout);
+  if (!packed_4bit &&
+      (xla::primitive_util::IsSubByteNonPredType(element_type) ||
+       xla::primitive_util::IsF6Type(element_type) ||
+       xla::primitive_util::StorageBitWidth(element_type) < 8 ||
+       xla::primitive_util::StorageBitWidth(element_type) % 8 != 0)) {
     return absl::InvalidArgumentError(absl::StrCat(
         "shard element type ",
         xla::primitive_util::LowercasePrimitiveTypeName(element_type),
         " is not byte-sized"));
   }
-  const int64_t element_bytes =
-      xla::primitive_util::StorageBitWidth(element_type) / 8;
+  const int64_t element_bits =
+      packed_4bit ? 4 : xla::primitive_util::StorageBitWidth(element_type);
+  const uint64_t unit_scale =
+      packed_4bit ? 1 : static_cast<uint64_t>(element_bits / 8);
   const uint64_t max_elements =
-      kMaxStagingBytes / static_cast<uint64_t>(element_bytes);
+      packed_4bit ? 2 * kMaxStagingBytes : kMaxStagingBytes / unit_scale;
   absl::StatusOr<uint64_t> elements =
       CheckedElementCount(dimensions, max_elements, "shard shape");
   if (!elements.ok()) {
     return elements.status();
   }
-  if (format == StagingFormat::kDeviceTiled &&
+  if (!packed_4bit && format == StagingFormat::kDeviceTiled &&
       device_layout.element_size_in_bits() != 0 &&
-      device_layout.element_size_in_bits() != 8 * element_bytes) {
+      device_layout.element_size_in_bits() != element_bits) {
     return absl::UnimplementedError(absl::StrCat(
         "device layout stores elements in ",
         device_layout.element_size_in_bits(), " bits but the element type has ",
-        8 * element_bytes, "; packed elements are not supported"));
+        element_bits, "; packed elements are not supported"));
   }
 
   StagingLayout result;
   result.dimensions_.assign(dimensions.begin(), dimensions.end());
-  result.element_bytes_ = element_bytes;
+  result.element_bits_ = element_bits;
   result.format_ = format;
   result.axis_positions_.resize(rank);
 
   // TileBuffer() copies the bytes unchanged when the layout has no tiles,
   // whatever its dimension order, so that case is row-major too.
   if (format == StagingFormat::kLogical || device_layout.tiles().empty()) {
-    uint64_t stride_bytes = element_bytes;
+    uint64_t stride = unit_scale;
     for (int d = rank - 1; d >= 0; --d) {
       std::vector<uint64_t>& positions = result.axis_positions_[d];
       positions.resize(dimensions[d]);
       for (int64_t i = 0; i < dimensions[d]; ++i) {
-        positions[i] = static_cast<uint64_t>(i) * stride_bytes;
+        positions[i] = static_cast<uint64_t>(i) * stride;
       }
-      stride_bytes *= static_cast<uint64_t>(dimensions[d]);
+      stride *= static_cast<uint64_t>(dimensions[d]);
     }
-    result.staging_bytes_ = *elements * static_cast<uint64_t>(element_bytes);
+    result.staging_bytes_ = packed_4bit ? ((*elements - 1) / 2) + 1
+                                        : *elements * unit_scale;
     return result;
   }
 
@@ -306,10 +311,12 @@ absl::StatusOr<StagingLayout> StagingLayout::Create(
         absl::StrCat("tiled shard of shape ", FormatDimensions(dimensions),
                      " is too large"));
   }
-  result.staging_bytes_ = static_cast<uint64_t>(tiled_elements) *
-                          static_cast<uint64_t>(element_bytes);
+  result.staging_bytes_ =
+      packed_4bit ? ((static_cast<uint64_t>(tiled_elements) - 1) / 2) + 1
+                  : static_cast<uint64_t>(tiled_elements) * unit_scale;
 
-  // The element offset TileBuffer() gives the element at `indices`. Every
+  // The element offset TileBuffer() gives the element at `indices` (in bytes
+  // for whole-byte types, or in nibbles for packed 4-bit types). Every
   // TileBuffer() code path agrees with this XLA function; the unit tests
   // compare the two for each path.
   auto tiled_element_offset = [&tiled_shape](
@@ -338,18 +345,20 @@ absl::StatusOr<StagingLayout> StagingLayout::Create(
             "device layout places an element at offset ", offset,
             " outside the tiled buffer of ", tiled_elements, " elements"));
       }
-      positions[i] =
-          static_cast<uint64_t>(offset) * static_cast<uint64_t>(element_bytes);
+      positions[i] = static_cast<uint64_t>(offset) * unit_scale;
       largest_on_axis = std::max(largest_on_axis, positions[i]);
     }
     indices[d] = 0;
     largest_position += largest_on_axis;
   }
-  if (largest_position + static_cast<uint64_t>(element_bytes) >
-      result.staging_bytes_) {
+  const uint64_t max_units =
+      packed_4bit ? static_cast<uint64_t>(tiled_elements)
+                  : result.staging_bytes_;
+  if (largest_position + unit_scale > max_units) {
     return absl::InternalError(absl::StrCat(
-        "device layout addresses byte ", largest_position,
-        " outside the tiled buffer of ", result.staging_bytes_, " bytes"));
+        "device layout addresses ", packed_4bit ? "nibble " : "byte ",
+        largest_position, " outside the tiled buffer of ", max_units,
+        packed_4bit ? " nibbles" : " bytes"));
   }
 
   // Check the per-dimension sums against XLA at every corner and the midpoint,
@@ -357,8 +366,8 @@ absl::StatusOr<StagingLayout> StagingLayout::Create(
   auto probe_matches = [&]() {
     const int64_t offset = tiled_element_offset(indices);
     return offset >= 0 &&
-           result.Position(indices) == static_cast<uint64_t>(offset) *
-                                           static_cast<uint64_t>(element_bytes);
+           result.Position(indices) ==
+               static_cast<uint64_t>(offset) * unit_scale;
   };
   for (uint32_t corner = 0; corner < (uint32_t{1} << rank); ++corner) {
     for (int d = 0; d < rank; ++d) {
@@ -421,15 +430,18 @@ absl::StatusOr<TiledIndexMapper> TiledIndexMapper::Create(
         FormatDimensions(layout_dimensions)));
   }
 
+  const uint64_t max_source_elements = destination_layout.is_packed_4bit()
+                                           ? 2 * kMaxStagingBytes
+                                           : kMaxStagingBytes;
   absl::StatusOr<uint64_t> source_elements = CheckedElementCount(
-      source_box.size, kMaxStagingBytes, "source box of size");
+      source_box.size, max_source_elements, "source box of size");
   if (!source_elements.ok()) {
     return source_elements.status();
   }
 
   const int rank = global_dimensions.size();
   TiledIndexMapper mapper;
-  mapper.element_bytes_ = destination_layout.element_bytes();
+  mapper.element_bits_ = destination_layout.element_bits();
   mapper.destination_bytes_ = destination_layout.staging_bytes();
   mapper.axes_.resize(rank);
   uint64_t mapped_elements = 1;

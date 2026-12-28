@@ -166,6 +166,13 @@ bool IsStandardColMajorTiled(const xla::Shape& shape,
   return false;
 }
 
+bool IsPacked4Bit(const xla::Shape& shape, const xla::Layout& layout) {
+  const xla::PrimitiveType type = shape.element_type();
+  return layout.element_size_in_bits() == 4 &&
+         xla::primitive_util::IsSubByteNonPredType(type) &&
+         xla::primitive_util::BitWidth(type) == 4;
+}
+
 namespace {
 
 // Tensors below 2 * kParallelizationThresholdBytes (8 MB) are tiled inline
@@ -2748,13 +2755,6 @@ absl::Status TileBufferInPlaceRowMajor(uint8_t* buffer, size_t buffer_capacity,
 
   TileRowMajorBandsInPlace(buffer, geom);
   return absl::OkStatus();
-}
-
-bool IsPacked4Bit(const xla::Shape& shape, const xla::Layout& layout) {
-  const xla::PrimitiveType type = shape.element_type();
-  return layout.element_size_in_bits() == 4 &&
-         xla::primitive_util::IsSubByteNonPredType(type) &&
-         xla::primitive_util::BitWidth(type) == 4;
 }
 
 absl::Status ValidateSupportedSubByteLayout(const xla::Shape& shape,

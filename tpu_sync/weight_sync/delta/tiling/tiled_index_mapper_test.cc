@@ -1126,5 +1126,105 @@ TEST(SourceBoxesOfPatchSegmentsTest, RejectsMalformedArguments) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(StagingLayoutTest, Packed4BitLogicalAndTiledMatchNestedTiling) {
+  const std::vector<xla::Tile> fp4_tiles = {xla::Tile({8, 128}),
+                                            xla::Tile({8, 1})};
+  const std::vector<std::vector<int64_t>> shapes = {
+      {4, 64, 256},  // Aligned T(8,128)(8,1)E(4).
+      {2, 13, 130},  // Padded in H and W.
+  };
+  for (const xla::PrimitiveType dtype : {xla::F4E2M1FN, xla::S4, xla::U4}) {
+    for (const auto& dims : shapes) {
+      xla::Shape shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+          dtype, dims, {2, 1, 0}, fp4_tiles);
+      shape.mutable_layout()->set_element_size_in_bits(4);
+      SCOPED_TRACE(shape.ToString(/*print_layout=*/true));
+
+      TF_ASSERT_OK_AND_ASSIGN(
+          const StagingLayout logical,
+          StagingLayout::Create(shape, shape.layout(),
+                                StagingFormat::kLogical));
+      EXPECT_TRUE(logical.is_packed_4bit());
+      EXPECT_EQ(logical.element_bits(), 4);
+      EXPECT_EQ(logical.element_bytes(), 0);
+      EXPECT_THAT(logical.dimensions(), ElementsAre(dims[0], dims[1], dims[2]));
+      EXPECT_EQ(logical.staging_bytes(),
+                static_cast<uint64_t>(dims[0] * dims[1] * dims[2] / 2));
+      EXPECT_EQ(logical.Position({1, 2, 7}),
+                static_cast<uint64_t>((1 * dims[1] + 2) * dims[2] + 7));
+
+      TF_ASSERT_OK_AND_ASSIGN(
+          const StagingLayout tiled,
+          StagingLayout::Create(shape, shape.layout(),
+                                StagingFormat::kDeviceTiled));
+      EXPECT_TRUE(tiled.is_packed_4bit());
+      EXPECT_EQ(tiled.element_bits(), 4);
+      EXPECT_THAT(tiled.dimensions(), ElementsAre(dims[0], dims[1], dims[2]));
+      TF_ASSERT_OK_AND_ASSIGN(const int64_t expected_bytes,
+                           GetTiledBufferBytes(shape));
+      EXPECT_EQ(tiled.staging_bytes(), static_cast<uint64_t>(expected_bytes));
+
+      for (int64_t b = 0; b < dims[0]; ++b) {
+        for (int64_t r = 0; r < dims[1]; ++r) {
+          for (int64_t c = 0; c < dims[2]; ++c) {
+            EXPECT_EQ(tiled.Position({b, r, c}),
+                      static_cast<uint64_t>(
+                          xla::LayoutUtil::LinearIndexForNestedTiling(
+                              shape, {b, r, c})));
+          }
+        }
+      }
+      EXPECT_EQ(tiled.Position({-1, 0, 0}), kElementNotOnDevice);
+    }
+  }
+
+  // Untiled packed 4-bit uses row-major nibble offsets even for kDeviceTiled.
+  xla::Shape untiled = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::F4E2M1FN, {2, 4, 6}, {2, 1, 0});
+  untiled.mutable_layout()->set_element_size_in_bits(4);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const StagingLayout untiled_layout,
+      StagingLayout::Create(untiled, untiled.layout(),
+                            StagingFormat::kDeviceTiled));
+  EXPECT_TRUE(untiled_layout.is_packed_4bit());
+  EXPECT_THAT(untiled_layout.dimensions(), ElementsAre(2, 4, 6));
+  EXPECT_EQ(untiled_layout.staging_bytes(), 24u);
+  EXPECT_EQ(untiled_layout.Position({1, 2, 5}), 41u);
+}
+
+TEST(TiledIndexMapperTest, Packed4BitMapSortedPartialOverlap) {
+  xla::Shape dest_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+      xla::F4E2M1FN, {4, 8}, {1, 0}, {xla::Tile({2, 1}), xla::Tile({2, 1})});
+  dest_shape.mutable_layout()->set_element_size_in_bits(4);
+  TF_ASSERT_OK_AND_ASSIGN(
+      const StagingLayout dest_layout,
+      StagingLayout::Create(dest_shape, dest_shape.layout(),
+                            StagingFormat::kDeviceTiled));
+  TF_ASSERT_OK_AND_ASSIGN(
+      const TiledIndexMapper mapper,
+      TiledIndexMapper::Create({8, 16}, {.start = {0, 0}, .size = {8, 16}},
+                               {.start = {2, 8}, .size = {4, 8}}, dest_layout));
+  EXPECT_TRUE(mapper.is_packed_4bit());
+  EXPECT_EQ(mapper.mapped_elements(), 32u);
+
+  const std::vector<uint64_t> indices = {
+      0,            // (0, 0) off-device
+      2 * 16 + 8,   // (2, 8) -> dest (0, 0)
+      2 * 16 + 9,   // (2, 9) -> dest (0, 1)
+      5 * 16 + 15,  // (5, 15) -> dest (3, 7)
+      6 * 16 + 8,   // (6, 8) off-device
+      999,          // out of range
+  };
+  std::vector<uint64_t> positions(indices.size() + 1, 0);
+  mapper.MapSorted(indices, absl::MakeSpan(positions));
+  EXPECT_EQ(positions[0], kElementNotOnDevice);
+  EXPECT_EQ(positions[1], dest_layout.Position({0, 0}));
+  EXPECT_EQ(positions[2], dest_layout.Position({0, 1}));
+  EXPECT_EQ(positions[3], dest_layout.Position({3, 7}));
+  EXPECT_EQ(positions[4], kElementNotOnDevice);
+  EXPECT_EQ(positions[5], kElementNotOnDevice);
+  EXPECT_EQ(positions[6], kElementNotOnDevice);
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync::delta::tiling

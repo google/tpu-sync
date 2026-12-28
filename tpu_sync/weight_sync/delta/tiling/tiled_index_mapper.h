@@ -74,7 +74,10 @@ class StagingLayout {
   // Describes a staging buffer that holds a shard of shape `shard_shape`
   // (dimensions and element type; its own layout is ignored) in `format`.
   // `device_layout` is the layout TileBuffer() would be called with for this
-  // shard and is only consulted for kDeviceTiled.
+  // shard; besides kDeviceTiled geometry, `device_layout.element_size_in_bits()
+  // == 4` is consulted for packed 4-bit sub-byte types (F4E2M1FN, S4, U4),
+  // which expose nibble offsets (4 bits per element, is_packed_4bit() == true)
+  // in shard_shape.dimensions().
   //
   // Returns InvalidArgument if the shape is not an array of rank 1 to kMaxRank
   // with positive dimensions, or if `format` is kDeviceTiled with non-empty
@@ -82,8 +85,8 @@ class StagingLayout {
   // minor_to_major is not a permutation of the dimensions, or a tile has no
   // dimensions or a non-positive one); minor_to_major is ignored when
   // `device_layout.tiles()` is empty (matching TileBuffer()). Returns
-  // Unimplemented for layouts that pack elements below byte granularity, and
-  // ResourceExhausted if the shard or its axis lookup tables are too large.
+  // Unimplemented for other layouts that pack elements below byte granularity,
+  // and ResourceExhausted if the shard or its axis lookup tables are too large.
   static absl::StatusOr<StagingLayout> Create(const xla::Shape& shard_shape,
                                               const xla::Layout& device_layout,
                                               StagingFormat format);
@@ -98,19 +101,28 @@ class StagingLayout {
     return dimensions_;
   }
 
-  // Size of one element in bytes. The bytes of an element are contiguous in
-  // the staging buffer in both formats.
-  int64_t element_bytes() const { return element_bytes_; }
+  // Size of one element in bits (4 for packed 4-bit types, 8 * element_bytes()
+  // otherwise).
+  int64_t element_bits() const { return element_bits_; }
 
-  // Number of staging bytes the positions address, padding included. Every
-  // position plus element_bytes() is at most this.
+  // Size of one element in bytes, or 0 when is_packed_4bit() is true. For
+  // byte-sized types, the bytes of an element are contiguous in both formats.
+  int64_t element_bytes() const { return element_bits_ / 8; }
+
+  // Number of staging bytes the positions address, padding included. For
+  // byte-sized types every position plus element_bytes() is at most this; for
+  // packed 4-bit types every nibble offset is below 2 * staging_bytes().
   uint64_t staging_bytes() const { return staging_bytes_; }
 
   StagingFormat format() const { return format_; }
 
-  // Returns the offset of the first byte of the element at `indices` (one
-  // index per dimension, each within dimensions()), or kElementNotOnDevice if
-  // `indices` is out of range.
+  // True when elements are packed 4-bit nibbles (Position() returns a nibble
+  // offset: byte `pos >> 1`, bit shift `(pos & 1) * 4`).
+  bool is_packed_4bit() const { return element_bits_ == 4; }
+
+  // Returns the offset of the element at `indices` (one index per dimension,
+  // each within dimensions()) in bytes, or in nibbles when is_packed_4bit() is
+  // true, or kElementNotOnDevice if `indices` is out of range.
   uint64_t Position(absl::Span<const int64_t> indices) const;
 
  private:
@@ -119,12 +131,13 @@ class StagingLayout {
   StagingLayout() = default;
 
   std::vector<int64_t> dimensions_;
-  int64_t element_bytes_ = 0;
+  int64_t element_bits_ = 0;
   uint64_t staging_bytes_ = 0;
   StagingFormat format_ = StagingFormat::kLogical;
   // The position of an element is the sum over dimensions d of
-  // axis_positions_[d][index along d]. Every layout TileBuffer() supports
-  // decomposes this way; Create() verifies it.
+  // axis_positions_[d][index along d] (in bytes, or in nibbles when
+  // is_packed_4bit() is true). Every layout TileBuffer() supports decomposes
+  // this way; Create() verifies it.
   std::vector<std::vector<uint64_t>> axis_positions_;
 };
 
@@ -162,17 +175,27 @@ class TiledIndexMapper {
   // Number of source elements that are stored in the destination buffer.
   uint64_t mapped_elements() const { return mapped_elements_; }
 
-  // Size of one element in bytes.
-  int64_t element_bytes() const { return element_bytes_; }
+  // Size of one element in bits (4 for packed 4-bit types, 8 * element_bytes()
+  // otherwise).
+  int64_t element_bits() const { return element_bits_; }
 
-  // Size of the destination staging buffer the positions address. Every
-  // returned position plus element_bytes() is at most this.
+  // Size of one element in bytes, or 0 when is_packed_4bit() is true.
+  int64_t element_bytes() const { return element_bits_ / 8; }
+
+  // Size of the destination staging buffer the positions address. For
+  // byte-sized types every returned position plus element_bytes() is at most
+  // this; for packed 4-bit types every returned nibble offset is below
+  // 2 * destination_bytes().
   uint64_t destination_bytes() const { return destination_bytes_; }
 
-  // Returns the offset, in the destination staging buffer, of the first byte
-  // of the source element with row-major index `source_index`, or
-  // kElementNotOnDevice if that element is not in the destination box or
-  // `source_index` is not below source_elements().
+  // True when Map()/MapSorted() return nibble offsets for a packed 4-bit
+  // destination staging buffer.
+  bool is_packed_4bit() const { return element_bits_ == 4; }
+
+  // Returns the offset, in the destination staging buffer, of the source
+  // element with row-major index `source_index` (in bytes, or in nibbles when
+  // is_packed_4bit() is true), or kElementNotOnDevice if that element is not in
+  // the destination box or `source_index` is not below source_elements().
   uint64_t Map(uint64_t source_index) const;
 
   // Sets positions[i] to Map(source_indices[i]) for every i. Correct for any
@@ -212,7 +235,7 @@ class TiledIndexMapper {
   std::vector<Axis> axes_;
   uint64_t source_elements_ = 0;
   uint64_t mapped_elements_ = 0;
-  int64_t element_bytes_ = 0;
+  int64_t element_bits_ = 0;
   uint64_t destination_bytes_ = 0;
 };
 

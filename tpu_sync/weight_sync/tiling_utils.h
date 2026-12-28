@@ -25,6 +25,11 @@
 
 namespace tpu_raiden::weight_sync {
 
+// Returns true if the shape and layout represent a packed 4-bit sub-byte type
+// (element_size_in_bits() == 4 on a 4-bit sub-byte type such as F4E2M1FN, S4,
+// or U4).
+bool IsPacked4Bit(const xla::Shape& shape, const xla::Layout& layout);
+
 // Returns true if the shape and layout qualify for the optimized row-major
 // tiling fast-path.
 bool IsStandardRowMajorTiled(const xla::Shape& shape,

@@ -656,5 +656,138 @@ TEST(DeltaEndToEndSkipTest, PartiallyOverlappingSourceSkipsOffDeviceElements) {
   EXPECT_TRUE(BuffersEqual(receiver.staging(), expected_staging));
 }
 
+TEST(DeltaPacked4BitEndToEndTest, MatchesTileBufferAcrossLayoutsAndShards) {
+  struct Case {
+    std::string name;
+    std::vector<int64_t> global_nibbles;
+    std::vector<int64_t> trainer_shards;  // in packed byte-pair coords
+    ElementBox dest_pairs;
+    std::vector<xla::Tile> tiles;
+    StagingFormat format;
+  };
+  const std::vector<Case> cases = {
+      {
+          .name = "logical_fp4",
+          .global_nibbles = {4, 64, 256},
+          .trainer_shards = {2, 2, 1},
+          .dest_pairs = {.start = {2, 0, 0}, .size = {2, 64, 128}},
+          .tiles = {xla::Tile({8, 128}), xla::Tile({8, 1})},
+          .format = StagingFormat::kLogical,
+      },
+      {
+          .name = "aligned_t8x128_e4",
+          .global_nibbles = {4, 64, 256},
+          .trainer_shards = {2, 4, 2},
+          .dest_pairs = {.start = {2, 0, 0}, .size = {2, 64, 128}},
+          .tiles = {xla::Tile({8, 128}), xla::Tile({8, 1})},
+          .format = StagingFormat::kDeviceTiled,
+      },
+      {
+          .name = "padded_2x13x130_t8x128_e4",
+          .global_nibbles = {2, 13, 130},
+          .trainer_shards = {1, 1, 1},
+          .dest_pairs = {.start = {0, 0, 0}, .size = {2, 13, 65}},
+          .tiles = {xla::Tile({8, 128}), xla::Tile({8, 1})},
+          .format = StagingFormat::kDeviceTiled,
+      },
+      {
+          .name = "tile_w1_splits_pair_across_tiles",
+          .global_nibbles = {2, 8, 16},
+          .trainer_shards = {1, 2, 2},
+          .dest_pairs = {.start = {0, 0, 0}, .size = {2, 8, 8}},
+          .tiles = {xla::Tile({2, 1}), xla::Tile({2, 1})},
+          .format = StagingFormat::kDeviceTiled,
+      },
+  };
+
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::vector<int64_t> global_pairs = {
+        c.global_nibbles[0], c.global_nibbles[1], c.global_nibbles[2] / 2};
+    const ElementBox whole_pairs = {.start = {0, 0, 0}, .size = global_pairs};
+    xla::Shape dest_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+        xla::F4E2M1FN,
+        {c.dest_pairs.size[0], c.dest_pairs.size[1], c.dest_pairs.size[2] * 2},
+        {2, 1, 0}, c.tiles);
+    dest_shape.mutable_layout()->set_element_size_in_bits(4);
+
+    const std::vector<uint8_t> old_global =
+        RandomBytes(static_cast<uint64_t>(xla::Product(global_pairs)),
+                    /*seed=*/101);
+    std::vector<uint8_t> new_global = old_global;
+    ChangeElements(/*count=*/32, /*element_size=*/1, /*seed=*/202, new_global);
+
+    const std::vector<uint8_t> old_dest_logical =
+        ExtractBox(whole_pairs, old_global, c.dest_pairs, /*element_size=*/1);
+    const std::vector<uint8_t> new_dest_logical =
+        ExtractBox(whole_pairs, new_global, c.dest_pairs, /*element_size=*/1);
+
+    std::vector<uint8_t> staging;
+    std::vector<uint8_t> expected;
+    if (c.format == StagingFormat::kLogical) {
+      staging = old_dest_logical;
+      expected = new_dest_logical;
+    } else {
+      TF_ASSERT_OK_AND_ASSIGN(const int64_t tiled_bytes,
+                           GetTiledBufferBytes(dest_shape));
+      staging.assign(tiled_bytes, 0);
+      expected.assign(tiled_bytes, 0);
+      ASSERT_OK(TileBuffer(old_dest_logical.data(), staging.data(), dest_shape,
+                           dest_shape.layout()));
+      ASSERT_OK(TileBuffer(new_dest_logical.data(), expected.data(), dest_shape,
+                           dest_shape.layout()));
+    }
+
+    TF_ASSERT_OK_AND_ASSIGN(
+        const StagingLayout layout,
+        StagingLayout::Create(dest_shape, dest_shape.layout(), c.format));
+    TF_ASSERT_OK_AND_ASSIGN(
+        const std::vector<ElementBox> sources,
+        SourceBoxesOfPatchSegments(global_pairs, c.trainer_shards,
+                                   c.dest_pairs));
+    const ElementBox dest_nibbles = {
+        .start = {c.dest_pairs.start[0], c.dest_pairs.start[1],
+                  c.dest_pairs.start[2] * 2},
+        .size = {c.dest_pairs.size[0], c.dest_pairs.size[1],
+                 c.dest_pairs.size[2] * 2},
+    };
+    for (const ElementBox& source : sources) {
+      std::vector<uint8_t> sender_staging =
+          ExtractBox(whole_pairs, old_global, source, /*element_size=*/1);
+      const std::vector<uint8_t> new_source =
+          ExtractBox(whole_pairs, new_global, source, /*element_size=*/1);
+      const SegmentLayout seg_layout =
+          LayoutOrDie(static_cast<uint64_t>(xla::Product(source.size)),
+                      /*capacity=*/64, /*element_size=*/1);
+      std::vector<uint32_t> segment(seg_layout.total_words());
+      ASSERT_OK(EncodeSegment(
+          seg_layout,
+          {.base_generation = kBaseGeneration, .new_generation = kNewGeneration},
+          new_source, absl::MakeSpan(sender_staging), absl::MakeSpan(segment)));
+      TF_ASSERT_OK_AND_ASSIGN(
+          const ValidatedSegment validated,
+          ValidateSegment(seg_layout, segment,
+                          {.base_generation = kBaseGeneration,
+                           .new_generation = kNewGeneration}));
+      const ElementBox source_nibbles = {
+          .start = {source.start[0], source.start[1], source.start[2] * 2},
+          .size = {source.size[0], source.size[1], source.size[2] * 2},
+      };
+      TF_ASSERT_OK_AND_ASSIGN(
+          const TiledIndexMapper mapper,
+          TiledIndexMapper::Create(c.global_nibbles, source_nibbles,
+                                   dest_nibbles, layout));
+      ASSERT_OK(ApplySegment(
+          validated, absl::MakeSpan(staging),
+          [&](absl::Span<const uint64_t> source_indices,
+              absl::Span<uint64_t> positions) {
+            mapper.MapSorted(source_indices, positions);
+          },
+          ApplyMode::kPacked4BitNibbles));
+    }
+    EXPECT_TRUE(BuffersEqual(staging, expected));
+  }
+}
+
 }  // namespace
 }  // namespace tpu_raiden::weight_sync::delta

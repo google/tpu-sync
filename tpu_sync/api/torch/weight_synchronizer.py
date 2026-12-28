@@ -217,13 +217,16 @@ class WeightSynchronizer:
         mismatch, a shard offset count other than the layer's shard count, or
         a shard slice that exceeds `global_shape`).
       RuntimeError: If native construction fails, including a delta layer whose
-        element size is not 1 or 2 bytes, a dimension not evenly divisible by
-        its sender shard count, a local shard that is not a union of whole
-        sender shards, or a folded-view tensor (unpacked with
-        `FoldedViews::kAcceptIfLayoutMatches`, which keeps base storage
-        dimensions in `RaidenBufferHandle::shape` while delta specs use
+        element size is not 1 or 2 bytes (packed `torch.float4_e2m1fn_x2` layers
+        with an even last dimension are supported as 1-byte packed pairs), a
+        dimension not evenly divisible by its sender shard count, a local shard
+        that is not a union of whole sender shards, or a folded-view tensor
+        (unpacked with `FoldedViews::kAcceptIfLayoutMatches`, which keeps base
+        storage dimensions in `RaidenBufferHandle::shape` while delta specs use
         `shard.shape`). Delta sync assumes V1 uniform shard counts, even
-        divisibility, and unpadded `shard.shape` matching logical box extents.
+        divisibility, and unpadded `shard.shape` matching logical box extents
+        (in packed `[..., N/2]` byte-pair coordinates for
+        `float4_e2m1fn_x2`).
     """
     weight_sync_common.check_delta_layers_mapping(delta_layers)
     self._has_explicit_global_shard_indices = global_shard_indices is not None

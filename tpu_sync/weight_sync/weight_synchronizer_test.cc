@@ -5384,6 +5384,138 @@ TEST_F(WeightSynchronizerTest, DeltaCreateRejectsMalformedOptions) {
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST_F(WeightSynchronizerTest, PackedFp4DeltaSyncFullAndDeltaRounds) {
+  std::unique_ptr<xla::PjRtClient> client = CpuClient();
+  for (tpu_sync::rpc::HostTilingMode tiling : {kOnArrival, kDeferred}) {
+    SCOPED_TRACE(absl::StrCat("tiling mode ", tiling));
+    xla::Shape fp4_shape = xla::ShapeUtil::MakeShapeWithDenseLayout(
+        xla::PrimitiveType::F4E2M1FN, {2, 13, 130}, {2, 1, 0},
+        {xla::Tile({8, 128}), xla::Tile({8, 1})});
+    fp4_shape.mutable_layout()->set_element_size_in_bits(4);
+    TF_ASSERT_OK_AND_ASSIGN(const int64_t fp4_tiled_bytes,
+                         GetTiledBufferBytes(fp4_shape));
+    constexpr size_t kPairBytes = 2 * 13 * 65;
+
+    std::vector<uint8_t> buf0_data(fp4_tiled_bytes, 0);
+    TF_ASSERT_OK_AND_ASSIGN(
+        xla::PjRtMemorySpace * memory_space,
+        client->addressable_devices()[0]->default_memory_space());
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<xla::PjRtBuffer> fp4_buffer,
+        client->BufferFromHostBuffer(
+            buf0_data.data(), xla::PrimitiveType::U8, {fp4_tiled_bytes},
+            /*byte_strides=*/std::nullopt,
+            xla::PjRtClient::HostBufferSemantics::
+                kImmutableUntilTransferCompletes,
+            /*on_done_with_host_buffer=*/nullptr, memory_space,
+            /*device_layout=*/nullptr));
+    TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle fp4_handle,
+                         raiden::RaidenBufferHandle::Acquire(fp4_buffer.get()));
+    fp4_handle.shape = fp4_shape;
+
+    // Odd last dimension must be rejected.
+    raiden::RaidenBufferHandle odd_handle = fp4_handle;
+    odd_handle.shape.set_dimensions(2, 129);
+    DeltaSyncOptions odd_opts;
+    odd_opts.layers.push_back({
+        .weight_layer_idx = 0,
+        .patch_capacity = 32,
+        .global_dimensions = {2, 13, 64},
+        .sender_shards_per_dimension = {1, 1, 1},
+        .shard_boxes = {{.start = {0, 0, 0}, .size = {2, 13, 64}}},
+    });
+    EXPECT_THAT(
+        WeightSynchronizerBase::CreateWithDelta({{odd_handle}}, odd_opts,
+                                                /*local_port=*/0)
+            .status(),
+        absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+    DeltaSyncOptions options;
+    options.layers.push_back({
+        .weight_layer_idx = 0,
+        .patch_capacity = 32,
+        .global_dimensions = {2, 13, 65},
+        .sender_shards_per_dimension = {2, 1, 1},
+        .shard_boxes = {{.start = {0, 0, 0}, .size = {2, 13, 65}}},
+    });
+    TF_ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<WeightSynchronizerBase> ws,
+        WeightSynchronizerBase::CreateWithDelta(
+            {{fp4_handle}}, options, /*local_port=*/0,
+            /*unsafe_skip_buffer_lock=*/false, /*parallelism=*/2,
+            /*listener_port=*/std::nullopt, /*bind_ip=*/std::nullopt,
+            /*layer_names=*/std::vector<std::string>{}, /*auto_h2d=*/true));
+
+    // Round 0: full transfer of packed [2, 13, 65] FP4 byte pairs.
+    std::vector<uint8_t> old_bytes(kPairBytes);
+    for (size_t i = 0; i < old_bytes.size(); ++i) {
+      old_bytes[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    }
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> weight_buf,
+                         ws->GetHostBuffer(0, 0));
+    std::memcpy(weight_buf.data(), old_bytes.data(), old_bytes.size());
+    tpu_sync::rpc::StartTransferRequest full_req;
+    full_req.set_host_tiling_mode(tiling);
+    ws->StoreSkipTiling(100, full_req);
+    ASSERT_OK(ws->RegisterExpectedLayerChunks(100, {{0, 1}}));
+    ASSERT_OK(ws->OnLayerDataReceived(0, 100));
+    ASSERT_OK(ws->OnDataReceived(100));
+    EXPECT_EQ(ws->StagingGeneration(0), 100);
+
+    // Round 1: delta patches across 2 sender shards.
+    std::vector<uint8_t> new_bytes = old_bytes;
+    for (size_t idx :
+         {size_t{0}, size_t{1}, size_t{65}, size_t{65 * 13 + 7},
+          kPairBytes - 1}) {
+      new_bytes[idx] ^= 0xA5;
+    }
+    constexpr size_t kShardPairs = 13 * 65;
+    TF_ASSERT_OK_AND_ASSIGN(
+        const delta::SegmentLayout seg_layout,
+        delta::SegmentLayout::Create(kShardPairs, /*element_size=*/1, 32));
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> patch_buf,
+                         ws->GetHostBuffer(1, 0));
+    for (size_t s = 0; s < 2; ++s) {
+      std::vector<uint8_t> staging(old_bytes.begin() + s * kShardPairs,
+                                   old_bytes.begin() + (s + 1) * kShardPairs);
+      const std::vector<uint8_t> updated(
+          new_bytes.begin() + s * kShardPairs,
+          new_bytes.begin() + (s + 1) * kShardPairs);
+      std::vector<uint32_t> seg(seg_layout.total_words(), 0);
+      ASSERT_OK(delta::EncodeSegment(seg_layout,
+                                     {.base_generation = 100,
+                                      .new_generation = 101},
+                                     updated, absl::MakeSpan(staging),
+                                     absl::MakeSpan(seg)));
+      std::memcpy(
+          patch_buf.data() + s * seg_layout.total_words() * sizeof(uint32_t),
+          seg.data(), seg.size() * sizeof(uint32_t));
+    }
+    tpu_sync::rpc::StartTransferRequest delta_req;
+    delta_req.set_host_tiling_mode(tiling);
+    ws->StoreSkipTiling(101, delta_req);
+    ASSERT_OK(ws->RegisterExpectedLayerChunks(101, {{1, 1}}));
+    ASSERT_OK(ws->OnLayerDataReceived(1, 101));
+    ASSERT_OK(ws->OnDataReceived(101));
+    EXPECT_EQ(ws->StagingGeneration(0), 101);
+
+    std::vector<uint8_t> expected_tiled(fp4_tiled_bytes, 0);
+    ASSERT_OK(TileBuffer(new_bytes.data(), expected_tiled.data(), fp4_shape,
+                         fp4_shape.layout()));
+    TF_ASSERT_OK_AND_ASSIGN(weight_buf, ws->GetHostBuffer(0, 0));
+    if (tiling == kOnArrival) {
+      EXPECT_EQ(std::vector<uint8_t>(weight_buf.begin(),
+                                     weight_buf.begin() + fp4_tiled_bytes),
+                expected_tiled);
+    } else {
+      EXPECT_EQ(
+          std::vector<uint8_t>(weight_buf.begin(),
+                               weight_buf.begin() + kPairBytes),
+          new_bytes);
+    }
+  }
+}
+
 TEST_F(WeightSynchronizerTest, DeltaRoundPatchesStagingAndDevice) {
   std::unique_ptr<xla::PjRtClient> client = CpuClient();
   for (tpu_sync::rpc::HostTilingMode tiling : {kOnArrival, kDeferred}) {

@@ -329,7 +329,10 @@ class RaidenController:
 
   @property
   def worker_endpoints(self) -> dict[RaidenId, str]:
-    """Returns control-plane endpoint strings keyed by RaidenId."""
+    """Returns control-plane endpoint strings keyed by RaidenId.
+
+    Rebuilds the map on every access; read it once per batch, not per unit.
+    """
     return self.get_entity_rpc_addresses()
 
   def _sync_from_entity(self, entity: JobEntity) -> None:
@@ -1033,7 +1036,9 @@ class RaidenController:
       return None
     return rec
 
-  def _metadata_proto_locked(self, unit: RaidenId) -> Any:
+  def _metadata_proto_locked(
+      self, unit: RaidenId, rpc_addresses: dict[RaidenId, str]
+  ) -> Any:
     """Builds an owned registration proto while `_lock` is held."""
     reg_req = raiden_service_pb2.RegisterWorkUnitRequest(
         unit=raiden_service_pb2.RaidenIdProto(
@@ -1043,7 +1048,7 @@ class RaidenController:
             data_replica_idx=unit.data_replica_idx,
         ),
         shards=self._registered_shards[unit],
-        control_plane_rpc_address=self.worker_endpoints.get(unit, ""),
+        control_plane_rpc_address=rpc_addresses.get(unit, ""),
         itemsize=self._registered_itemsizes.get(unit, 0),
         layout_fingerprint=self._registered_layout_fingerprints.get(unit, ""),
         page_tokens=self._registered_page_tokens.get(unit, 0),
@@ -1074,8 +1079,10 @@ class RaidenController:
   def get_all_metadata(self) -> list[Any]:
     """Returns replacement-safe metadata for all registered work units."""
     with self._lock:
+      rpc_addresses = self.get_entity_rpc_addresses()
       return [
-          self._metadata_proto_locked(unit) for unit in self._registered_shards
+          self._metadata_proto_locked(unit, rpc_addresses)
+          for unit in self._registered_shards
       ]
 
   def get_registered_units(self) -> set[RaidenId]:
@@ -1115,7 +1122,10 @@ class RaidenController:
       missing = [unit for unit in units if unit not in self._registered_shards]
       if missing:
         raise ValueError(f"Work units are not registered: {missing}")
-      return [self._metadata_proto_locked(unit) for unit in units]
+      rpc_addresses = self.get_entity_rpc_addresses()
+      return [
+          self._metadata_proto_locked(unit, rpc_addresses) for unit in units
+      ]
 
   @classmethod
   def _metadata_by_unit(

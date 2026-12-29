@@ -153,6 +153,17 @@ py_library(
 )
 
 py_test(
+    name = "raiden_controller_metadata_test",
+    srcs = ["raiden_controller_metadata_test.py"],
+    tags = ["no_oss"],
+    deps = [
+        ":raiden_controller",
+        "//tpu_sync/api:common",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
     name = "coordination_helper_test",
     srcs = ["coordination_helper_test.py"],
     tags = ["no_oss"],

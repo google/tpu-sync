@@ -58,7 +58,8 @@ TpuSyncVerify/
   Transfer/LayerStaging.lean  per-session bounded host layer buffer manager (StagingLayerManager)
   Transfer/Caller.lean        engine caller contract above poll_stats() shared by both transfer paths
   Transfer/PrefillDecode/     prefill-to-decode sessions, pipeline, bounded layer staging, block
-                              ordering, uuid table, peer isolation, transport accounting
+                              ordering, uuid table, peer isolation, transport accounting,
+                              transport-to-pipeline refinement
   Transfer/Reshard/           pool-resharding sessions, pipeline, staging arena, registry,
                               coordinator, sub-plan chains
 docs/

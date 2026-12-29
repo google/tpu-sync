@@ -222,7 +222,13 @@ void KVCacheManagerWithTransfer::RecordPoolReshardTerminalLocked(
   if (it == sub_plan_chains_.end()) {
     // A single-plan request: the session's terminal is the request's.
     (status.ok() ? done : failed_recving_).insert(req_id);
-    if (!status.ok()) transfer_details_[req_id] = DetailsFromStatus(status);
+    if (std::optional<TransferDetails> details =
+            !is_recv ? GetReshardSendDetails(*session) : std::nullopt;
+        details.has_value()) {
+      transfer_details_[req_id] = *std::move(details);
+    } else if (!status.ok()) {
+      transfer_details_[req_id] = DetailsFromStatus(status);
+    }
     return;
   }
   SubPlanChainProgress& progress = it->second;

@@ -59,7 +59,12 @@ The default version (0.11.2, defined in `versions.bzl`) includes these macros up
 ## Adding a Version
 
 1. Read `xla`, `rules_ml_toolchain`, and `abseil-cpp` revisions from upstream JAX `MODULE.bazel`.
-2. Create `third_party/jax/<version>/deps.bzl`. Set `raiden_jax = major*10000 + minor*100 + patch`.
+2. Create `third_party/jax/<version>/deps.bzl`. Set
+   `raiden_jax = major*10000 + minor*100 + patch`. If upstream Linux `jaxlib`
+   wheels for `<version>` use `rules_ml_toolchain`'s static `libc++` (starting
+   with JAX `0.12.1`), set `"stdlib": "libc++"` so `build.sh` and
+   `tools/run_cc_tests.sh` select `--config=jax_libcxx` (requires host
+   `pkg-config`, and JAX + Torch must be built separately).
 3. Add any version-specific patches under `third_party/jax/<version>/patches/`.
 4. Add a `config_setting` in `third_party/jax/BUILD` and an entry in `third_party/jax/requires.bzl`.
 5. Add the version to `SUPPORTED_VERSIONS` in `third_party/jax/versions.bzl`.

@@ -1,0 +1,50 @@
+--- a/cc/impls/linux_x86_64_linux_x86_64/wrappers/ar
++++ b/cc/impls/linux_x86_64_linux_x86_64/wrappers/ar
+@@ -19,4 +19,8 @@
+ set -o pipefail
+ 
+ # run specified tool with all arguments
+-$AR_PATH $@
+\ No newline at end of file
++# Resolve execroot-relative path when invoked from a subdir (rules_foreign_cc).
++if [[ "${AR_PATH}" != /* && ! -e "${AR_PATH}" ]]; then
++  AR_PATH="$(cd "$(dirname "$0")/../../../../../.." && pwd)/${AR_PATH}"
++fi
++exec "${AR_PATH}" "$@"
+--- a/cc/impls/linux_x86_64_linux_x86_64/wrappers/clang
++++ b/cc/impls/linux_x86_64_linux_x86_64/wrappers/clang
+@@ -19,4 +19,8 @@
+ set -o pipefail
+ 
+ # run specified tool with all arguments
+-$GCC_PATH $@
++# Resolve execroot-relative path when invoked from a subdir (rules_foreign_cc).
++if [[ "${GCC_PATH}" != /* && ! -e "${GCC_PATH}" ]]; then
++  GCC_PATH="$(cd "$(dirname "$0")/../../../../../.." && pwd)/${GCC_PATH}"
++fi
++exec "${GCC_PATH}" "$@"
+--- a/cc/impls/linux_x86_64_linux_x86_64/wrappers/clang++
++++ b/cc/impls/linux_x86_64_linux_x86_64/wrappers/clang++
+@@ -19,4 +19,8 @@
+ set -o pipefail
+ 
+ # run specified tool with all arguments
+-$CPP_PATH $@
++# Resolve execroot-relative path when invoked from a subdir (rules_foreign_cc).
++if [[ "${CPP_PATH}" != /* && ! -e "${CPP_PATH}" ]]; then
++  CPP_PATH="$(cd "$(dirname "$0")/../../../../../.." && pwd)/${CPP_PATH}"
++fi
++exec "${CPP_PATH}" "$@"
+--- a/cc/impls/linux_x86_64_linux_x86_64/wrappers/ld
++++ b/cc/impls/linux_x86_64_linux_x86_64/wrappers/ld
+@@ -19,4 +19,8 @@
+ set -o pipefail
+ 
+ # run specified tool with all arguments
+-$LD_PATH $@
+\ No newline at end of file
++# Resolve execroot-relative path when invoked from a subdir (rules_foreign_cc).
++if [[ "${LD_PATH}" != /* && ! -e "${LD_PATH}" ]]; then
++  LD_PATH="$(cd "$(dirname "$0")/../../../../../.." && pwd)/${LD_PATH}"
++fi
++exec "${LD_PATH}" "$@"

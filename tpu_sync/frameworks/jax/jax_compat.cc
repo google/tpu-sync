@@ -50,6 +50,71 @@ namespace nb = nanobind;
 namespace raiden {
 namespace {
 
+// Needed on < 0.11.1 (no unsafe_raw_buffer()) and >= 0.12.1 (DeviceOf()
+// fallback); 0.11.1-0.12.0 use C++ PjRtRawBuffer::memory_space() directly.
+#if RAIDEN_JAX < 1101 || RAIDEN_JAX >= 1201
+// Mirrors jaxlib's private PyArrayObject (py_array.cc) and PyArray::Storage
+// (py_array.h) without including them: jaxlib's py_client target is private.
+// Only the members read here are named; the rest is padding sized from the
+// real headers of every supported jaxlib. `aval` doubles as a runtime layout
+// check (see ReadIfrtArray).
+
+// PyArray::Storage in jaxlib 0.11.2 and later, which reordered the members and
+// added ft_mutex mu.
+struct PyArrayStorage_0_11_2 {
+  char skipped[32];  // py_client, next, prev, thread_id_bucket, committed,
+                     // weak_type, mu
+  PyObject* aval;
+  char skipped2[48];  // dtype, shape, sharding, npy_value
+  xla::ifrt::ArrayRef ifrt_array;
+};
+static_assert(offsetof(PyArrayStorage_0_11_2, ifrt_array) == 88);
+
+template <typename Storage>
+struct PyArrayObject {
+  PyObject_HEAD;
+#if RAIDEN_JAX < 1100 && PY_VERSION_HEX < 0x030C0000
+  PyObject* weakrefs;
+  PyObject* dict;
+#endif
+  bool initialized;
+  Storage storage;
+};
+
+PyTypeObject* ArrayImplType() {
+  static xla::SafeStatic<nb::object> array_impl;
+  nb::object& type = array_impl.Get([] {
+    return std::make_unique<nb::object>(
+        nb::module_::import_("jax._src.lib").attr("_jax").attr("ArrayImpl"));
+  });
+  return reinterpret_cast<PyTypeObject*>(type.ptr());
+}
+
+template <typename Storage>
+xla::ifrt::Array* ReadIfrtArray(PyObject* obj) {
+  if (!PyObject_TypeCheck(obj, ArrayImplType()) ||
+      Py_TYPE(obj)->tp_basicsize <
+          static_cast<Py_ssize_t>(sizeof(PyArrayObject<Storage>))) {
+    throw std::runtime_error("Expected a jaxlib._jax.ArrayImpl shard");
+  }
+  auto* py_array = std::launder(reinterpret_cast<PyArrayObject<Storage>*>(obj));
+  if (!py_array->initialized) {
+    throw std::runtime_error("PyArrayObject not initialized");
+  }
+  // Layout self-check: jaxlib serves the public `aval` attribute from this
+  // same Storage, so a different object means the mirror does not match the
+  // running jaxlib. Compares pointers only; nothing is dereferenced.
+  PyObject* aval = PyObject_GetAttrString(obj, "aval");
+  const bool layout_matches = aval != nullptr && aval == py_array->storage.aval;
+  Py_XDECREF(aval);  // Storage keeps its own reference.
+  if (!layout_matches) {
+    PyErr_Clear();
+    throw std::runtime_error("PyArray layout mismatch with the running jaxlib");
+  }
+  return py_array->storage.ifrt_array.get();
+}
+#endif  // RAIDEN_JAX < 1101 || RAIDEN_JAX >= 1201
+
 #if RAIDEN_JAX >= 1101
 
 // numpy's C API is a table each extension fills for itself with import_array;
@@ -93,13 +158,40 @@ xla::Layout LayoutOf(nb::handle layout) {
   return result;
 }
 
+#if RAIDEN_JAX >= 1201
+// From jax 0.12.1 on, PjRtRawBuffer replaced virtual memory_space() with
+// c_memory_space(), so memory_space() always goes through
+// PjRtMemorySpace::FromC and returns null when jaxlib and this extension are
+// separate shared libraries (.so) in OSS builds. Try it first (works in
+// single-binary builds), then fall back to reading PjRtBuffer::device() from
+// jaxlib's PyArray layout.
+xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer, PyObject* shard_data) {
+  if (xla::PjRtMemorySpace* memory_space = raw_buffer->memory_space();
+      memory_space != nullptr && !memory_space->devices().empty()) {
+    return memory_space->devices()[0];
+  }
+  xla::ifrt::Array* ifrt_array =
+      ReadIfrtArray<PyArrayStorage_0_11_2>(shard_data);
+  if (ifrt_array == nullptr ||
+      ifrt_array->client()->runtime_type() != "pjrt_ifrt") {
+    throw std::runtime_error("Not a PjRt compatible array");
+  }
+  auto buffers = static_cast<xla::ifrt::PjRtCompatibleArray*>(ifrt_array)
+                     ->pjrt_buffers();
+  if (buffers.empty() || buffers.front() == nullptr ||
+      buffers.front()->device() == nullptr) {
+    throw std::runtime_error("Raw buffer has no device");
+  }
+  return buffers.front()->device();
+}
+#else  // RAIDEN_JAX < 1201
 // The device a buffer from unsafe_raw_buffer() lives on. Not RawBuffer's own
 // memory_space(): that goes through PjRtMemorySpace::FromC, whose lookup is
 // keyed by the calling DSO, so for a buffer jaxlib created it returns null
 // here. The C++ PjRtRawBuffer underneath (what CreateRawAliasOfBuffer always
 // builds) answers through its vtable; this is down_cast() minus its equally
 // DSO-local vtable check.
-xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer) {
+xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer, PyObject* /*shard_data*/) {
   auto* cpp_buffer = static_cast<xla::PjRtRawBuffer*>(
       static_cast<PJRT_RawBuffer*>(raw_buffer));
   xla::PjRtMemorySpace* memory_space = cpp_buffer->memory_space();
@@ -108,6 +200,7 @@ xla::PjRtDevice* DeviceOf(RawBuffer* raw_buffer) {
   }
   return memory_space->devices()[0];
 }
+#endif  // RAIDEN_JAX >= 1201
 
 #else  // RAIDEN_JAX < 1101
 
@@ -147,12 +240,6 @@ int GetRuntimeJaxVersion() {
 }
 #endif  // RAIDEN_JAX >= 1100
 
-// Mirrors jaxlib's private PyArrayObject (py_array.cc) and PyArray::Storage
-// (py_array.h) without including them: jaxlib's py_client target is private.
-// Only the members read here are named; the rest is padding sized from the
-// real headers of every supported jaxlib. `aval` doubles as a runtime layout
-// check (see ReadIfrtArray).
-
 // PyArray::Storage in jaxlib 0.10.0 through 0.11.1.
 struct PyArrayStorage_0_10_0 {
   PyObject* aval;
@@ -161,47 +248,6 @@ struct PyArrayStorage_0_10_0 {
   xla::ifrt::ArrayRef ifrt_array;
 };
 static_assert(offsetof(PyArrayStorage_0_10_0, ifrt_array) == 80);
-
-// PyArray::Storage in jaxlib 0.11.2 and later, which reordered the members and
-// added ft_mutex mu.
-struct PyArrayStorage_0_11_2 {
-  char skipped[32];  // py_client, next, prev, thread_id_bucket, committed,
-                     // weak_type, mu
-  PyObject* aval;
-  char skipped2[48];  // dtype, shape, sharding, npy_value
-  xla::ifrt::ArrayRef ifrt_array;
-};
-static_assert(offsetof(PyArrayStorage_0_11_2, ifrt_array) == 88);
-
-template <typename Storage>
-struct PyArrayObject {
-  PyObject_HEAD;
-#if RAIDEN_JAX < 1100 && PY_VERSION_HEX < 0x030C0000
-  PyObject* weakrefs;
-  PyObject* dict;
-#endif
-  bool initialized;
-  Storage storage;
-};
-
-template <typename Storage>
-xla::ifrt::Array* ReadIfrtArray(PyObject* obj) {
-  auto* py_array = std::launder(reinterpret_cast<PyArrayObject<Storage>*>(obj));
-  if (!py_array->initialized) {
-    throw std::runtime_error("PyArrayObject not initialized");
-  }
-  // Layout self-check: jaxlib serves the public `aval` attribute from this
-  // same Storage, so a different object means the mirror does not match the
-  // running jaxlib. Compares pointers only; nothing is dereferenced.
-  PyObject* aval = PyObject_GetAttrString(obj, "aval");
-  const bool layout_matches = aval != nullptr && aval == py_array->storage.aval;
-  Py_XDECREF(aval);  // Storage keeps its own reference.
-  if (!layout_matches) {
-    PyErr_Clear();
-    throw std::runtime_error("PyArray layout mismatch with the running jaxlib");
-  }
-  return py_array->storage.ifrt_array.get();
-}
 
 xla::ifrt::Array* GetIfrtArray(PyObject* obj) {
 #if RAIDEN_JAX >= 1100
@@ -268,7 +314,7 @@ RaidenBufferHandle AcquireShardBuffer(PyObject* shard_data,
       RaidenBufferHandle::AcquireFromRaw(raw_buffer, shape,
                                          unsafe_skip_buffer_lock);
   // AcquireFromRaw resolved the device through FromC; see DeviceOf.
-  if (handle.ok()) handle->device = DeviceOf(raw_buffer);
+  if (handle.ok()) handle->device = DeviceOf(raw_buffer, shard_data);
 #else
   // Older jaxlibs expose no raw buffer: go through the PjRtBuffer that the
   // PyArray mirror above reaches.

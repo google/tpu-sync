@@ -55,6 +55,8 @@ COMMON_REQUIRES = [
 
 # The JAX wheel requirements come from the selected version pins, not literals,
 # ensuring wheels declare the JAX version they were compiled against.
+# Note: on aarch64, jax_stack_requires() still includes libtpu; only the torch
+# wheel omits the PyPI libtpu requirement below.
 JAX_REQUIRES = COMMON_REQUIRES + jax_stack_requires()
 
 # The torch extension reaches the TPU through torch_tpu. Multi-process TPU v7 needs
@@ -62,7 +64,17 @@ JAX_REQUIRES = COMMON_REQUIRES + jax_stack_requires()
 # driver instead of returning an error, so there is nothing to fall back to at
 # runtime. State the floor here and let the resolver enforce it at install time.
 # A floor, not a pin: the environment stays free to move ahead.
-TORCH_REQUIRES = COMMON_REQUIRES + TORCH_REQ + ["libtpu>=0.0.47"]
+# PyPI does not publish aarch64 libtpu wheels; ARM64 TPU hosts provide libtpu.so
+# from the TPU runtime image or system package.
+LIBTPU_TORCH_REQ = select(
+    {
+        "@platforms//cpu:x86_64": ["libtpu>=0.0.47"],
+        "@platforms//cpu:aarch64": [],
+    },
+    no_match_error = "Unsupported CPU architecture for tpu_sync_torch libtpu requirement; expected x86_64 or aarch64.",
+)
+
+TORCH_REQUIRES = COMMON_REQUIRES + TORCH_REQ + LIBTPU_TORCH_REQ
 
 # Framework-agnostic python deps for the py_library aggregator.
 #

@@ -74,14 +74,8 @@ cd "${WORKSPACE_DIR}"
 TORCH_TPU_MODULE_PATH="${TORCH_TPU_MODULE_PATH:-${WORKSPACE_DIR}/shims/torch_tpu}"
 
 # 0. Set up standalone Bazel environment in /tmp
-BAZEL_VERSION="$(cat .bazelversion | tr -d '[:space:]')"
-
-BAZEL_BIN="/tmp/bazel-bootstrap-${BAZEL_VERSION}"
-if [[ ! -f "${BAZEL_BIN}" ]]; then
-  echo "Bootstrapping standalone Bazel ${BAZEL_VERSION} to temporary folder ${BAZEL_BIN}..."
-  download_file "https://storage.googleapis.com/bazel/${BAZEL_VERSION}/release/bazel-${BAZEL_VERSION}-linux-x86_64" "${BAZEL_BIN}"
-  chmod +x "${BAZEL_BIN}"
-fi
+BAZEL_VERSION="$(tr -d '[:space:]' < .bazelversion)"
+BAZEL_BIN="$(raiden_ensure_bazel "${BAZEL_VERSION}")"
 
 "${BAZEL_BIN}" --version
 

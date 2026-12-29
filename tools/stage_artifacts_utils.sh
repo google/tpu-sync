@@ -14,9 +14,82 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Shared Bazel target lists and post-build source-tree staging helpers for
-# build.sh and ci/run_unit_tests.sh.
+# Shared Bazel bootstrap, target lists, and post-build source-tree staging
+# helpers for build.sh, ci/run_unit_tests.sh, and tools/run_cc_tests.sh.
 # Source this file; do not run it directly.
+
+# Maps a host CPU architecture (defaulting to `uname -m` on Linux) to Bazel's
+# Linux release binary arch suffix.
+# shellcheck disable=SC2120
+raiden_bazel_release_arch() {
+  local arch
+  if [[ $# -eq 0 ]]; then
+    local os
+    os="$(uname -s)"
+    if [[ "${os}" != "Linux" ]]; then
+      echo "ERROR: Unsupported host OS '${os}' for Bazel bootstrap (Linux required)." >&2
+      return 1
+    fi
+    arch="$(uname -m)"
+  else
+    arch="$1"
+  fi
+  case "${arch}" in
+    x86_64) echo "linux-x86_64" ;;
+    aarch64|arm64) echo "linux-arm64" ;;
+    *)
+      echo "ERROR: Unsupported host architecture '${arch}' for Bazel bootstrap." >&2
+      return 1
+      ;;
+  esac
+}
+
+# Prints the host-arch-scoped path to the standalone bootstrap Bazel binary.
+raiden_bazel_bootstrap_path() {
+  local version="${1:-}"
+  if [[ -z "${version}" ]]; then
+    echo "ERROR: raiden_bazel_bootstrap_path requires a non-empty Bazel version." >&2
+    return 1
+  fi
+  local bazel_arch
+  # shellcheck disable=SC2119
+  bazel_arch="$(raiden_bazel_release_arch)" || return 1
+  echo "/tmp/bazel-bootstrap-${version}-${bazel_arch}"
+}
+
+# Ensures the standalone Bazel binary for <version> and the host architecture
+# exists and is executable, downloading it atomically if missing. Prints the
+# binary path to stdout.
+raiden_ensure_bazel() {
+  local version="${1:-}"
+  if [[ -z "${version}" ]]; then
+    echo "ERROR: raiden_ensure_bazel requires a non-empty Bazel version." >&2
+    return 1
+  fi
+  local bazel_arch bazel_bin url tmp_bin
+  # shellcheck disable=SC2119
+  bazel_arch="$(raiden_bazel_release_arch)" || return 1
+  bazel_bin="/tmp/bazel-bootstrap-${version}-${bazel_arch}"
+  if [[ ! -x "${bazel_bin}" ]]; then
+    url="https://storage.googleapis.com/bazel/${version}/release/bazel-${version}-${bazel_arch}"
+    echo "Bootstrapping standalone Bazel ${version} (${bazel_arch}) to ${bazel_bin}..." >&2
+    tmp_bin="$(mktemp "${bazel_bin}.XXXXXX")" || return 1
+    if command -v curl > /dev/null; then
+      curl -fsSL -o "${tmp_bin}" "${url}" || { rm -f "${tmp_bin}"; return 1; }
+    elif command -v wget > /dev/null; then
+      wget -qO "${tmp_bin}" "${url}" || { rm -f "${tmp_bin}"; return 1; }
+    elif command -v python3 > /dev/null; then
+      python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "${url}" "${tmp_bin}" || { rm -f "${tmp_bin}"; return 1; }
+    else
+      rm -f "${tmp_bin}"
+      echo "ERROR: No download tool found (curl, wget, python3) for Bazel bootstrap." >&2
+      return 1
+    fi
+    chmod 0755 "${tmp_bin}" || { rm -f "${tmp_bin}"; return 1; }
+    mv -f "${tmp_bin}" "${bazel_bin}" || { rm -f "${tmp_bin}"; return 1; }
+  fi
+  echo "${bazel_bin}"
+}
 
 RAIDEN_PROTO_BAZEL_TARGETS=(
   "//tpu_sync/rpc:raiden_service_py_pb2"

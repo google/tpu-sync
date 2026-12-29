@@ -71,6 +71,7 @@ jobs:
       - name: Test the golden-commit and wheel-packing tooling
         working-directory: tpu-sync
         run: |
+          python3 -m unittest ci/arm64_packaging_test.py
           python3 -m unittest ci/golden/golden_commit_test.py
           python3 -m unittest ci/pack_jax_wheel_test.py
       - name: Run CPU unit tests, E2E JAX build, and binding verification

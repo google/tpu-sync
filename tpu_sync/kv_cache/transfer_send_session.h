@@ -122,6 +122,12 @@ class TransferSendSession
     return transfer_plan_;
   }
 
+  static constexpr char kReadWithdrawnReason[] =
+      "host read withdrawn before pull";
+
+  // Returns true only when this call withdrew an unpulled host read.
+  bool TryCancelRead();
+
   // Validates deadline, requested blocks, and single-pull invariant, then marks
   // |pull_started_| true. Throws std::runtime_error or std::invalid_argument on
   // violation.

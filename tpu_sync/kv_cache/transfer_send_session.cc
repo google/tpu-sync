@@ -201,10 +201,27 @@ void TransferSendSession::ValidateRequestedBlocksLocked(
   }
 }
 
+bool TransferSendSession::TryCancelRead() {
+  DoneSettlement settlement;
+  absl::MutexLock lock(mu_);
+  if (source_ != BlockLocation::kHost || transfer_plan_ != nullptr ||
+      draining_ || pull_started_ ||
+      deadline_ <= std::chrono::steady_clock::now()) {
+    return false;
+  }
+  FinishLocked(absl::CancelledError(kReadWithdrawnReason),
+               /*phase=*/std::nullopt, &settlement);
+  return true;
+}
+
 void TransferSendSession::ValidateAndBeginPull(
     const std::vector<int64_t>& requested_block_ids,
     std::chrono::steady_clock::time_point now) {
   absl::MutexLock lock(mu_);
+  if (draining_) {
+    throw std::runtime_error(
+        absl::StrCat("read registration for uuid ", uuid_, " is draining"));
+  }
   if (deadline_ <= now) {
     throw std::runtime_error(
         absl::StrCat("read registration for uuid ", uuid_, " expired"));

@@ -304,6 +304,10 @@ class KVCacheManager {
                                          /*deadline=*/std::nullopt, source);
   }
 
+  bool CancelRead(uint64_t uuid) {
+    return torch_manager_->CancelRead(uuid);
+  }
+
   void StartRead(
       const std::string& req_id, uint64_t uuid,
       const std::string& remote_endpoint,

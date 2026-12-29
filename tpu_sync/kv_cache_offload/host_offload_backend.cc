@@ -881,7 +881,8 @@ HostOffloadBackend::BeginWriteRemote(
     const RaidenId& dst_raiden_id, absl::Span<const std::string> block_hashes,
     absl::Span<const int32_t> src_host_block_ids,
     absl::Duration requested_deadline, absl::Duration hold_window,
-    BlockTracker* absl_nonnull save_tracker) {
+    BlockTracker* absl_nonnull save_tracker,
+    ClaimRemoteWriteFn claim_remote_write) {
   CHECK(save_tracker != nullptr);
   if (block_hashes.empty()) {
     return absl::InvalidArgumentError("WriteRemote requires at least one hash");
@@ -979,8 +980,10 @@ HostOffloadBackend::BeginWriteRemote(
   std::vector<std::string> hashes(block_hashes.begin(), block_hashes.end());
   call.result.OnReady([this, lifetime = lifetime_, dst_raiden_id, save_tracker,
                        hashes = std::move(hashes), hold_expiry,
-                       op_id = ack.operation_id](
-                          absl::StatusOr<proto::WriteRemoteResult> result_or) {
+                       op_id = ack.operation_id,
+                       claim_remote_write = std::move(claim_remote_write)](
+                          absl::StatusOr<proto::WriteRemoteResult>
+                              result_or) mutable {
     // Register OnReady after releasing lifetime->mu in case poll_future is
     // already resolved.
     tsl::Future<proto::PollWriteRemoteResponse> poll_future;
@@ -992,12 +995,15 @@ HostOffloadBackend::BeginWriteRemote(
       if (!result_or.ok() &&
           result_or.status().code() == absl::StatusCode::kCancelled) {
         return;
-      }
+      } 
       // Release, then publish the verdict -- never the other way round. A
       // waiter is woken by the verdict, and the evict sweep's eviction skips
       // pinned blocks, so a verdict that outran the release would leave the
       // sweep freeing nothing and abandoning its episode.
       if (result_or.ok()) {
+        if (claim_remote_write && !claim_remote_write()) {
+          return;
+        }
         const auto& result = *result_or;
         const bool succeeded =
             (result.state() == proto::PollWriteRemoteResponse::COMMITTED ||
@@ -1038,6 +1044,9 @@ HostOffloadBackend::BeginWriteRemote(
 
       const absl::Duration remaining_hold = *hold_expiry - absl::Now();
       if (op_id == 0 || remaining_hold <= absl::ZeroDuration()) {
+        if (claim_remote_write && !claim_remote_write()) {
+          return;
+        }
         // No operation to chase, or the destination's hold has lapsed.
         Release(hashes);
         MarkSaveFailed(save_tracker, dp_rank_str_,
@@ -1050,10 +1059,14 @@ HostOffloadBackend::BeginWriteRemote(
     }
 
     poll_future.OnReady(
-        [this, lifetime, save_tracker,
-         hashes](absl::StatusOr<proto::PollWriteRemoteResponse> resp) {
+        [this, lifetime, save_tracker, hashes = std::move(hashes),
+         claim_remote_write = std::move(claim_remote_write)](
+            absl::StatusOr<proto::PollWriteRemoteResponse> resp) {
           absl::ReaderMutexLock lock(lifetime->mu);
           if (!lifetime->is_alive) {
+            return;
+          }
+          if (claim_remote_write && !claim_remote_write()) {
             return;
           }
           const bool poll_succeeded =

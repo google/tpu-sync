@@ -141,7 +141,8 @@ class HostOffloadBackend : public KVCacheStoreBackend {
       const RaidenId& dst_raiden_id, absl::Span<const std::string> block_hashes,
       absl::Span<const int32_t> src_host_block_ids,
       absl::Duration requested_deadline, absl::Duration hold_window,
-      BlockTracker* absl_nonnull save_tracker) override;
+      BlockTracker* absl_nonnull save_tracker,
+      ClaimRemoteWriteFn claim_remote_write = nullptr) override;
 
   // Composes the KVTransferSpec from the workers currently registered with
   // the RaidenController and registers it with the global registry

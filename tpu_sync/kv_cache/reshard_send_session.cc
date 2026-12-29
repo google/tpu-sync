@@ -48,9 +48,11 @@
 #include "tpu_sync/core/utils.h"
 #include "tpu_sync/kv_cache/data_connection_policy.h"
 #include "tpu_sync/kv_cache/kv_cache_manager_base.h"
+#include "tpu_sync/kv_cache/kv_cache_manager_with_transfer.h"
 #include "tpu_sync/kv_cache/pool_layout.h"
 #include "tpu_sync/kv_cache/staging_manager.h"
 #include "tpu_sync/kv_cache/transfer_plan.h"
+#include "tpu_sync/kv_cache/transfer_timing_util.h"
 #include "tpu_sync/rpc/raiden_service.pb.h"
 #include "tpu_sync/transport/block_transport.h"
 #include "tpu_sync/transport/block_transport_session.h"
@@ -117,6 +119,8 @@ class ReshardSendSession final
   std::chrono::steady_clock::time_point deadline() const override {
     return deadline_;
   }
+
+  std::optional<TransferDetails> Details() const;
 
   // Leases host staging per pool, issues D2H copies for each pool in the plan
   // from the source blocks given to CreateReshardSendSession(), and chains
@@ -220,6 +224,7 @@ class ReshardSendSession final
   const std::vector<int64_t> src_block_ids_;
   const int parallelism_ = 8;
   const std::chrono::steady_clock::time_point deadline_;
+  const std::chrono::steady_clock::time_point start_time_;
   // Data endpoints the sender schedule pushes to.
   const std::vector<transport::PeerEndpoint> dst_peers_;
   // TPU_RAIDEN_DATA_CONN_REUSE as resolved when the session was created.
@@ -238,6 +243,11 @@ class ReshardSendSession final
   bool leases_released_ ABSL_GUARDED_BY(mu_) = false;
   // The last op already closed the idle data connections (kPerTransfer).
   bool connections_released_ ABSL_GUARDED_BY(mu_) = false;
+  std::optional<std::chrono::steady_clock::time_point> completed_at_
+      ABSL_GUARDED_BY(mu_);
+  PhaseWindow staging_ ABSL_GUARDED_BY(mu_);
+  PhaseWindow d2h_ ABSL_GUARDED_BY(mu_);
+  PhaseWindow push_ ABSL_GUARDED_BY(mu_);
   StagingLayerManager staging_layer_manager_;
   std::atomic<bool> cancelled_{false};
 };
@@ -363,6 +373,7 @@ ReshardSendSession::ReshardSendSession(
       src_block_ids_(std::move(src_block_ids)),
       parallelism_(parallelism),
       deadline_(deadline),
+      start_time_(std::chrono::steady_clock::now()),
       dst_peers_(std::move(dst_peers)),
       data_connection_reuse_(data_connection_reuse),
       transfer_plan_(
@@ -552,8 +563,16 @@ void ReshardSendSession::ExecutePushPipeline(
       }
     }
 
+    {
+      absl::MutexLock lock(mu_);
+      staging_.RecordStart(std::chrono::steady_clock::now());
+    }
     absl::StatusOr<size_t> host_slot = AcquireStagingSlot(pool_idx);
     if (!host_slot.ok()) {
+      {
+        absl::MutexLock lock(mu_);
+        staging_.RecordEnd(std::chrono::steady_clock::now());
+      }
       RecordPushCompletion(host_slot.status());
       return;
     }
@@ -574,15 +593,29 @@ void ReshardSendSession::ExecutePushPipeline(
           uuid(), pool_spec->storage_index, pool_src_block_ids,
           base_->pool_staging_lease_timeout());
       if (!lease_status.ok()) {
+        {
+          absl::MutexLock lock(mu_);
+          staging_.RecordEnd(std::chrono::steady_clock::now());
+        }
         RecordPushCompletion(lease_status);
         staging_layer_manager_.Release(pool_idx);
         return;
       }
     }
+    {
+      absl::MutexLock lock(mu_);
+      const auto now = std::chrono::steady_clock::now();
+      staging_.RecordEnd(now);
+      d2h_.RecordStart(now);
+    }
     absl::StatusOr<raiden::PjRtCopyFuture> future =
         base_->D2hPoolBlocks(pool_idx, pool_src_block_ids,
                              /*shard_idx=*/std::nullopt, uuid(), *host_slot);
     if (!future.ok()) {
+      {
+        absl::MutexLock lock(mu_);
+        d2h_.RecordEnd(std::chrono::steady_clock::now());
+      }
       RecordPushCompletion(future.status());
       staging_layer_manager_.Release(pool_idx);
       return;
@@ -596,6 +629,10 @@ void ReshardSendSession::ExecutePushPipeline(
     pool_future.OnReady(
         [self = shared_from_this(), pool_idx](auto copy_status) {
           absl::Cleanup end_op = [self]() { self->EndOp(); };
+          {
+            absl::MutexLock lock(self->mu_);
+            self->d2h_.RecordEnd(std::chrono::steady_clock::now());
+          }
           if (!copy_status.ok()) {
             self->RecordPushCompletion(copy_status.status());
             self->staging_layer_manager_.Release(pool_idx);
@@ -670,6 +707,7 @@ void ReshardSendSession::StartPoolPush(size_t pool_idx) {
       return;
     }
     in_flight_ += static_cast<int>(transfers_by_peer.size());
+    push_.RecordStart(std::chrono::steady_clock::now());
   }
 
   // The plan names this pool in the sender's own index space; the receiver
@@ -697,6 +735,12 @@ void ReshardSendSession::StartPoolPush(size_t pool_idx) {
         .OnReady([self = shared_from_this(), pool_idx, remaining_pushes](
                      const absl::StatusOr<std::vector<int>>& result) {
           absl::Cleanup end_op = [self]() { self->EndOp(); };
+          {
+            absl::MutexLock lock(self->mu_);
+            if (!self->finalizing_) {
+              self->push_.RecordEnd(std::chrono::steady_clock::now());
+            }
+          }
           const bool last_for_pool = remaining_pushes->fetch_sub(1) == 1;
           if (!result.ok()) {
             self->RecordPushCompletion(result.status());
@@ -806,10 +850,36 @@ void ReshardSendSession::SettleLocked(DoneSettlement* settlement) {
   // Every push of every pool has completed (or the send failed): release the
   // host staging arena slots and settle atomically under |mu_|.
   ReleaseLeasesLocked();
+  completed_at_ = std::chrono::steady_clock::now();
   cancelled_.store(true, std::memory_order_relaxed);
   staging_layer_manager_.Shutdown();
   settlement->promise = std::move(done_promise_);
   settlement->status = status_;
+}
+
+std::optional<TransferDetails> ReshardSendSession::Details() const {
+  absl::MutexLock lock(mu_);
+  if (!completed_at_.has_value()) return std::nullopt;
+  TransferDetails details = DetailsFromStatus(status_);
+  const int64_t elapsed_ns = std::max<int64_t>(
+      0, SteadyTimeNs(*completed_at_) - SteadyTimeNs(start_time_));
+  details.completed_ns = SteadyTimeNs(*completed_at_);
+  details.elapsed_ns = elapsed_ns;
+  std::vector<TransferPhaseTiming> phases;
+  AppendPhaseIfStarted("staging", staging_, start_time_, *completed_at_,
+                       elapsed_ns, &phases);
+  AppendPhaseIfStarted("d2h", d2h_, start_time_, *completed_at_, elapsed_ns,
+                       &phases);
+  AppendPhaseIfStarted("push", push_, start_time_, *completed_at_, elapsed_ns,
+                       &phases);
+  if (!phases.empty()) details.phases = std::move(phases);
+  return details;
+}
+
+std::optional<TransferDetails> GetReshardSendDetails(
+    const TransferSession& session) {
+  const auto* send = dynamic_cast<const ReshardSendSession*>(&session);
+  return send != nullptr ? send->Details() : std::nullopt;
 }
 
 }  // namespace tpu_raiden

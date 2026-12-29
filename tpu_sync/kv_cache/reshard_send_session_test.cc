@@ -811,6 +811,10 @@ TEST(ReshardSendSessionTest, StartFailsFastWithoutTransportServer) {
   // A finished send refuses further pushes with its terminal status.
   EXPECT_THAT(session->Start(),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+  std::optional<TransferDetails> details = GetReshardSendDetails(*session);
+  ASSERT_TRUE(details.has_value());
+  EXPECT_EQ(details->code, "FAILED_PRECONDITION");
+  EXPECT_EQ(details->phases, std::nullopt);
 }
 
 // A failure on the pipeline thread (here: the staging slot wait running
@@ -1213,6 +1217,22 @@ TEST(ReshardSendSessionTest, FullHostMirrorStagesPoolsInPlace) {
   // Each D2H copy lands in the pool's own storage buffer, never a leased slot.
   EXPECT_EQ(sender.LastHostLayerIdx(0), 1u);
   EXPECT_EQ(sender.LastHostLayerIdx(1), 0u);
+  std::optional<TransferDetails> details = GetReshardSendDetails(*session);
+  ASSERT_TRUE(details.has_value());
+  ASSERT_TRUE(details->completed_ns.has_value());
+  ASSERT_TRUE(details->elapsed_ns.has_value());
+  EXPECT_GE(*details->elapsed_ns, 0);
+  EXPECT_EQ(details->code, std::nullopt);
+  ASSERT_TRUE(details->phases.has_value());
+  ASSERT_EQ(details->phases->size(), 3u);
+  EXPECT_EQ((*details->phases)[0].name, "staging");
+  EXPECT_EQ((*details->phases)[1].name, "d2h");
+  EXPECT_EQ((*details->phases)[2].name, "push");
+  for (const TransferPhaseTiming& phase : *details->phases) {
+    EXPECT_GE(phase.start_offset_ns, 0);
+    EXPECT_LE(phase.start_offset_ns, phase.end_offset_ns);
+    EXPECT_LE(phase.end_offset_ns, *details->elapsed_ns);
+  }
 }
 
 }  // namespace

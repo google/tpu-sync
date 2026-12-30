@@ -18,6 +18,11 @@ load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(
+    ["tpu_raiden_jax_module.cc"],
+    visibility = ["//tpu_sync/internal:__pkg__"],
+)
+
 config_setting(
     name = "wheel_build",
     values = {"define": "raiden_wheel_build=true"},

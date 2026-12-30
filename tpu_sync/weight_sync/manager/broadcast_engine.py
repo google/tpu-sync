@@ -1197,6 +1197,13 @@ class BroadcastEngine:
         rpc_executor = getattr(self._worker_rpc_client, "executor", None)
         remote_is_sender = s_node not in registered_shards
         recv_arm_start = time.monotonic() if diag_vlog else 0.0
+        # skip_tiling must cross the controller boundary with skip_d2h. The
+        # sender's D2H honours the plan's map (it reaches the local source
+        # workers through the start_transfer calls below), so omitting it here
+        # leaves the receiver's H2D with an empty map while the sender detiled
+        # according to a populated one. The two sides then disagree about the
+        # host staging buffer's format and the landed weights are silently
+        # wrong: no bounds check fires and the chunk counts still match.
         if receiver_plans and hop is not None:
           for d_unit in hop.receivers:
             r_plan = receiver_plans[d_unit]
@@ -1225,6 +1232,7 @@ class BroadcastEngine:
                     remote_schedules,
                     dst_mem_type,
                     skip_d2h=r_plan.skip_d2h,
+                    skip_tiling=r_plan.skip_tiling,
                     expected_layer_chunk_counts=(
                         r_plan.dst_expected_layer_chunk_counts.get(
                             d_unit, r_plan.expected_layer_chunk_counts
@@ -1261,6 +1269,7 @@ class BroadcastEngine:
                   remote_schedules,
                   dst_mem_type,
                   skip_d2h=plan.skip_d2h,
+                  skip_tiling=plan.skip_tiling,
                   expected_layer_chunk_counts=(
                       plan.dst_expected_layer_chunk_counts.get(
                           d_node, plan.expected_layer_chunk_counts

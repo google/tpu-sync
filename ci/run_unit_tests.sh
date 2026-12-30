@@ -88,16 +88,14 @@ export CC=clang-18
 export CXX=clang++-18
 clang --version | head -1
 
+# shellcheck source=tools/stage_artifacts_utils.sh
+source "${REPO_ROOT}/tools/stage_artifacts_utils.sh"
+
 BAZEL_VERSION="$(tr -d '\r\n ' < .bazelversion)"
 # Use the exact same binary path and startup options as build.sh so both
 # scripts share the downloaded binary and connect to the same running Bazel
 # server without triggering a JVM server restart.
-BAZEL_BIN="/tmp/bazel-bootstrap-${BAZEL_VERSION}"
-if [[ ! -x "${BAZEL_BIN}" ]]; then
-  wget -qO "${BAZEL_BIN}" \
-    "https://storage.googleapis.com/bazel/${BAZEL_VERSION}/release/bazel-${BAZEL_VERSION}-linux-x86_64"
-  chmod +x "${BAZEL_BIN}"
-fi
+BAZEL_BIN="$(raiden_ensure_bazel "${BAZEL_VERSION}")"
 "${BAZEL_BIN}" --version
 
 BAZEL_STARTUP_FLAGS=(
@@ -166,9 +164,6 @@ for target in "${TARGETS[@]}"; do
     break
   fi
 done
-
-# shellcheck source=tools/stage_artifacts_utils.sh
-source "${REPO_ROOT}/tools/stage_artifacts_utils.sh"
 
 E2E_BUILD_TARGETS=()
 if [[ "${RAIDEN_RUN_E2E_BUILD}" == "true" ]]; then

@@ -41,8 +41,11 @@ fi
 BAZEL_CACHE_BASE="${BAZEL_CACHE_DIR:-${DEFAULT_BAZEL_CACHE_BASE}}"
 BAZEL_OUTPUT_BASE="${BAZEL_OUTPUT_BASE:-${DEFAULT_BAZEL_OUTPUT_BASE}}"
 
+# shellcheck source=tools/stage_artifacts_utils.sh
+source "${SCRIPT_DIR}/stage_artifacts_utils.sh"
+
 BAZEL_VERSION="$(tr -d '[:space:]' < .bazelversion)"
-BAZEL_BIN="/tmp/bazel-bootstrap-${BAZEL_VERSION}"
+BAZEL_BIN="$(raiden_bazel_bootstrap_path "${BAZEL_VERSION}")"
 if [[ ! -x "${BAZEL_BIN}" ]]; then
   echo "Error: ${BAZEL_BIN} not found. Run ./build.sh once to bootstrap it." >&2
   exit 1
@@ -84,8 +87,9 @@ CLANG_FIX=()
 CLANG_BIN="$(command -v clang-18 || true)"
 if [[ -n "${CLANG_BIN}" ]] &&
   ! echo '#include <algorithm>' | "${CLANG_BIN}" -x c++ -fsyntax-only - 2> /dev/null; then
+  host_arch="$(uname -m)"
   for gcc_version in $(ls -1 /usr/include/c++ 2> /dev/null | sort -rV); do
-    gcc_dir="/usr/lib/gcc/x86_64-linux-gnu/${gcc_version}"
+    gcc_dir="/usr/lib/gcc/${host_arch}-linux-gnu/${gcc_version}"
     if [[ -d "${gcc_dir}" ]] &&
       echo '#include <algorithm>' |
       "${CLANG_BIN}" -x c++ "--gcc-install-dir=${gcc_dir}" -fsyntax-only - 2> /dev/null; then

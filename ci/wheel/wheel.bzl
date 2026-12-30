@@ -57,7 +57,13 @@ def raiden_framework_wheel(
         distribution = distribution,
         homepage = "https://github.com/google/tpu-raiden",
         license = "Apache 2.0",
-        platform = "manylinux_2_31_x86_64",
+        platform = select(
+            {
+                "@platforms//cpu:x86_64": "manylinux_2_31_x86_64",
+                "@platforms//cpu:aarch64": "manylinux_2_35_aarch64",
+            },
+            no_match_error = "Unsupported CPU architecture for tpu_sync wheel; expected x86_64 or aarch64.",
+        ),
         python_requires = ">=3.12",
         python_tag = WHEEL_PYTHON_TAG,
         requires = requires,

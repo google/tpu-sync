@@ -18,6 +18,7 @@
 #include <chrono>  // NOLINT(build/c++11)
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
@@ -32,6 +33,7 @@ class KVCacheManagerBase;
 }  // namespace kv_cache
 
 class StagingBlockAllocator;
+struct TransferDetails;
 
 // Creates the producer side of a single push-driven pool-reshard send transfer
 // (identified by |plan|'s uuid): once started, it copies each transferred
@@ -45,6 +47,10 @@ absl::StatusOr<std::shared_ptr<TransferSession>> CreateReshardSendSession(
     absl::Span<const int64_t> src_block_ids, int parallelism,
     std::chrono::steady_clock::time_point deadline,
     ::tpu_sync::rpc::StartTransferRequest plan);
+
+// Returns settled timing details if |session| is a settled pool-reshard send.
+std::optional<TransferDetails> GetReshardSendDetails(
+    const TransferSession& session);
 
 }  // namespace tpu_raiden
 

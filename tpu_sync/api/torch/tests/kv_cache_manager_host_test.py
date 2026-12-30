@@ -374,6 +374,7 @@ class PollStatsWithDetailsTest(unittest.TestCase):
     self.assertEqual(failed.code, "DEADLINE_EXCEEDED")
     self.assertEqual(failed.reason, "Send session timed out")
     self.assertEqual(failed.phase, "d2h")
+    self.assertIsNone(failed.phases)
 
 
 class _FakeBlockLocation(enum.Enum):

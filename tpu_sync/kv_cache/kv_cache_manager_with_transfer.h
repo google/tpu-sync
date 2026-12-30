@@ -55,6 +55,16 @@ class MetricsCollector;
 class TransferSendSession;
 class TransferReceiveSession;
 
+// Monotonic [start_offset_ns, end_offset_ns] interval of one transfer phase
+// relative to transfer start, in steady_clock nanoseconds.
+struct TransferPhaseTiming {
+  absl::string_view name;
+  int64_t start_offset_ns = 0;
+  int64_t end_offset_ns = 0;
+
+  bool operator==(const TransferPhaseTiming&) const = default;
+};
+
 // What is known about one settled transfer. Fields are unset when not
 // recorded; new fields must be optional too.
 struct TransferDetails {
@@ -72,6 +82,9 @@ struct TransferDetails {
   // Execution phase in which a failed transfer failed: "await_pull", "staging",
   // "d2h", or "push" for a send; "connect", "receive", or "h2d" for a receive.
   std::optional<std::string> phase;
+  // Per-phase monotonic intervals relative to transfer start (clamped to
+  // [0, elapsed_ns]); skipped phases are omitted, unset when not recorded.
+  std::optional<std::vector<TransferPhaseTiming>> phases;
 };
 
 // Populates `TransferDetails` with the status code and error message if
@@ -84,9 +97,9 @@ struct CompleteReadResult {
   std::vector<std::string> sent;
   std::vector<std::string> received;
   std::vector<std::string> failed;
-  // Details of settled transfers, by req_id: recorded for every failed transfer
-  // and for every settled transfer send or receive session. Other settled
-  // req_ids have no entry.
+  // Details of settled transfers, by req_id: recorded for every failed
+  // transfer, settled transfer send or receive session, and single-plan
+  // pool-reshard send. Other settled req_ids have no entry.
   absl::flat_hash_map<std::string, TransferDetails> details;
 };
 

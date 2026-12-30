@@ -345,6 +345,7 @@ cc_library(
         "reshard_send_session.cc",
         "transfer_receive_session.cc",
         "transfer_send_session.cc",
+        "transfer_timing_util.h",
     ],
     hdrs = [
         "data_connection_policy.h",

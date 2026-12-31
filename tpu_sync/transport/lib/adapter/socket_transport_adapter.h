@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <string>
 #include <thread>  // NOLINT
@@ -27,11 +26,13 @@
 
 #include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "tpu_sync/transport/lib/adapter/socket_write_scheduler.h"
 #include "tpu_sync/transport/lib/adapter/transport_adapter.h"
 #include "tpu_sync/transport/lib/raw_buffer_transport.h"
 
@@ -97,21 +98,9 @@ class SocketTransportAdapter : public TransportAdapter {
   }
 
  private:
-  struct WriteTask {
-    uint64_t uuid;
-    int stream_idx;
-    std::string peer;
-    std::function<void()> run;
-  };
-
-  struct PeerQueue {
-    std::deque<std::unique_ptr<WriteTask>> tasks;
-    int active_streams = 0;
-  };
+  using WriteTask = SocketWriteScheduler::WriteTask;
 
   void SocketWorkerLoop();
-  std::unique_ptr<WriteTask> SelectNextTask()
-      ABSL_EXCLUSIVE_LOCKS_REQUIRED(scheduler_mu_);
 
   // Block-level Socket Operations (Op 1, 6).
   absl::StatusOr<Handle> PostSocketPush(absl::Span<const std::string> peers,
@@ -149,10 +138,10 @@ class SocketTransportAdapter : public TransportAdapter {
 
   mutable absl::Mutex scheduler_mu_;
   absl::CondVar scheduler_cv_;
-  absl::flat_hash_map<std::string, PeerQueue> peer_queues_
-      ABSL_GUARDED_BY(scheduler_mu_);
-  std::vector<std::string> active_peers_ ABSL_GUARDED_BY(scheduler_mu_);
-  size_t rr_index_ ABSL_GUARDED_BY(scheduler_mu_);
+  SocketWriteScheduler scheduler_ ABSL_GUARDED_BY(scheduler_mu_);
+  // Keep lazy worker growth independent of queue retirement. Only needed
+  // until the worker cap is reached; never traversed on dispatch.
+  absl::flat_hash_set<std::string> worker_peers_ ABSL_GUARDED_BY(scheduler_mu_);
   absl::flat_hash_map<uint64_t, std::shared_ptr<std::atomic<bool>>>
       session_failed_by_uuid_ ABSL_GUARDED_BY(scheduler_mu_);
   std::deque<uint64_t> uuid_lru_order_ ABSL_GUARDED_BY(scheduler_mu_);

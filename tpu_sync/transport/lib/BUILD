@@ -179,6 +179,26 @@ cc_test(
 )
 
 cc_library(
+    name = "socket_write_scheduler",
+    hdrs = ["adapter/socket_write_scheduler.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:absl_check",
+    ],
+)
+
+cc_test(
+    name = "socket_write_scheduler_test",
+    srcs = ["adapter/socket_write_scheduler_test.cc"],
+    deps = [
+        ":socket_write_scheduler",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "socket_transport_adapter",
     srcs = ["adapter/socket_transport_adapter.cc"],
     hdrs = ["adapter/socket_transport_adapter.h"],
@@ -191,6 +211,7 @@ cc_library(
         ":chunk",
         ":chunk_serializer",
         ":raw_buffer_transport",
+        ":socket_write_scheduler",
         ":transport_adapter",
         "//tpu_sync/core:tpu_utils",
         "//tpu_sync/fault_injection:hooks",
@@ -200,6 +221,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:absl_check",
         "@com_google_absl//absl/status",

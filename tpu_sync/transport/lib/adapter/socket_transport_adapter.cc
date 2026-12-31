@@ -309,7 +309,7 @@ SocketTransportAdapter::SocketTransportAdapter(
                                        : raw_transport->local_ips(),
                                    numa_node)),
       config_(ReadConfigFromEnv()),
-      rr_index_(0),
+      scheduler_(parallelism),
       scheduler_stopping_(false) {
   ABSL_DCHECK(raw_transport_ != nullptr);
 }
@@ -338,7 +338,7 @@ void SocketTransportAdapter::SocketWorkerLoop() {
       absl::MutexLock lock(scheduler_mu_);
       while (true) {
         if (scheduler_stopping_) return;
-        task = SelectNextTask();
+        task = scheduler_.SelectNextTask();
         if (task) break;
         scheduler_cv_.Wait(&scheduler_mu_);
       }
@@ -348,35 +348,11 @@ void SocketTransportAdapter::SocketWorkerLoop() {
       task->run();
       {
         absl::MutexLock lock(scheduler_mu_);
-        auto it = peer_queues_.find(task->peer);
-        if (it != peer_queues_.end()) {
-          it->second.active_streams--;
-        }
+        scheduler_.Complete(task->peer);
       }
       scheduler_cv_.SignalAll();
     }
   }
-}
-
-std::unique_ptr<SocketTransportAdapter::WriteTask>
-SocketTransportAdapter::SelectNextTask() {
-  if (active_peers_.empty()) return nullptr;
-
-  size_t start_idx = rr_index_;
-  do {
-    const std::string& peer = active_peers_[rr_index_];
-    rr_index_ = (rr_index_ + 1) % active_peers_.size();
-
-    auto& q = peer_queues_[peer];
-    if (!q.tasks.empty() && q.active_streams < parallelism_) {
-      q.active_streams++;
-      auto task = std::move(q.tasks.front());
-      q.tasks.pop_front();
-      return task;
-    }
-  } while (rr_index_ != start_idx);
-
-  return nullptr;
 }
 
 absl::StatusOr<Handle> SocketTransportAdapter::Post(
@@ -548,20 +524,19 @@ absl::StatusOr<Handle> SocketTransportAdapter::PostSocketPush(
 
   {
     absl::MutexLock lock(scheduler_mu_);
+    const size_t max_workers = config_.max_socket_workers;
     for (auto& task : new_tasks) {
-      const std::string& remote_peer = task->peer;
-      auto [it, inserted] = peer_queues_.try_emplace(remote_peer);
-      if (inserted) {
-        active_peers_.push_back(remote_peer);
-        const size_t target_workers = active_peers_.size() * parallelism_;
-        while (socket_workers_.size() < target_workers &&
-               socket_workers_.size() <
-                   static_cast<size_t>(config_.max_socket_workers)) {
-          socket_workers_.push_back(
-              std::thread(&SocketTransportAdapter::SocketWorkerLoop, this));
+      if (socket_workers_.size() < max_workers &&
+          worker_peers_.insert(task->peer).second) {
+        const size_t target_workers =
+            std::min(max_workers, worker_peers_.size() * parallelism_);
+        while (socket_workers_.size() < target_workers) {
+          socket_workers_.emplace_back(
+              &SocketTransportAdapter::SocketWorkerLoop, this);
         }
+        if (socket_workers_.size() == max_workers) worker_peers_.clear();
       }
-      it->second.tasks.push_back(std::move(task));
+      scheduler_.Enqueue(std::move(task));
     }
   }
   scheduler_cv_.SignalAll();

@@ -502,9 +502,9 @@ WeightSynchronizerBase::CreateWithDelta(
   auto ws = absl::WrapUnique(new WeightSynchronizerBase(
       layer_buffers, local_port, parallelism, std::move(bind_ip),
       std::move(layer_names), auto_h2d, delta.layers.size()));
-  ABSL_RETURN_IF_ERROR(ws->InitDeviceBuffers(
-      layer_buffers, /*external_host_ptrs=*/std::nullopt, listener_port,
-      delta));
+  ABSL_RETURN_IF_ERROR(
+      ws->InitDeviceBuffers(layer_buffers, /*external_host_ptrs=*/std::nullopt,
+                            listener_port, delta));
   return ws;
 }
 
@@ -519,9 +519,9 @@ absl::Status WeightSynchronizerBase::InitDeltaLayers(
         absl::StrCat("delta sync of weight layer ", weight_layer_idx, ": ");
     if (weight_layer_idx >= num_weight_layers_ ||
         (k > 0 && weight_layer_idx <= delta.layers[k - 1].weight_layer_idx)) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          context, "layers must be below ", num_weight_layers_,
-          " and in strictly ascending order"));
+      return absl::InvalidArgumentError(
+          absl::StrCat(context, "layers must be below ", num_weight_layers_,
+                       " and in strictly ascending order"));
     }
     if (options.patch_capacity == 0) {
       return absl::InvalidArgumentError(
@@ -553,7 +553,8 @@ absl::Status WeightSynchronizerBase::InitDeltaLayers(
       const uint64_t shard_dim = static_cast<uint64_t>(dim / shards);
       if (source_elements > std::numeric_limits<uint64_t>::max() / shard_dim) {
         return absl::InvalidArgumentError(
-            absl::StrCat(context, "sender shard element count overflows "
+            absl::StrCat(context,
+                         "sender shard element count overflows "
                          "uint64_t"));
       }
       source_elements *= shard_dim;
@@ -993,9 +994,8 @@ raiden::PjRtCopyFuture RunOnCopySuccess(raiden::PjRtCopyFuture copy,
 
 void UpdateAtomicMax(std::atomic<int64_t>& target, int64_t value) {
   int64_t prev = target.load(std::memory_order_relaxed);
-  while (value > prev &&
-         !target.compare_exchange_weak(prev, value,
-                                       std::memory_order_relaxed)) {
+  while (value > prev && !target.compare_exchange_weak(
+                             prev, value, std::memory_order_relaxed)) {
   }
 }
 
@@ -1434,25 +1434,43 @@ bool WeightSynchronizerBase::LayerTileReady::IsSet() {
 }
 
 void WeightSynchronizerBase::SetLayerTileReady(
-    size_t layer_idx, std::shared_ptr<LayerTileReady> ready) {
+    uint64_t uuid, size_t layer_idx, std::shared_ptr<LayerTileReady> ready) {
   if (layer_idx >= num_layers_) return;
   absl::MutexLock lock(tile_ready_mu_);
   layer_tile_ready_.resize(num_layers_);
-  layer_tile_ready_[layer_idx] = std::move(ready);
+  layer_tile_ready_[layer_idx] = ready;
+  if (uuid > 0) {
+    auto& per_uuid = uuid_to_layer_tile_ready_[uuid];
+    per_uuid.resize(num_layers_);
+    per_uuid[layer_idx] = std::move(ready);
+  }
 }
 
 void WeightSynchronizerBase::SetLayerPatchReady(
-    size_t weight_layer_idx, std::shared_ptr<LayerTileReady> ready) {
+    uint64_t uuid, size_t weight_layer_idx,
+    std::shared_ptr<LayerTileReady> ready) {
   if (weight_layer_idx >= num_weight_layers_) return;
   absl::MutexLock lock(tile_ready_mu_);
   layer_patch_ready_.resize(num_weight_layers_);
-  layer_patch_ready_[weight_layer_idx] = std::move(ready);
+  layer_patch_ready_[weight_layer_idx] = ready;
+  if (uuid > 0) {
+    auto& per_uuid = uuid_to_layer_patch_ready_[uuid];
+    per_uuid.resize(num_weight_layers_);
+    per_uuid[weight_layer_idx] = std::move(ready);
+  }
 }
 
-void WeightSynchronizerBase::MarkHostBufferUntiled() {
+void WeightSynchronizerBase::MarkHostBufferUntiled(uint64_t uuid) {
   absl::MutexLock lock(tile_ready_mu_);
   layer_tile_ready_.assign(num_layers_, nullptr);
   layer_patch_ready_.assign(num_weight_layers_, nullptr);
+  if (uuid > 0) {
+    uuid_to_layer_tile_ready_.erase(uuid);
+    uuid_to_layer_patch_ready_.erase(uuid);
+  } else {
+    uuid_to_layer_tile_ready_.clear();
+    uuid_to_layer_patch_ready_.clear();
+  }
 }
 
 std::chrono::steady_clock::time_point
@@ -1604,8 +1622,8 @@ raiden::PjRtCopyFuture WeightSynchronizerBase::ScheduleH2dCopies(
       ForEachShardNumaLocal<std::vector<raiden::BufferHolder>>(
           *shard_pool_,
           [this, tile_layer = std::move(tile_layer),
-           layer_spans = std::move(layer_spans)](
-              size_t shard_idx) -> LayerCopies {
+           layer_spans =
+               std::move(layer_spans)](size_t shard_idx) -> LayerCopies {
             std::vector<xla::Future<raiden::BufferHolder>> futures;
             futures.reserve(num_weight_layers_);
             for (size_t layer_idx = 0; layer_idx < num_weight_layers_;
@@ -1658,8 +1676,23 @@ absl::StatusOr<std::vector<bool>> WeightSynchronizerBase::PrepareH2dTiling(
   } else {
     {
       absl::MutexLock lock(tile_ready_mu_);
-      tile_ready = layer_tile_ready_;
-      patch_ready = layer_patch_ready_;
+      if (effective_uuid > 0) {
+        if (auto it = uuid_to_layer_tile_ready_.find(effective_uuid);
+            it != uuid_to_layer_tile_ready_.end()) {
+          tile_ready = it->second;
+        } else {
+          tile_ready = layer_tile_ready_;
+        }
+        if (auto it = uuid_to_layer_patch_ready_.find(effective_uuid);
+            it != uuid_to_layer_patch_ready_.end()) {
+          patch_ready = it->second;
+        } else {
+          patch_ready = layer_patch_ready_;
+        }
+      } else {
+        tile_ready = layer_tile_ready_;
+        patch_ready = layer_patch_ready_;
+      }
     }
     // Patch layers have no device buffer; FULL rounds never re-arm them, so
     // restrict `H2d()` waits and `any_in_place` strictly to weight layers.
@@ -1814,10 +1847,9 @@ absl::StatusOr<raiden::PjRtCopyFuture> WeightSynchronizerBase::H2d(
   const StagedVersion& staged = pin->staged();
   absl::StatusOr<raiden::PjRtCopyFuture> result = H2dImpl(staged.uuid, &staged);
   if (!result.ok()) {
-    return PrefixStatus(
-        absl::StrCat("H2d(version=", *version,
-                     ") of receive uuid=", staged.uuid, ": "),
-        result.status());
+    return PrefixStatus(absl::StrCat("H2d(version=", *version,
+                                     ") of receive uuid=", staged.uuid, ": "),
+                        result.status());
   }
   return result;
 }
@@ -2729,7 +2761,16 @@ absl::Status WeightSynchronizerBase::PushWeightsReshardedLocal(
   std::vector<std::shared_ptr<LayerTileReady>> tile_ready;
   if (request.host_tiling_mode() == tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED) {
     absl::MutexLock lock(tile_ready_mu_);
-    tile_ready = layer_tile_ready_;
+    if (request.uuid() > 0) {
+      if (auto it = uuid_to_layer_tile_ready_.find(request.uuid());
+          it != uuid_to_layer_tile_ready_.end()) {
+        tile_ready = it->second;
+      } else {
+        tile_ready = layer_tile_ready_;
+      }
+    } else {
+      tile_ready = layer_tile_ready_;
+    }
   }
   tile_ready.resize(num_layers_);
 
@@ -2858,11 +2899,10 @@ absl::Status WeightSynchronizerBase::PushWeightsReshardedLocal(
         ABSL_RETURN_IF_ERROR(tile_ready[l]->Wait());
       }
       if (!layer_tasks.empty()) {
-        ClampPatchLayerPushTasks(
-            l, uuid,
-            request.host_tiling_mode() ==
-                tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED,
-            layer_tasks);
+        ClampPatchLayerPushTasks(l, uuid,
+                                 request.host_tiling_mode() ==
+                                     tpu_sync::rpc::HOST_TILING_MODE_PRE_TILED,
+                                 layer_tasks);
         for (const auto& t : layer_tasks) {
           total_h2h_bytes += (t.count > 0 ? t.count : 1) * t.size_bytes;
         }
@@ -3139,7 +3179,7 @@ absl::Status WeightSynchronizerBase::RegisterExpectedChunksLocal(
     }
     if (!has_pending_layer_state &&
         GetReceiverTiling(uuid) == tpu_sync::rpc::HOST_TILING_MODE_DEFERRED) {
-      MarkHostBufferUntiled();
+      MarkHostBufferUntiled(uuid);
       absl::MutexLock lock(staging_state_mu_);
       if (delta_enabled()) {
         std::fill(staging_generation_.begin(), staging_generation_.end(), 0);
@@ -3241,10 +3281,10 @@ absl::Status WeightSynchronizerBase::RegisterExpectedLayerChunksLocal(
         newly_armed_deferred.push_back(layer_idx);
       }
       // Without a signal, H2d() treats the layer as logical layout.
-      SetLayerTileReady(layer_idx, std::move(ready));
+      SetLayerTileReady(uuid, layer_idx, std::move(ready));
       if (layer_idx < num_weight_layers_) {
         if (!state.patch_applied.contains(layer_idx)) {
-          SetLayerPatchReady(layer_idx, nullptr);
+          SetLayerPatchReady(uuid, layer_idx, nullptr);
         }
       } else if (delta_enabled()) {
         const size_t patch_pos = layer_idx - num_weight_layers_;
@@ -3255,7 +3295,7 @@ absl::Status WeightSynchronizerBase::RegisterExpectedLayerChunksLocal(
               !already_at_uuid_weight_layers.contains(weight_layer_idx)) {
             auto patch_ready = std::make_shared<LayerTileReady>();
             state.patch_applied[weight_layer_idx] = patch_ready;
-            SetLayerPatchReady(weight_layer_idx, std::move(patch_ready));
+            SetLayerPatchReady(uuid, weight_layer_idx, std::move(patch_ready));
           }
         }
       }
@@ -3337,10 +3377,10 @@ absl::Status WeightSynchronizerBase::OnLayerDataReceived(size_t layer_idx,
     if (tiling != tpu_sync::rpc::HOST_TILING_MODE_DEFERRED) {
       ready = std::make_shared<LayerTileReady>();
     }
-    SetLayerTileReady(layer_idx, ready);
+    SetLayerTileReady(uuid, layer_idx, ready);
     if (layer_idx < num_weight_layers_ &&
         !state.patch_applied.contains(layer_idx)) {
-      SetLayerPatchReady(layer_idx, nullptr);
+      SetLayerPatchReady(uuid, layer_idx, nullptr);
     }
   }
   const bool tile_in_place =
@@ -3358,7 +3398,7 @@ absl::Status WeightSynchronizerBase::OnLayerDataReceived(size_t layer_idx,
         auto [it, inserted] = state.patch_applied.try_emplace(weight_layer_idx);
         if (inserted) {
           it->second = std::make_shared<LayerTileReady>();
-          SetLayerPatchReady(weight_layer_idx, it->second);
+          SetLayerPatchReady(uuid, weight_layer_idx, it->second);
         }
         patch_ready = it->second;
       }
@@ -3376,8 +3416,8 @@ absl::Status WeightSynchronizerBase::OnLayerDataReceived(size_t layer_idx,
       [this, layer_idx, uuid, ready, patch_ready, tile_in_place,
        copy_on_arrival, is_patch_layer,
        delta_runtime = std::move(delta_runtime),
-       h2d_tracker = std::move(h2d_tracker)]()
-          -> absl::StatusOr<raiden::PjRtCopyFuture> {
+       h2d_tracker =
+           std::move(h2d_tracker)]() -> absl::StatusOr<raiden::PjRtCopyFuture> {
         if (is_patch_layer) {
           // Patch buffers are host-only and relayed verbatim; release any
           // waiting PRE_TILED relay push immediately so forwarding overlaps
@@ -3479,10 +3519,10 @@ WeightSynchronizerBase::ValidateDeltaShard(
       layers_[patch.weight_layer_idx].shards[shard_idx];
   if (weight_shard.host_ptr == nullptr ||
       layout->staging_bytes() > weight_shard.host_size) {
-    return absl::InternalError(absl::StrCat(
-        context, "weight staging of ", weight_shard.host_size,
-        " bytes is smaller than the ", layout->staging_bytes(),
-        " bytes its layout needs"));
+    return absl::InternalError(
+        absl::StrCat(context, "weight staging of ", weight_shard.host_size,
+                     " bytes is smaller than the ", layout->staging_bytes(),
+                     " bytes its layout needs"));
   }
   const ShardBufferInfoBase& patch_shard =
       layers_[patch.patch_layer_idx].shards[shard_idx];
@@ -3512,26 +3552,24 @@ WeightSynchronizerBase::ValidateDeltaShard(
         patch.segment_layout, seg_words,
         {.base_generation = base_generation, .new_generation = uuid});
     if (!segment.ok()) {
-      return absl::Status(
-          segment.status().code(),
-          absl::StrCat(context, "segment ", j, ": ",
-                       segment.status().message()));
+      return absl::Status(segment.status().code(),
+                          absl::StrCat(context, "segment ", j, ": ",
+                                       segment.status().message()));
     }
     if (segment->status() != delta::SegmentStatus::kOk) {
-      return absl::FailedPreconditionError(absl::StrCat(
-          context, "segment ", j, " has status ",
-          delta::SegmentStatusName(segment->status()),
-          "; the sender must send this round in full"));
+      return absl::FailedPreconditionError(
+          absl::StrCat(context, "segment ", j, " has status ",
+                       delta::SegmentStatusName(segment->status()),
+                       "; the sender must send this round in full"));
     }
     absl::StatusOr<delta::tiling::TiledIndexMapper> mapper =
         delta::tiling::TiledIndexMapper::Create(
             patch.global_dimensions, plan.source_boxes[j], plan.destination_box,
             *out.layout);
     if (!mapper.ok()) {
-      return absl::Status(
-          mapper.status().code(),
-          absl::StrCat(context, "segment ", j, ": ",
-                       mapper.status().message()));
+      return absl::Status(mapper.status().code(),
+                          absl::StrCat(context, "segment ", j, ": ",
+                                       mapper.status().message()));
     }
     out.segments.push_back(*std::move(segment));
     out.mappers.push_back(*std::move(mapper));
@@ -3544,20 +3582,18 @@ absl::StatusOr<uint64_t> WeightSynchronizerBase::ApplyValidatedDeltaShard(
     const ValidatedDeltaShard& validated) {
   const ShardBufferInfoBase& weight_shard =
       layers_[patch.weight_layer_idx].shards[shard_idx];
-  const absl::Span<uint8_t> staging(
-      const_cast<uint8_t*>(weight_shard.host_ptr),
-      validated.layout->staging_bytes());
+  const absl::Span<uint8_t> staging(const_cast<uint8_t*>(weight_shard.host_ptr),
+                                    validated.layout->staging_bytes());
   uint64_t shard_applied = 0;
   for (size_t j = 0; j < validated.segments.size(); ++j) {
     const delta::tiling::TiledIndexMapper& mapper = validated.mappers[j];
     ABSL_ASSIGN_OR_RETURN(
         const delta::ApplyResult result,
-        delta::ApplySegment(
-            validated.segments[j], staging,
-            [&mapper](absl::Span<const uint64_t> source_indices,
-                      absl::Span<uint64_t> positions) {
-              mapper.MapSorted(source_indices, positions);
-            }));
+        delta::ApplySegment(validated.segments[j], staging,
+                            [&mapper](absl::Span<const uint64_t> source_indices,
+                                      absl::Span<uint64_t> positions) {
+                              mapper.MapSorted(source_indices, positions);
+                            }));
     shard_applied += result.applied_elements;
   }
   return shard_applied;
@@ -3579,9 +3615,8 @@ WeightSynchronizerBase::ApplyDeltaPatchLayerOnArrival(
   }
   if (!delta_enabled() || patch_layer_idx < num_weight_layers_ ||
       (patch_layer_idx - num_weight_layers_) >= delta_layers_.size()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("transfer uuid=", uuid, " unexpected patch layer ",
-                     patch_layer_idx));
+    return absl::InvalidArgumentError(absl::StrCat(
+        "transfer uuid=", uuid, " unexpected patch layer ", patch_layer_idx));
   }
   const DeltaPatchLayer& patch =
       delta_layers_[patch_layer_idx - num_weight_layers_];
@@ -3646,13 +3681,13 @@ WeightSynchronizerBase::ApplyDeltaPatchLayerOnArrival(
             const absl::Time shard_validate_start = absl::Now();
             auto record_validate = absl::MakeCleanup([&]() {
               UpdateAtomicMax(layer_max_validate_us,
-                              absl::ToInt64Microseconds(
-                                  absl::Now() - shard_validate_start));
+                              absl::ToInt64Microseconds(absl::Now() -
+                                                        shard_validate_start));
             });
-            ABSL_ASSIGN_OR_RETURN((*validated_shards)[s],
-                                  ValidateDeltaShard(patch, s, shard_shapes[s],
-                                                     uuid, base_generation,
-                                                     format));
+            ABSL_ASSIGN_OR_RETURN(
+                (*validated_shards)[s],
+                ValidateDeltaShard(patch, s, shard_shapes[s], uuid,
+                                   base_generation, format));
             return absl::OkStatus();
           })
           .Await();
@@ -3692,9 +3727,9 @@ WeightSynchronizerBase::ApplyDeltaPatchLayerOnArrival(
               runtime->aborted.store(true, std::memory_order_release);
               return shard_applied.status();
             }
-            UpdateAtomicMax(timings->apply_us,
-                            absl::ToInt64Microseconds(absl::Now() -
-                                                      shard_apply_start));
+            UpdateAtomicMax(
+                timings->apply_us,
+                absl::ToInt64Microseconds(absl::Now() - shard_apply_start));
             runtime->applied_elements.fetch_add(*shard_applied,
                                                 std::memory_order_relaxed);
             const absl::Time shard_h2d_start = absl::Now();
@@ -3709,19 +3744,19 @@ WeightSynchronizerBase::ApplyDeltaPatchLayerOnArrival(
             auto [promise, timed_future] =
                 xla::MakePromise<raiden::BufferHolder>();
             std::move(*h2d_future)
-                .OnReady([promise = std::move(promise).ToShared(), timings,
-                          runtime, shard_h2d_start, layer_span](
-                             const absl::StatusOr<raiden::BufferHolder>&
-                                 result) {
-                  UpdateAtomicMax(timings->h2d_us,
-                                  absl::ToInt64Microseconds(absl::Now() -
-                                                            shard_h2d_start));
-                  layer_span->OnShardDone();
-                  if (!result.ok()) {
-                    runtime->aborted.store(true, std::memory_order_release);
-                  }
-                  promise->Set(result);
-                });
+                .OnReady(
+                    [promise = std::move(promise).ToShared(), timings, runtime,
+                     shard_h2d_start, layer_span](
+                        const absl::StatusOr<raiden::BufferHolder>& result) {
+                      UpdateAtomicMax(timings->h2d_us,
+                                      absl::ToInt64Microseconds(
+                                          absl::Now() - shard_h2d_start));
+                      layer_span->OnShardDone();
+                      if (!result.ok()) {
+                        runtime->aborted.store(true, std::memory_order_release);
+                      }
+                      promise->Set(result);
+                    });
             return std::move(timed_future);
           }));
   auto on_copy_done = [runtime = std::move(runtime),
@@ -3742,12 +3777,12 @@ WeightSynchronizerBase::ApplyDeltaPatchLayerOnArrival(
   if (copy.future.IsValid()) {
     auto [promise, done] = xla::MakePromise();
     std::move(copy.future)
-        .OnReady([promise = std::move(promise),
-                  on_copy_done = std::move(on_copy_done)](
-                     absl::Status s) mutable {
-          on_copy_done(s);
-          promise.Set(std::move(s));
-        });
+        .OnReady(
+            [promise = std::move(promise),
+             on_copy_done = std::move(on_copy_done)](absl::Status s) mutable {
+              on_copy_done(s);
+              promise.Set(std::move(s));
+            });
     copy.future = std::move(done);
   } else {
     on_copy_done(absl::OkStatus());
@@ -3795,10 +3830,9 @@ absl::Status WeightSynchronizerBase::OnDataReceivedInternal(uint64_t uuid) {
   std::optional<absl::Status> patch_signal_status;
   auto release_patch_signals = absl::MakeCleanup([&]() {
     if (!taken.patch_applied.empty()) {
-      set_patch_signals(
-          taken.patch_applied,
-          patch_signal_status.value_or(
-              absl::InternalError("delta patch completion status unset")));
+      set_patch_signals(taken.patch_applied,
+                        patch_signal_status.value_or(absl::InternalError(
+                            "delta patch completion status unset")));
     }
   });
   auto finish = [&patch_signal_status](absl::Status status) {
@@ -3947,20 +3981,18 @@ absl::Status WeightSynchronizerBase::OnDataReceivedInternal(uint64_t uuid) {
     }
     SetStagingGeneration(updated_weight_layers, uuid);
     if (taken.delta_runtime != nullptr) {
-      delta_applied_elements = taken.delta_runtime->applied_elements.load(
-          std::memory_order_relaxed);
+      delta_applied_elements =
+          taken.delta_runtime->applied_elements.load(std::memory_order_relaxed);
       delta_validate_ms =
           static_cast<double>(taken.delta_runtime->validate_us.load(
               std::memory_order_relaxed)) /
           1000.0;
-      delta_apply_ms =
-          static_cast<double>(
-              taken.delta_runtime->apply_us.load(std::memory_order_relaxed)) /
-          1000.0;
-      delta_h2d_ms =
-          static_cast<double>(
-              taken.delta_runtime->h2d_us.load(std::memory_order_relaxed)) /
-          1000.0;
+      delta_apply_ms = static_cast<double>(taken.delta_runtime->apply_us.load(
+                           std::memory_order_relaxed)) /
+                       1000.0;
+      delta_h2d_ms = static_cast<double>(taken.delta_runtime->h2d_us.load(
+                         std::memory_order_relaxed)) /
+                     1000.0;
     }
     LOG(INFO) << "Delta weight transfer uuid=" << uuid << ": patched "
               << patched_count << " layers (" << delta_applied_elements
@@ -4090,10 +4122,9 @@ void WeightSynchronizerBase::DrainPendingH2d() {
     if (uuid > 0) {
       if (state.delta_round) {
         RecordTransferFailure(
-            uuid,
-            absl::CancelledError(absl::StrCat(
-                "Delta transfer uuid=", uuid,
-                " was drained before all layers arrived")));
+            uuid, absl::CancelledError(
+                      absl::StrCat("Delta transfer uuid=", uuid,
+                                   " was drained before all layers arrived")));
       } else {
         absl::MutexLock lock(completed_transfers_mu_);
         completed_transfers_.insert(uuid);
@@ -4343,7 +4374,7 @@ absl::Status WeightSynchronizerBase::OnBlockShardsReceived(
   // Legacy block pushes overwrite host staging directly with logical bytes
   // without calling RegisterExpectedLayerChunksLocal(), so clear any prior
   // in-place tiling / patch readiness and recorded staging state.
-  MarkHostBufferUntiled();
+  MarkHostBufferUntiled(uuid);
   {
     absl::MutexLock lock(staging_state_mu_);
     if (delta_enabled()) {
@@ -4407,7 +4438,7 @@ absl::Status WeightSynchronizerBase::PrepareHostBuffersForHookedH2d(
     ABSL_RETURN_IF_ERROR(TileLayer(layer_idx, uuid));
     auto ready = std::make_shared<LayerTileReady>();
     ready->Set(absl::OkStatus());
-    SetLayerTileReady(layer_idx, std::move(ready));
+    SetLayerTileReady(uuid, layer_idx, std::move(ready));
     SetStagingDeviceLayout(layer_idx, true);
   }
   return absl::OkStatus();
@@ -4484,6 +4515,11 @@ void WeightSynchronizerBase::ForgetPushProgress(uint64_t uuid) {
       patch_applied = std::move(it->second.patch_applied);
       pending_h2d_states_.erase(it);
     }
+  }
+  {
+    absl::MutexLock lock(tile_ready_mu_);
+    uuid_to_layer_tile_ready_.erase(uuid);
+    uuid_to_layer_patch_ready_.erase(uuid);
   }
   // Layers whose data never arrived will not be tiled or patched.
   for (auto& [layer_idx, ready] : tile_ready) {
@@ -4922,11 +4958,10 @@ WeightSynchronizerBase::RegisterOrJoinReceive(
     auto active_it = receives_.find(active_receive_uuid_);
     DCHECK(active_it != receives_.end());
     if (active_it != receives_.end()) {
-      FailActiveLocked(
-          active_it->second,
-          absl::AbortedError(
-              absl::StrCat("Replaced by newer receive uuid=", uuid)),
-          &retired);
+      FailActiveLocked(active_it->second,
+                       absl::AbortedError(absl::StrCat(
+                           "Replaced by newer receive uuid=", uuid)),
+                       &retired);
     }
   }
   auto [it, inserted] = receives_.emplace(
@@ -5026,9 +5061,9 @@ absl::Status WeightSynchronizerBase::PrepareVersionedReceive(
         "after the receive commits"));
   }
   if (delta_enabled()) {
-    return absl::UnimplementedError(absl::StrCat(
-        "PrepareVersionedReceive(uuid=", request.uuid(),
-        "): versioned receives do not support delta weight sync"));
+    return absl::UnimplementedError(
+        absl::StrCat("PrepareVersionedReceive(uuid=", request.uuid(),
+                     "): versioned receives do not support delta weight sync"));
   }
   const uint64_t uuid = static_cast<uint64_t>(request.uuid());
   const absl::Duration drain_wait =

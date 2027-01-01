@@ -834,8 +834,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Runs fn(0) ... fn(count - 1) on this thread and helper tasks queued on the
   // H2D pool, blocking until all queued helpers have run. Returns the first
   // error; items not yet started are then skipped.
-  absl::Status RunInParallel(
-      size_t count, absl::FunctionRef<absl::Status(size_t)> fn);
+  absl::Status RunInParallel(size_t count,
+                             absl::FunctionRef<absl::Status(size_t)> fn);
   // Records `generation` as what the staging of `layers` holds; patch layers
   // in `layers` are ignored.
   void SetStagingGeneration(absl::Span<const size_t> layers,
@@ -865,8 +865,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Returns InvalidArgument unless `layer_buffers` has the bound number of
   // layers and shards and every buffer has the bound shard's device size.
   absl::Status CheckDeviceBuffersMatch(
-      const std::vector<std::vector<raiden::RaidenBufferHandle>>&
-          layer_buffers) const;
+      const std::vector<std::vector<raiden::RaidenBufferHandle>>& layer_buffers)
+      const;
   // Replaces buffer_holds_ with `layer_buffers`, which must have passed
   // CheckDeviceBuffersMatch(). When `allow_from_unbound` is false (refreshing
   // already-bound weights), leaves an intervening UnbindWeights() untouched.
@@ -1080,19 +1080,25 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // HOST_TILING_MODE_DEFERRED.
   tpu_sync::rpc::HostTilingMode GetReceiverTiling(uint64_t uuid)
       ABSL_LOCKS_EXCLUDED(skip_tiling_mu_);
-  // Sets the in-place tiling signal of `layer_idx`; nullptr marks the layer's
-  // host buffers as holding logical-layout bytes.
-  void SetLayerTileReady(size_t layer_idx,
+  // Sets the in-place tiling signal of `layer_idx` for `uuid` (when non-zero)
+  // as well as the latest fallback vector; nullptr marks the layer's host
+  // buffers as holding logical-layout bytes.
+  void SetLayerTileReady(uint64_t uuid, size_t layer_idx,
                          std::shared_ptr<LayerTileReady> ready)
       ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
-  // Sets the delta patch-application signal of weight layer `weight_layer_idx`;
-  // nullptr clears any pending signal (e.g. when a FULL round arms the layer).
-  void SetLayerPatchReady(size_t weight_layer_idx,
+  // Sets the delta patch-application signal of weight layer `weight_layer_idx`
+  // for `uuid` (when non-zero) as well as the latest fallback vector; nullptr
+  // clears any pending signal (e.g. when a FULL round arms the layer).
+  void SetLayerPatchReady(uint64_t uuid, size_t weight_layer_idx,
                           std::shared_ptr<LayerTileReady> ready)
       ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
   // Marks the host staging buffers of all layers as holding logical-layout
-  // bytes, so that the next H2d() tiles them.
-  void MarkHostBufferUntiled() ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
+  // bytes, so that the next H2d() tiles them. When `uuid` is non-zero, only
+  // clears that uuid's per-uuid readiness entry (alongside the latest fallback
+  // vectors) so an overlapping earlier uuid's readiness is not clobbered; when
+  // `uuid` is 0, clears all per-uuid entries as well.
+  void MarkHostBufferUntiled(uint64_t uuid = 0)
+      ABSL_LOCKS_EXCLUDED(tile_ready_mu_);
 
   // True when pushes must record peer control endpoints: the transport
   // required PSP-TCP when this engine was constructed.
@@ -1125,8 +1131,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
     uint8_t* ptr ABSL_GUARDED_BY(mu) = nullptr;
     size_t capacity ABSL_GUARDED_BY(mu) = 0;
     std::shared_ptr<void> owner ABSL_GUARDED_BY(mu);
-    std::unique_ptr<uint8_t[], void (*)(void*)> owned_buffer ABSL_GUARDED_BY(
-        mu) = {nullptr, [](void*) {}};
+    std::unique_ptr<uint8_t[], void (*)(void*)> owned_buffer
+        ABSL_GUARDED_BY(mu) = {nullptr, [](void*) {}};
     // Copy that still reads (H2D) or writes (D2H) `ptr`. Awaited before the
     // buffer is reused or reallocated.
     xla::Future<> in_flight_future ABSL_GUARDED_BY(mu);
@@ -1134,8 +1140,8 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   std::vector<std::unique_ptr<ShardScratchpad>> tiled_scratchpads_;
 
   absl::StatusOr<uint8_t*> AcquireTiledScratchpadLocked(
-      ShardScratchpad& sp, size_t required_bytes,
-      const xla::PjRtDevice* device) ABSL_EXCLUSIVE_LOCKS_REQUIRED(sp.mu);
+      ShardScratchpad& sp, size_t required_bytes, const xla::PjRtDevice* device)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(sp.mu);
 
   // Returns the per-layer skip-tiling mask for `uuid`, falling back to the
   // latest mask set via SetSkipTiling() and then to all-false.
@@ -1259,15 +1265,24 @@ class WeightSynchronizerBase : public tpu_raiden::RaidenManagerBase {
   // Per-layer in-place tiling state of the host staging buffers, indexed by
   // layer. A non-null entry means the layer's host buffers hold device-layout
   // bytes once the signal is set; null means they hold logical-layout bytes.
+  // Keyed per transfer uuid in `uuid_to_layer_tile_ready_` /
+  // `uuid_to_layer_patch_ready_` so an overlapping next sync's START_TRANSFER
+  // cannot overwrite an in-flight sync's readiness signals; `layer_tile_ready_`
+  // and `layer_patch_ready_` retain the latest state as a fallback for uuid==0
+  // or legacy callers.
   // Lock order: pending_h2d_mu_ before tile_ready_mu_.
   absl::Mutex tile_ready_mu_;
   std::vector<std::shared_ptr<LayerTileReady>> layer_tile_ready_
       ABSL_GUARDED_BY(tile_ready_mu_);
+  absl::flat_hash_map<uint64_t, std::vector<std::shared_ptr<LayerTileReady>>>
+      uuid_to_layer_tile_ready_ ABSL_GUARDED_BY(tile_ready_mu_);
   // Per-weight-layer delta patch-application signals (indexed by weight layer).
   // Kept separate from `layer_tile_ready_` so tiling-mode selection and
   // PRE_TILED relay release on patch arrival stay independent of host patching.
   std::vector<std::shared_ptr<LayerTileReady>> layer_patch_ready_
       ABSL_GUARDED_BY(tile_ready_mu_);
+  absl::flat_hash_map<uint64_t, std::vector<std::shared_ptr<LayerTileReady>>>
+      uuid_to_layer_patch_ready_ ABSL_GUARDED_BY(tile_ready_mu_);
 
   mutable absl::Mutex skip_tiling_mu_;
   absl::flat_hash_map<uint64_t, std::vector<bool>> uuid_to_skip_tiling_

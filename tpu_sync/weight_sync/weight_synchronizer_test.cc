@@ -115,20 +115,20 @@ TEST_F(WeightSynchronizerTest, PushWeightsCorrectnessE2e) {
   // 1. Instantiate three independent CPU-only synchronizers locally E2E!
   // ws_source represents the active RL Trainer
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers_, num_shards_, slice_byte_size_,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers_, num_shards_, slice_byte_size_,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   // ws_dest1 and ws_dest2 represent inference server peers
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest1,
-                          WeightSynchronizerBase::Create(
-                              num_layers_, num_shards_, slice_byte_size_,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers_, num_shards_, slice_byte_size_,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest2,
-                          WeightSynchronizerBase::Create(
-                              num_layers_, num_shards_, slice_byte_size_,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers_, num_shards_, slice_byte_size_,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest1->local_port().has_value());
@@ -185,14 +185,14 @@ TEST_F(WeightSynchronizerTest, PushWeightsHeterogeneousCorrectness) {
   std::vector<size_t> slice_byte_sizes = {16384, 32768};
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -251,11 +251,11 @@ TEST_F(WeightSynchronizerTest, CustomLayerNamesInitialization) {
   std::vector<std::string> custom_names = {"my_layer_0", "my_layer_1"};
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1,
-                              /*parallelism=*/1, /*listener_port=*/std::nullopt,
-                              /*bind_ip=*/std::nullopt, custom_names));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1,
+                           /*parallelism=*/1, /*listener_port=*/std::nullopt,
+                           /*bind_ip=*/std::nullopt, custom_names));
 
   EXPECT_EQ(ws->layer_names().size(), 2);
   EXPECT_EQ(ws->layer_names()[0], "my_layer_0");
@@ -268,13 +268,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedExactBoundary) {
   size_t slice_byte_size = 16384;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -319,17 +319,17 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiPeerBroadcast) {
   size_t slice_byte_size = 16384;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest1,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest2,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest1->local_port().has_value());
@@ -387,17 +387,17 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiPeerBroadcastStrided) {
   size_t slice_byte_size = 16384;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest1,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest2,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest1->local_port().has_value());
@@ -460,13 +460,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsResharded3DStridedSuccess) {
   constexpr size_t slice_byte_size = 8192;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -543,13 +543,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedStridedSuccess) {
   constexpr size_t dst_buffer_size = (count - 1) * dst_stride + slice_size;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, total_payload,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, total_payload,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, dst_buffer_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, dst_buffer_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -611,13 +611,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedZeroBytes) {
   size_t slice_byte_size = 16384;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -660,13 +660,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedOutOfBoundsError) {
   size_t slice_byte_size = 1024;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -729,13 +729,13 @@ TEST_F(WeightSynchronizerTest,
   size_t slice_byte_size = 1024;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -781,13 +781,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedInvalidLayerIndexError) {
   size_t slice_byte_size = 1024;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -818,9 +818,9 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedEmptySchedule) {
   size_t slice_byte_size = 1024;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   tpu_sync::rpc::StartTransferRequest request;
   request.set_skip_d2h(true);
@@ -838,17 +838,17 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedFallbackByNameSuccess) {
   std::vector<std::string> custom_names = {"layer_A", "layer_B"};
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1,
-                              /*parallelism=*/1, /*listener_port=*/std::nullopt,
-                              /*bind_ip=*/std::nullopt, custom_names));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1,
+                           /*parallelism=*/1, /*listener_port=*/std::nullopt,
+                           /*bind_ip=*/std::nullopt, custom_names));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1,
-                              /*parallelism=*/1, /*listener_port=*/std::nullopt,
-                              /*bind_ip=*/std::nullopt, custom_names));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1,
+                           /*parallelism=*/1, /*listener_port=*/std::nullopt,
+                           /*bind_ip=*/std::nullopt, custom_names));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -901,17 +901,17 @@ TEST_F(WeightSynchronizerTest,
   std::vector<std::string> custom_names = {"layer_A", "layer_B"};
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1,
-                              /*parallelism=*/1, /*listener_port=*/std::nullopt,
-                              /*bind_ip=*/std::nullopt, custom_names));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1,
+                           /*parallelism=*/1, /*listener_port=*/std::nullopt,
+                           /*bind_ip=*/std::nullopt, custom_names));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_sizes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1,
-                              /*parallelism=*/1, /*listener_port=*/std::nullopt,
-                              /*bind_ip=*/std::nullopt, custom_names));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_sizes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1,
+                           /*parallelism=*/1, /*listener_port=*/std::nullopt,
+                           /*bind_ip=*/std::nullopt, custom_names));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -1049,13 +1049,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMultiLayerPipelineGrouped) {
   size_t slice_byte_size = 1024;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -1364,9 +1364,9 @@ TEST_F(WeightSynchronizerTest, BindWeights) {
 // no-op D2h/H2d behavior; UnbindWeights() must not be required to use them.
 TEST_F(WeightSynchronizerTest, CpuOnlyInstanceD2hH2dRemainNoOp) {
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
-                          WeightSynchronizerBase::Create(
-                              num_layers_, num_shards_, slice_byte_size_,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers_, num_shards_, slice_byte_size_,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   auto d2h_or = ws->D2h();
   ASSERT_TRUE(d2h_or.ok()) << d2h_or.status().message();
@@ -1695,7 +1695,7 @@ TEST_F(WeightSynchronizerTest, H2dTilesAllShardsAndLayersConcurrently) {
   xla::CpuClientOptions options;
   options.cpu_device_count = kNumShards;
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
-                          xla::GetXlaPjrtCpuClient(options));
+                       xla::GetXlaPjrtCpuClient(options));
   ASSERT_GE(client->addressable_devices().size(), kNumShards);
 
   const xla::Layout layout =
@@ -2638,13 +2638,13 @@ TEST_F(WeightSynchronizerTest, ReArmKeepsReceivedLayersReady) {
 TEST_F(WeightSynchronizerTest, PreTiledPushSendsWholeShardAfterTiling) {
   constexpr size_t kSliceBytes = 16384;
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_seed,
-                          WeightSynchronizerBase::Create(
-                              /*num_layers=*/1, /*num_shards=*/1, kSliceBytes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           /*num_layers=*/1, /*num_shards=*/1, kSliceBytes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_relay,
-                          WeightSynchronizerBase::Create(
-                              /*num_layers=*/1, /*num_shards=*/1, kSliceBytes,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           /*num_layers=*/1, /*num_shards=*/1, kSliceBytes,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   ASSERT_TRUE(ws_relay->local_port().has_value());
   const std::string relay_peer =
       absl::StrCat("localhost:", *ws_relay->local_port());
@@ -2705,9 +2705,9 @@ TEST_F(WeightSynchronizerTest, GetHostBufferNonContiguousGlobalShards) {
   const size_t num_shards = 4;
   const size_t slice_size = 1024;
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   // Assign distinct per-slot byte sizes so wrong-slot or wrong-layer
   // resolution fails on `.size()` as well as `.data()`.
@@ -2802,9 +2802,9 @@ TEST_F(WeightSynchronizerTest, GetHostBufferLocalAndGlobalIndices) {
   const size_t num_shards = 4;
   const size_t slice_size = 1024;
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   // Assign distinct per-slot byte sizes so wrong-slot or wrong-layer
   // resolution fails on `.size()` as well as `.data()`.
@@ -3195,13 +3195,13 @@ TEST_F(WeightSynchronizerTest,
   const size_t slice_byte_size = 256;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -3266,13 +3266,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedLocalShardIndicesFallback) {
   const size_t slice_byte_size = 256;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -3339,13 +3339,13 @@ TEST_F(WeightSynchronizerTest,
   const size_t slice_byte_size = 256;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -3395,13 +3395,13 @@ TEST_F(WeightSynchronizerTest,
   const size_t slice_byte_size = 256;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -3470,13 +3470,13 @@ TEST_F(WeightSynchronizerTest,
   const size_t slice_byte_size = 256;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -3547,13 +3547,13 @@ TEST_F(WeightSynchronizerTest,
   // default 0-based local/global shard indices {0, 1, 2, 3} (e.g. PyTorch or
   // default JAX WeightSynchronizer).
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_source->local_port().has_value());
   ASSERT_TRUE(ws_dest->local_port().has_value());
@@ -3623,13 +3623,13 @@ TEST_F(WeightSynchronizerTest, PushWeightsReshardedMetricsAccumulateAndReset) {
   size_t slice_byte_size = 4096;
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = absl::StrCat("127.0.0.1:", *ws_dest->local_port());
@@ -3692,15 +3692,15 @@ TEST_F(WeightSynchronizerTest,
   size_t slice_byte_size = 500000;  // 500 KB
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers, num_shards, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, num_shards, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   // One destination shard per push, so the concurrent pushes overlap in time
   // but never write the same destination bytes.
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers, /*num_shards=*/2, slice_byte_size,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers, /*num_shards=*/2, slice_byte_size,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   ASSERT_TRUE(ws_dest->local_port().has_value());
   std::string dest_peer = absl::StrCat("127.0.0.1:", *ws_dest->local_port());
@@ -3775,13 +3775,13 @@ TEST_F(WeightSynchronizerTest, TelemetryRecordsOccupancyAndPushMetrics) {
                 .InitializeFromBackendNames({"buffered"}));
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_source,
-                          WeightSynchronizerBase::Create(
-                              num_layers_, num_shards_, slice_byte_size_,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers_, num_shards_, slice_byte_size_,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest,
-                          WeightSynchronizerBase::Create(
-                              num_layers_, num_shards_, slice_byte_size_,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           num_layers_, num_shards_, slice_byte_size_,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
 
   // Buffer allocation gauge should be recorded
   auto samples = telemetry::RaidenMetricStore::GetGlobalMetricStore()
@@ -3880,13 +3880,13 @@ TEST_F(WeightSynchronizerTest,
   ws_source->SetPipelineGroupSize(1);
 
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest1,
-                          WeightSynchronizerBase::Create(
-                              kNumLayers, /*num_shards=*/1, kSliceByteSize,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           kNumLayers, /*num_shards=*/1, kSliceByteSize,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<WeightSynchronizerBase> ws_dest2,
-                          WeightSynchronizerBase::Create(
-                              kNumLayers, /*num_shards=*/1, kSliceByteSize,
-                              /*local_port=*/0, /*host_blocks_to_allocate=*/1));
+                       WeightSynchronizerBase::Create(
+                           kNumLayers, /*num_shards=*/1, kSliceByteSize,
+                           /*local_port=*/0, /*host_blocks_to_allocate=*/1));
   ASSERT_TRUE(ws_dest1->local_port().has_value());
   ASSERT_TRUE(ws_dest2->local_port().has_value());
   std::string dest1_peer = absl::StrCat("127.0.0.1:", *ws_dest1->local_port());
@@ -4024,7 +4024,7 @@ void CreateDeviceBackedSynchronizer(absl::Span<const DeviceLayerSpec> specs,
                                     bool auto_h2d,
                                     DeviceBackedSynchronizer* out) {
   TF_ASSERT_OK_AND_ASSIGN(out->client,
-                          xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
+                       xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
   TF_ASSERT_OK_AND_ASSIGN(
       xla::PjRtMemorySpace * memory_space,
       out->client->addressable_devices()[0]->default_memory_space());
@@ -4033,17 +4033,16 @@ void CreateDeviceBackedSynchronizer(absl::Span<const DeviceLayerSpec> specs,
     const xla::Shape shape = xla::ShapeUtil::MakeShape(spec.type, spec.dims);
     std::vector<uint8_t>& placeholder = out->placeholders.emplace_back(
         xla::ShapeUtil::ByteSizeOf(shape), uint8_t{0x5A});
-    TF_ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<xla::PjRtBuffer> buffer,
-        out->client->BufferFromHostBuffer(
-            placeholder.data(), spec.type, spec.dims,
-            /*byte_strides=*/std::nullopt,
-            xla::PjRtClient::HostBufferSemantics::
-                kImmutableUntilTransferCompletes,
-            /*on_done_with_host_buffer=*/nullptr, memory_space,
-            /*device_layout=*/nullptr));
+    TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtBuffer> buffer,
+                         out->client->BufferFromHostBuffer(
+                             placeholder.data(), spec.type, spec.dims,
+                             /*byte_strides=*/std::nullopt,
+                             xla::PjRtClient::HostBufferSemantics::
+                                 kImmutableUntilTransferCompletes,
+                             /*on_done_with_host_buffer=*/nullptr, memory_space,
+                             /*device_layout=*/nullptr));
     TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle handle,
-                            raiden::RaidenBufferHandle::Acquire(buffer.get()));
+                         raiden::RaidenBufferHandle::Acquire(buffer.get()));
     if (!spec.tiles.empty()) {
       std::vector<int64_t> minor_to_major(spec.dims.size());
       for (size_t i = 0; i < minor_to_major.size(); ++i) {
@@ -5127,9 +5126,9 @@ class DeltaReceiver {
                                       .new_generation = new_generation},
                                      new_bytes, absl::MakeSpan(staging),
                                      absl::MakeSpan(segment)));
-      std::memcpy(patch_buffer->data() +
-                      j * layout->total_words() * sizeof(uint32_t),
-                  segment.data(), segment.size() * sizeof(uint32_t));
+      std::memcpy(
+          patch_buffer->data() + j * layout->total_words() * sizeof(uint32_t),
+          segment.data(), segment.size() * sizeof(uint32_t));
     }
   }
 
@@ -5195,9 +5194,8 @@ class DeltaReceiver {
 
   std::vector<uint8_t> WeightOnDevice() {
     std::vector<uint8_t> bytes(kWeightBytes, 0xEE);
-    CHECK_OK(
-        weight_handle_->CopyRawDeviceToHost(bytes.data(), 0, kWeightBytes)
-            .Await());
+    CHECK_OK(weight_handle_->CopyRawDeviceToHost(bytes.data(), 0, kWeightBytes)
+                 .Await());
     return bytes;
   }
 
@@ -5317,9 +5315,8 @@ TEST_F(WeightSynchronizerTest, DeltaCreateAppendsHostOnlyPatchLayer) {
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> patch_buffer,
                        ws.GetHostBuffer(DeltaReceiver::kPatchLayer, 0));
   EXPECT_EQ(patch_buffer.size(), 4 * patches[0].segment_words * 4);
-  EXPECT_THAT(ws.layer_names(),
-              ::testing::ElementsAre("weights_0", "weights_1",
-                                     "delta_patch_0"));
+  EXPECT_THAT(ws.layer_names(), ::testing::ElementsAre("weights_0", "weights_1",
+                                                       "delta_patch_0"));
 }
 
 TEST_F(WeightSynchronizerTest, DeltaCreateRejectsMalformedOptions) {
@@ -5397,8 +5394,8 @@ TEST_F(WeightSynchronizerTest, DeltaRoundPatchesStagingAndDevice) {
     const std::vector<uint8_t> weights_3 = ChangeWeights(weights_2, 100, 3);
     const bool staging_tiled = tiling == kOnArrival;
 
-    ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
-                                    tiling));
+    ASSERT_OK(
+        receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0), tiling));
     ASSERT_OK(ws.WaitForTransferCompletion(10));
     EXPECT_EQ(ws.StagingGeneration(0), 10);
     EXPECT_EQ(ws.StagingGeneration(1), 10);
@@ -5439,8 +5436,8 @@ TEST_F(WeightSynchronizerTest, DeltaRoundWithoutChangesKeepsWeights) {
       DeltaReceiver::Create(client.get(), /*auto_h2d=*/true);
   ASSERT_NE(receiver, nullptr);
   const std::vector<uint8_t> weights = RandomGlobalWeights(1);
-  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights, DenseValues(0),
-                                  kOnArrival));
+  ASSERT_OK(
+      receiver->ReceiveFull(/*uuid=*/10, weights, DenseValues(0), kOnArrival));
 
   receiver->WritePatches(weights, weights, /*base_generation=*/10,
                          /*new_generation=*/11);
@@ -5463,9 +5460,9 @@ enum class BadPatch {
   kNeverReceived,
 };
 
-class DeltaRejectedRoundTest
-    : public WeightSynchronizerTest,
-      public ::testing::WithParamInterface<BadPatch> {};
+class DeltaRejectedRoundTest : public WeightSynchronizerTest,
+                               public ::testing::WithParamInterface<BadPatch> {
+};
 
 INSTANTIATE_TEST_SUITE_P(
     BadPatches, DeltaRejectedRoundTest,
@@ -5837,18 +5834,18 @@ TEST_F(WeightSynchronizerTest,
   std::vector<int8_t> zeros(DeltaReceiver::kWeightBytes, 0);
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<xla::PjRtBuffer> buf0,
-      client->BufferFromHostBuffer(
-          zeros.data(), xla::PrimitiveType::S8, {4, 16, 32}, std::nullopt,
-          xla::PjRtClient::HostBufferSemantics::
-              kImmutableUntilTransferCompletes,
-          nullptr, memory_space, nullptr));
+      client->BufferFromHostBuffer(zeros.data(), xla::PrimitiveType::S8,
+                                   {4, 16, 32}, std::nullopt,
+                                   xla::PjRtClient::HostBufferSemantics::
+                                       kImmutableUntilTransferCompletes,
+                                   nullptr, memory_space, nullptr));
   TF_ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<xla::PjRtBuffer> buf1,
-      client->BufferFromHostBuffer(
-          zeros.data(), xla::PrimitiveType::S8, {4, 16, 32}, std::nullopt,
-          xla::PjRtClient::HostBufferSemantics::
-              kImmutableUntilTransferCompletes,
-          nullptr, memory_space, nullptr));
+      client->BufferFromHostBuffer(zeros.data(), xla::PrimitiveType::S8,
+                                   {4, 16, 32}, std::nullopt,
+                                   xla::PjRtClient::HostBufferSemantics::
+                                       kImmutableUntilTransferCompletes,
+                                   nullptr, memory_space, nullptr));
   TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle h0,
                        raiden::RaidenBufferHandle::Acquire(buf0.get()));
   TF_ASSERT_OK_AND_ASSIGN(raiden::RaidenBufferHandle h1,
@@ -5873,9 +5870,8 @@ TEST_F(WeightSynchronizerTest,
 
   auto read_device = [](const raiden::RaidenBufferHandle& h) {
     std::vector<uint8_t> out(DeltaReceiver::kWeightBytes, 0xEE);
-    CHECK_OK(
-        h.CopyRawDeviceToHost(out.data(), 0, DeltaReceiver::kWeightBytes)
-            .Await());
+    CHECK_OK(h.CopyRawDeviceToHost(out.data(), 0, DeltaReceiver::kWeightBytes)
+                 .Await());
     return out;
   };
   auto write_patch_layer = [&](size_t patch_layer_idx,
@@ -6049,11 +6045,10 @@ TEST_F(WeightSynchronizerTest,
   ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
                                   kOnArrival));
 
-  TF_ASSERT_OK_AND_ASSIGN(
-      delta::SegmentLayout seg_layout,
-      delta::SegmentLayout::Create(DeltaReceiver::kSourceElements,
-                                   /*element_size=*/1,
-                                   DeltaReceiver::kCapacity));
+  TF_ASSERT_OK_AND_ASSIGN(delta::SegmentLayout seg_layout,
+                       delta::SegmentLayout::Create(
+                           DeltaReceiver::kSourceElements,
+                           /*element_size=*/1, DeltaReceiver::kCapacity));
   const size_t seg_bytes = seg_layout.total_words() * sizeof(uint32_t);
 
   // Trainer-side sender with 4 shards, 3 layers: layers 0..1 (weights), layer
@@ -6188,11 +6183,11 @@ TEST_F(WeightSynchronizerTest,
         client->addressable_devices()[0]->default_memory_space();
     CHECK_OK(memory_space);
     absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> buf =
-        client->BufferFromHostBuffer(
-            zeros.data(), xla::PrimitiveType::S8, {4, 16, 32}, std::nullopt,
-            xla::PjRtClient::HostBufferSemantics::
-                kImmutableUntilTransferCompletes,
-            nullptr, *memory_space, nullptr);
+        client->BufferFromHostBuffer(zeros.data(), xla::PrimitiveType::S8,
+                                     {4, 16, 32}, std::nullopt,
+                                     xla::PjRtClient::HostBufferSemantics::
+                                         kImmutableUntilTransferCompletes,
+                                     nullptr, *memory_space, nullptr);
     CHECK_OK(buf);
     r.buf = *std::move(buf);
     absl::StatusOr<raiden::RaidenBufferHandle> handle =
@@ -6285,17 +6280,17 @@ TEST_F(WeightSynchronizerTest,
   TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> seed_patch,
                        seed.ws->GetHostBuffer(kPatchLayer, 0));
   std::vector<uint8_t> staging = slice_1;
-  absl::Span<uint32_t> dst_words(
-      reinterpret_cast<uint32_t*>(seed_patch.data()), seg_layout.total_words());
+  absl::Span<uint32_t> dst_words(reinterpret_cast<uint32_t*>(seed_patch.data()),
+                                 seg_layout.total_words());
   TF_ASSERT_OK_AND_ASSIGN(
       const delta::EncodeResult enc,
       delta::EncodeSegment(seg_layout,
                            {.base_generation = 10, .new_generation = kUuid},
                            slice_2, absl::MakeSpan(staging), dst_words));
   ASSERT_EQ(enc.status, delta::SegmentStatus::kOk);
-  const size_t active_bytes = (delta::kSegmentHeaderWords +
-                               seg_layout.num_pages() + enc.entry_count) *
-                              sizeof(uint32_t);
+  const size_t active_bytes =
+      (delta::kSegmentHeaderWords + seg_layout.num_pages() + enc.entry_count) *
+      sizeof(uint32_t);
   ASSERT_LT(active_bytes, seg_bytes / 2);
 
   ASSERT_OK(seed.ws->OnLayerDataReceived(kPatchLayer, kUuid));
@@ -6308,9 +6303,8 @@ TEST_F(WeightSynchronizerTest,
   EXPECT_OK(relay.ws->WaitForTransferCompletion(kUuid));
   EXPECT_EQ(relay.ws->StagingGeneration(0), kUuid);
   std::vector<uint8_t> relay_dev(kSliceBytes, 0xEE);
-  ASSERT_OK(
-      relay.handle->CopyRawDeviceToHost(relay_dev.data(), 0, kSliceBytes)
-          .Await());
+  ASSERT_OK(relay.handle->CopyRawDeviceToHost(relay_dev.data(), 0, kSliceBytes)
+                .Await());
   EXPECT_EQ(relay_dev, DeltaReceiver::Tiled(slice_2));
   EXPECT_EQ(relay_patch[active_bytes], 0xBB);
   seed.ws->ForgetPushProgress(kUuid);
@@ -6368,8 +6362,8 @@ TEST_F(WeightSynchronizerTest,
     const std::vector<uint8_t> weights_1 = RandomGlobalWeights(1);
     const std::vector<uint8_t> weights_2 = ChangeWeights(weights_1, 50, 2);
 
-    ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
-                                    tiling));
+    ASSERT_OK(
+        receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0), tiling));
     TF_ASSERT_OK_AND_ASSIGN(raiden::PjRtCopyFuture h2d_10, ws.H2d(/*uuid=*/10));
     ASSERT_OK(h2d_10.Await());
 
@@ -6398,8 +6392,8 @@ TEST_F(WeightSynchronizerTest,
       if (h2d_thread.joinable()) h2d_thread.join();
     };
     h2d_started.WaitForNotification();
-    EXPECT_FALSE(h2d_finished.WaitForNotificationWithTimeout(
-        absl::Milliseconds(30)));
+    EXPECT_FALSE(
+        h2d_finished.WaitForNotificationWithTimeout(absl::Milliseconds(30)));
 
     ASSERT_OK(ws.OnDataReceived(/*uuid=*/11));
     std::move(join_h2d).Invoke();
@@ -6454,8 +6448,8 @@ TEST_F(WeightSynchronizerTest, DeltaValidateHandlesBoundShapeWithoutLayout) {
   no_layout.shape.clear_layout();
   ASSERT_OK(ws.BindWeights({{no_layout}, {*receiver->dense_handle_for_test()}},
                            []() {}));
-  ASSERT_OK(receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0),
-                                  kDeferred));
+  ASSERT_OK(
+      receiver->ReceiveFull(/*uuid=*/10, weights_1, DenseValues(0), kDeferred));
   receiver->WritePatches(weights_1, weights_2, /*base_generation=*/10,
                          /*new_generation=*/11);
   ASSERT_OK(receiver->ReceiveDelta(/*uuid=*/11, nullptr, kDeferred));
@@ -6501,13 +6495,13 @@ TEST_F(WeightSynchronizerTest,
         client->addressable_devices()[0]->default_memory_space();
     CHECK_OK(memory_space);
     absl::StatusOr<std::unique_ptr<xla::PjRtBuffer>> buf =
-        client->BufferFromHostBuffer(
-            zeros.data(), xla::PrimitiveType::BF16, {kRows, kCols},
-            /*byte_strides=*/std::nullopt,
-            xla::PjRtClient::HostBufferSemantics::
-                kImmutableUntilTransferCompletes,
-            nullptr, *memory_space,
-            /*device_layout=*/nullptr);
+        client->BufferFromHostBuffer(zeros.data(), xla::PrimitiveType::BF16,
+                                     {kRows, kCols},
+                                     /*byte_strides=*/std::nullopt,
+                                     xla::PjRtClient::HostBufferSemantics::
+                                         kImmutableUntilTransferCompletes,
+                                     nullptr, *memory_space,
+                                     /*device_layout=*/nullptr);
     CHECK_OK(buf);
     r.buf = *std::move(buf);
     absl::StatusOr<raiden::RaidenBufferHandle> handle =
@@ -8352,10 +8346,10 @@ TEST_F(WeightSynchronizerTest, PrepareVersionedReceiveRejectsDeltaEngines) {
   ASSERT_NE(receiver, nullptr);
   WeightSynchronizerBase& ws = receiver->ws();
   constexpr uint64_t kUuid = 1602;
-  EXPECT_THAT(ws.PrepareVersionedReceive(MakeRecvReq(kUuid), {}),
-              StatusIs(StatusCode::kUnimplemented,
-                       AllOf(HasSubstr("uuid=1602"),
-                             HasSubstr("delta weight sync"))));
+  EXPECT_THAT(
+      ws.PrepareVersionedReceive(MakeRecvReq(kUuid), {}),
+      StatusIs(StatusCode::kUnimplemented,
+               AllOf(HasSubstr("uuid=1602"), HasSubstr("delta weight sync"))));
   EXPECT_THAT(ws.GetSession(kUuid), StatusIs(StatusCode::kNotFound));
   EXPECT_FALSE(Peer::IsActive(ws, kUuid));
   EXPECT_FALSE(Peer::HasLiveSession(ws, kUuid));
@@ -8644,8 +8638,7 @@ TEST_F(WeightSynchronizerTest, ReceiverMetricsExplicitH2dAutoH2dFalse) {
     entry->set_count(1);
     entry->set_layer_idx(static_cast<int32_t>(layer_idx));
   }
-  ABSL_ASSERT_OK(
-      dest.ws->RegisterExpectedLayerChunks(kUuid, {{0, 1}, {1, 1}}));
+  ABSL_ASSERT_OK(dest.ws->RegisterExpectedLayerChunks(kUuid, {{0, 1}, {1, 1}}));
   ABSL_ASSERT_OK(dest.ws->RegisterExpectedChunks(kUuid, 2));
   ABSL_ASSERT_OK(src->PushWeightsResharded(push_req));
   ABSL_ASSERT_OK(dest.ws->WaitForTransferCompletion(kUuid));
@@ -8684,8 +8677,8 @@ TEST_F(WeightSynchronizerTest, ReceiverMetricsTransportSpanValidation) {
   ABSL_ASSERT_OK(ws->OnLayerDataReceived(0, kUuidInvalid));
   ABSL_ASSERT_OK(ws->OnLayerDataReceived(1, kUuidInvalid));
   ws->OnTransferReceiveSpanRecorded(kUuidInvalid, -5.0);
-  ws->OnTransferReceiveSpanRecorded(
-      kUuidInvalid, std::numeric_limits<double>::quiet_NaN());
+  ws->OnTransferReceiveSpanRecorded(kUuidInvalid,
+                                    std::numeric_limits<double>::quiet_NaN());
   ws->OnTransferReceiveSpanRecorded(kUuidInvalid,
                                     std::numeric_limits<double>::infinity());
   ABSL_ASSERT_OK(ws->OnDataReceived(kUuidInvalid));
@@ -8949,6 +8942,74 @@ TEST_F(WeightSynchronizerTest, HookedH2dOnArrivalTilesBeforeStartHook) {
                    /*expected_dev_start_16=*/0.0f,
                    TiledSingleLayerSync::kNumBytes,
                    TiledSingleLayerSync::kNumBytes);
+}
+
+TEST_F(WeightSynchronizerTest,
+       HookedH2dOnArrivalDoesNotDeadlockWhenNextUuidArmsBeforeH2d) {
+  std::vector<HookWindowSnapshot> snapshots;
+  TF_ASSERT_OK_AND_ASSIGN(TiledSingleLayerSync fixture,
+                       CreateTiledSingleLayerSync());
+  TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> host_buf,
+                       fixture.ws->GetHostBuffer(0, 0));
+  float* host = reinterpret_cast<float*>(host_buf.data());
+  FillLogicalFloats(host);
+  RegisterHookRecorder(fixture, host, snapshots);
+
+  constexpr uint64_t kUuid1 = 1011;
+  constexpr uint64_t kUuid2 = 1012;
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, kUuid1,
+                           tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL));
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid1));
+  ABSL_ASSERT_OK(
+      WeightSynchronizerBaseTestPeer::WaitForTileReady(*fixture.ws,
+                                                       /*layer_idx=*/0));
+
+  // Simulate an overlapping next sync's START_TRANSFER arriving before kUuid1
+  // enters HookedH2d / PrepareH2dTiling. kUuid2's LayerTileReady is armed and
+  // unset (and resets last_tiled_bytes for the new round); kUuid1 must wait
+  // only on its own per-uuid LayerTileReady signal.
+  ABSL_ASSERT_OK(ArmLayer0(*fixture.ws, kUuid2,
+                           tpu_sync::rpc::HOST_TILING_MODE_ON_ARRIVAL));
+
+  absl::Notification uuid1_done;
+  absl::Status uuid1_status;
+  std::thread recv_thread([&]() {
+    uuid1_status = fixture.ws->OnDataReceived(kUuid1);
+    uuid1_done.Notify();
+  });
+  absl::Cleanup join_recv = [&]() {
+    if (recv_thread.joinable()) {
+      fixture.ws->ForgetPushProgress(kUuid2);
+      fixture.ws->DrainPendingH2d();
+      recv_thread.join();
+    }
+  };
+  ASSERT_TRUE(uuid1_done.WaitForNotificationWithTimeout(absl::Seconds(10)))
+      << "HookedH2d(kUuid1) deadlocked waiting on overlapping kUuid2's "
+         "LayerTileReady";
+  recv_thread.join();
+  std::move(join_recv).Cancel();
+
+  ABSL_ASSERT_OK(uuid1_status);
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(kUuid1));
+  ASSERT_EQ(snapshots.size(), 1u);
+  ExpectHookWindow(snapshots[0], /*expected_tiled_4=*/8.0f,
+                   /*expected_tiled_16=*/4.0f, /*expected_dev_start_4=*/0.0f,
+                   /*expected_dev_start_16=*/0.0f,
+                   /*expected_last_bytes=*/0, TiledSingleLayerSync::kNumBytes);
+
+  // Forgetting kUuid1 must not disturb kUuid2's armed readiness signal.
+  fixture.ws->ForgetPushProgress(kUuid1);
+  FillLogicalFloats(host, /*base=*/100.0f);
+  ABSL_ASSERT_OK(fixture.ws->OnLayerDataReceived(/*layer_idx=*/0, kUuid2));
+  ABSL_ASSERT_OK(fixture.ws->OnDataReceived(kUuid2));
+  ABSL_ASSERT_OK(fixture.ws->WaitForTransferCompletion(kUuid2));
+  ASSERT_EQ(snapshots.size(), 2u);
+  ExpectHookWindow(snapshots[1], /*expected_tiled_4=*/108.0f,
+                   /*expected_tiled_16=*/104.0f, /*expected_dev_start_4=*/8.0f,
+                   /*expected_dev_start_16=*/4.0f,
+                   TiledSingleLayerSync::kNumBytes,
+                   2 * TiledSingleLayerSync::kNumBytes);
 }
 
 TEST_F(WeightSynchronizerTest, HookedH2dDeferredTilesBeforeStartHook) {

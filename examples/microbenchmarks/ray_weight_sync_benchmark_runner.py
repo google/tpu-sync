@@ -43,6 +43,8 @@ _TOPO = {1: "1,1,1", 2: "1,2,1", 4: "2,2,1", 8: "2,4,1",
          16: "4,4,1", 32: "4,4,2", 64: "4,4,4", 128: "4,4,4,2"}
 _TOPO_V7 = {2: "1,1,1,2", 4: "1,2,1,2", 8: "2,2,1,2",
             16: "2,4,1,2", 32: "4,4,1,2", 64: "4,4,2,2", 128: "4,4,4,2"}
+_TPU_DRAIN_POLL_INTERVAL_S = 2.0
+_TPU_DRAIN_PROBE_TIMEOUT_S = 30.0
 
 
 class Mesh(NamedTuple):
@@ -243,6 +245,127 @@ def _local_ip() -> str:
       return (s.connect(("10.255.255.255", 1)), s.getsockname()[0])[1]
   except OSError:
     return "127.0.0.1"
+
+
+def _list_open_tpu_fds(proc_root: str = "/proc") -> list[str]:
+  """Returns sorted `pid=<id>:<dev>` entries holding open TPU VFIO/accel FDs."""
+  holders: set[str] = set()
+  for pid in os.listdir(proc_root):
+    if not pid.isdigit():
+      continue
+    fd_dir = os.path.join(proc_root, pid, "fd")
+    try:
+      fds = os.listdir(fd_dir)
+    except OSError:
+      continue
+    for fd in fds:
+      try:
+        target = os.readlink(os.path.join(fd_dir, fd))
+      except OSError:
+        continue
+      if target.startswith(("/dev/vfio/", "/dev/accel")):
+        holders.add(f"pid={pid}:{target}")
+  return sorted(holders)
+
+
+def _wait_for_tpu_drain(
+    ray_mod: Any,
+    *,
+    timeout_s: float = 180.0,
+    settle_s: float = 3.0,
+    node_affinity_strategy: Any = None,
+) -> None:
+  """Waits until killed TPU workers release Ray TPU slots and VFIO FDs."""
+  if node_affinity_strategy is None:
+    from ray.util import scheduling_strategies  # pylint: disable=g-import-not-at-top
+
+    node_affinity_strategy = (
+        scheduling_strategies.NodeAffinitySchedulingStrategy
+    )
+
+  def _sleep_retry() -> None:
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+      time.sleep(min(_TPU_DRAIN_POLL_INTERVAL_S, remaining))
+
+  def _cancel_refs(refs: abc.Sequence[tuple[str, Any]]) -> None:
+    for _, ref in refs:
+      try:
+        ray_mod.cancel(ref, force=True)
+      except Exception:  # pylint: disable=broad-exception-caught
+        pass
+
+  probe_fn = ray_mod.remote(num_cpus=0)(_list_open_tpu_fds)
+  deadline = time.monotonic() + timeout_s
+  status = "initializing"
+  while time.monotonic() < deadline:
+    refs: list[tuple[str, Any]] = []
+    tpu_status = ""
+    try:
+      cluster_tpus = int((ray_mod.cluster_resources() or {}).get("TPU") or 0)
+      avail_tpus = int((ray_mod.available_resources() or {}).get("TPU") or 0)
+      tpu_status = f"TPU={avail_tpus}/{cluster_tpus}, "
+      if cluster_tpus <= 0 or avail_tpus < cluster_tpus:
+        status = f"TPU available={avail_tpus}/{cluster_tpus}"
+        _sleep_retry()
+        continue
+      tpu_nodes = [
+          n
+          for n in ray_mod.nodes()
+          if n.get("Alive")
+          and n.get("NodeID")
+          and int((n.get("Resources") or {}).get("TPU") or 0) > 0
+      ]
+      node_tpus = sum(int(n["Resources"]["TPU"]) for n in tpu_nodes)
+      if not tpu_nodes or node_tpus < cluster_tpus:
+        status = (
+            f"{tpu_status}alive_tpu_nodes={len(tpu_nodes)} ({node_tpus} TPUs)"
+        )
+        _sleep_retry()
+        continue
+      for n in tpu_nodes:
+        node_id = str(n["NodeID"])
+        addr = n.get("NodeManagerAddress")
+        label = f"{addr} ({node_id})" if addr else node_id
+        refs.append((
+            label,
+            probe_fn.options(
+                scheduling_strategy=node_affinity_strategy(
+                    node_id=node_id, soft=False
+                )
+            ).remote(),
+        ))
+      remaining = deadline - time.monotonic()
+      if remaining <= 0:
+        _cancel_refs(refs)
+        status = f"{tpu_status}deadline expired before probe get"
+        break
+      results = ray_mod.get(
+          [ref for _, ref in refs],
+          timeout=min(_TPU_DRAIN_PROBE_TIMEOUT_S, remaining),
+      )
+      busy = {
+          label: holders
+          for (label, _), holders in zip(refs, results, strict=True)
+          if holders
+      }
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      _cancel_refs(refs)
+      status = f"{tpu_status}drain probe error={exc}"
+      _sleep_retry()
+      continue
+    if not busy:
+      if settle_s > 0:
+        time.sleep(settle_s)
+      return
+    status = (
+        f"{tpu_status}open_tpu_fd_nodes={len(busy)}"
+        f" sample={list(busy.items())[:3]}"
+    )
+    _sleep_retry()
+  raise TimeoutError(
+      f"Timed out after {timeout_s:.0f}s waiting for TPU/VFIO drain: {status}"
+  )
 
 
 def assign_slice_ranks(probes: abc.Sequence[abc.Mapping[str, Any]],
@@ -453,9 +576,13 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         self._dist.destroy_process_group()
       return mdiff
 
-  coord = _Coord.remote(args.parallelism, args.group_size)
-  workers = [_Worker.remote(i) for i in range(src_m.size + dst_m.size)]
+  coord = None
+  workers: list[Any] = []
+  succeeded = False
   try:
+    coord = _Coord.remote(args.parallelism, args.group_size)
+    for i in range(src_m.size + dst_m.size):
+      workers.append(_Worker.remote(i))
     wsm_addr = ray.get(coord.step.remote())
     s_cfgs, d_cfgs = assign_slice_ranks(
         ray.get([w.probe.remote() for w in workers]), src_m.size, dst_m.size)
@@ -488,9 +615,29 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     ray.get([w.finish.remote(False) for w in src_w])
     mdiff = max(ray.get([w.finish.remote(chk) for w in dst_w]), default=0.0)
     plan_ms = ray.get(coord.step.remote(True))
+    succeeded = True
   finally:
-    for a in (*workers, coord):
-      ray.kill(a)
+    cleanup_errors: list[tuple[str, Exception]] = []
+    actors = [*workers, *([coord] if coord is not None else [])]
+    for a in actors:
+      try:
+        ray.kill(a)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        cleanup_errors.append(("ray.kill", exc))
+    if workers:
+      try:
+        _wait_for_tpu_drain(ray)
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        cleanup_errors.append(("TPU/VFIO drain", exc))
+    if cleanup_errors:
+      for step, exc in cleanup_errors[1 if succeeded else 0 :]:
+        print(
+            f"WARNING: {step} failed during cleanup: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+      if succeeded:
+        raise cleanup_errors[0][1]
   st = [summarize_samples([r[j] for r in rows]) for j in range(5)]
   gb_s = (spec.payload_bytes / 1e6) / st[0]["p50"] if st[0]["p50"] > 0 else 0.0
   fmt = lambda m: f"ep={m.ep},fsdp={m.fsdp},tp={m.tp}"
